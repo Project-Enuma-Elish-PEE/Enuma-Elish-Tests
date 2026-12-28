@@ -1,0 +1,20 @@
+[package]
+name = "eet"
+version = "0.1.0"
+edition = "2021"
+description = "Enuma Elish Tests (EET): servidor e cliente juntos para testar mundo do Enki com shaders da Ishtar"
+license = "AGPL-3.0-only"
+
+[lib]
+name = "eet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eet"
+path = "src/main.rs"
+
+[dependencies]
+ishtar = { git = "https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor" }
+
+[profile.release]
+opt-level = 3

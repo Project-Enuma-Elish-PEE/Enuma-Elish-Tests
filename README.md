@@ -91,8 +91,28 @@ BirchTree, BirchTree_Autumn, CommonTree, PalmTree e Willow.
 
 ## Como rodar
 
-Pre-requisitos: Rust, gfortran com OpenMP para compilar a Ishtar e,
-para a interface, Java 17 ou maior.
+Um comando so:
+
+```
+./run.sh                      compila e abre a interface do EET
+./run.sh mundo.bin            abre a interface ja com esse mundo
+./run.sh --cache pasta        abre listando os .bin dessa pasta
+./run.sh smoke                compila e roda o smoke headless
+```
+
+O `run.sh` detecta Rust, Java 17 ou maior e gfortran com OpenMP. Se
+faltar gfortran, ele baixa uma toolchain portatil para
+`~/.cache/enuma-elish/toolchain`, sem sudo e sem tocar no sistema:
+micromamba do micro.mamba.pm e gfortran do conda-forge, cerca de
+200 MB de download no linux-64, uma vez so, reaproveitada depois e
+compartilhada com a Ishtar. Para mudar o lugar, aponte
+`ENUMA_TOOLCHAIN` para outra pasta. Linux e macOS, x86_64 e arm64;
+no Windows, use WSL ou instale o gfortran na mao. Rust e Java o
+script so detecta, nao instala. Sem argumento e com o Enki clonado
+do lado, a interface ja lista o cache dele.
+
+Caminho manual de reserva. Pre-requisitos: Rust, gfortran com OpenMP
+para compilar a Ishtar e, para a interface, Java 17 ou maior.
 
 ```
 cargo build --release

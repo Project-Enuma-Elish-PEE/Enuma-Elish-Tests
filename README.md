@@ -21,9 +21,13 @@ sobre os bytes produzidos.
 - `src/main.rs`: comandos `fixture`, `render`, `smoke`, `serve` e
   `cliente`.
 - `java/Eet.java`: interface Swing sem dependencias, Java 17 ou
-  maior, no padrao dos launchers do Enki e do Temenanki. Abrir `.bin`,
-  semente, hora do sol, camada visivel e botao de renderizar no
-  servidor. A janela chama o binario Rust e mostra a camada pedida.
+  maior, no mesmo padrao do launcher do Enki: configuracoes a
+  esquerda, abas Mapa e Mundos a direita, console embaixo, paineis
+  divisiveis e arrastar `.bin` para dentro da janela. A aba Mundos
+  lista os `world_*.bin` da pasta do cache igual a do Enki, com
+  tamanho e data, filtro, Atualizar e Usar selecionado, duplo clique
+  usa e renderiza, sem gerenciador externo. A janela chama o binario
+  Rust e mostra a camada pedida.
 - Dependencia: a Ishtar vem do repositorio dela na organizacao,
   `Ishtar-Open-Shaders-Processor`, com o nucleo Fortran de tipo, ceu,
   iluminacao e agua. O EET nao copia o shader, ele usa a ferramenta.
@@ -80,9 +84,10 @@ BirchTree, BirchTree_Autumn, CommonTree, PalmTree e Willow.
   camada, resposta com tamanho u32 little-endian mais o pacote
   comprimido da Ishtar. Ensaio para o Temenanki-Server, nao e o
   protocolo dele.
-- Fixture sintetica no formato real do `.bin`, para testar sem um
-  mundo pronto. Nao e saida do Enki: relevo, clima e rio da fixture
-  sao proposta simples do EET. Mundo de verdade entra com `--bin`.
+- Fixture sintetica no formato real do `.bin`, so teste unitario do
+  smoke. Nao e saida do Enki e nao e a prova do EET: a prova e o
+  mundo real gerado pelo Enki, abaixo. Mundo de verdade entra com
+  `--bin` ou pela aba Mundos.
 
 ## Como rodar
 
@@ -97,7 +102,8 @@ cargo build --release
 ./target/release/eet fixture --seed 7 --grade 384 --out mundo-teste.bin
 ./target/release/eet serve --bin caminho/do/mundo.bin --endereco 127.0.0.1:4711
 ./target/release/eet cliente --endereco 127.0.0.1:4711 --camada composto --out composto.png
-cd java && javac -d out Eet.java && java -cp out Eet ../target/release/eet
+cd java && javac -d out Eet.java && java -cp out Eet ../target/release/eet --cache ../../Enki-Open-WorldGenerator/cache
+java -cp out Eet --listar-mundos ../../Enki-Open-WorldGenerator/cache
 ```
 
 Sem `--bin`, o render usa a fixture sintetica e avisa no console.
@@ -116,34 +122,44 @@ Maquina: VM Linux x86_64, 4 nucleos visiveis de AMD EPYC 9D25, AVX2
 e AVX-512 disponiveis, cota de CPU compartilhada. Nao e a maquina de
 Mateus nem o servidor final.
 
-Smoke com 23 checagens, tudo passou, em 435,9 ms:
+Prova com o Enki de verdade, compilado e executado aqui:
 
-- Fixture 384x384, celula de 31,3 m, terra seca 54.714 celulas,
-  agua 55.954 celulas.
-- Ida e volta do `.bin` no formato `TMNKWRLD` exata.
-- Arvores espalhadas 1.305, especies BirchTree 10, CommonTree 1.258,
-  PalmTree 4 e Willow 33, nenhuma em agua ou fora da forma. O vies
-  para CommonTree e da fixture, cujo clima cai na faixa dela.
-- Seis camadas geradas com alfa opaco: tipo, iluminacao, agua,
-  arvores e composto em 384x384, ceu em 512x256.
-- Pacote servidor para cliente exato nas seis camadas, hash
-  conferido: tipo 99.800 bytes, iluminacao 307.802, agua 175.240,
-  ceu 140.369, arvores 106.200, composto 250.507.
-- TCP em loopback pedindo composto: 78.415 bytes recebidos e
-  conferidos pelo cliente.
-- Erro limpo em `.bin` curto, truncado e com assinatura invalida.
-- Interface Java compilada e rodada headless sobre `.bin` gravado e
-  relido: seis camadas conferidas.
-- Amostras em `amostras/` renderizadas e olhadas uma a uma: mundo em
-  disco com rio, agua com especular, floresta nas moitas, ceu com
-  sol e nuvem.
+```
+git clone https://github.com/Project-Enuma-Elish-PEE/Enki-Open-WorldGenerator
+cd Enki-Open-WorldGenerator
+cargo build --release
+./target/release/enki gen --seed 7 --size 768 --cache cache
+./target/release/eet render --bin cache/world_s7_n768_d73728_r100_6d6ba8d7.bin --seed 7 --hora 10.5 --out amostras
+```
+
+- Build do Enki 1.2.3 release em 5m03s. Sem a feature `render` o
+  binario nao compila, o `main` usa o `app` do render.
+- Mundo real seed 7, grade 768x768, 28960 m de lado, mar 0 m, gerado
+  em 1,54 s: `world_s7_n768_d73728_r100_6d6ba8d7.bin`, 14.155.812
+  bytes, sha256
+  `0e225a767092cb2a5d62914018ff22ae2e54fa31d273f0950a278ed88756e3d4`.
+  Tambem grade 384 em 0,37 s para a lista da aba Mundos.
+- EET sobre esse `.bin`: terra seca 399.009 celulas, agua 50.296,
+  arvores espalhadas 1.842, nenhuma em agua no smoke. Pacotes:
+  tipo 278.104 bytes, iluminacao 949.241, agua 559.458, ceu
+  140.369, arvores 301.669, composto 769.326.
+- Amostras em `amostras/` sao desse mundo real, renderizadas e
+  olhadas uma a uma: disco com lagos e rios do Enki, floresta nas
+  moitas, agua com especular, ceu com sol e nuvem.
+- Interface headless sobre o mesmo `.bin`: 6 camadas conferidas.
+  Listagem de mundos headless sobre o cache real do Enki: 2 mundos,
+  os de grade 384 e 768, com tamanho em bytes.
+- Smoke com 23 checagens, tudo passou, em 429,4 ms. A fixture
+  384x384 do smoke e so teste unitario: ida e volta do `.bin`
+  exata, 1.305 arvores, pacote servidor para cliente exato nas seis
+  camadas com hash conferido, TCP em loopback e erro limpo em `.bin`
+  curto, truncado e com assinatura invalida.
 
 ## Limites honestos
 
-- Fixture nao e mundo do Enki. O caminho `--bin` foi conferido com
-  `.bin` gravado pelo EET no formato real e relido, nao com um mundo
-  gerado pelo Enki nesta maquina. O primeiro teste de verdade e
-  abrir um `.bin` do cache do Enki de Mateus ou da Haruna.
+- Fixture nao e mundo do Enki, e so teste unitario do smoke. A
+  prova acima usa `.bin` gerado pelo Enki compilado aqui, seed 7.
+  Mundo do cache de Mateus ou da Haruna ainda nao foi aberto.
 - Espalhamento de arvores e proposta simplificada, nao o scatter do
   Enki. Copa e marcador no mapa, nao a planta modular do `tree.rs`.
 - Vista e mapa 2D de cima. Nao ha cena 3D, chunk, LOD nem camera:

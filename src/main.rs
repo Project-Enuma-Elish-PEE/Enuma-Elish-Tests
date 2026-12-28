@@ -1,8 +1,17 @@
 //! Enuma Elish Tests (EET), linha de comando.
 //!
-//! Comandos: `fixture`, `render`, `smoke`, `serve` e `cliente`.
+//! Comandos do EET: `fixture`, `render`, `smoke`, `serve` e `cliente`.
 //! A interface Java chama `render` e mostra as camadas; o `serve`
 //! sobe o servidor em loopback e o `cliente` pede camada a ele.
+//!
+//! Comandos do Enki, delegados para `enki::app` sem copia de codigo:
+//! `run` abre o mundo em 3D com a camera e o movimento da Haruna
+//! (WASD, Shift corre, Espaco pula/sobe, Ctrl desce, F alterna
+//! andar/voar, roda muda a velocidade, clique captura o mouse, Esc
+//! libera/sai), `shot` renderiza um quadro 3D offscreen com
+//! `--eye/--target`, e `gen`, `map`, `params`, `species` e `plant`
+//! sao os mesmos do binario dela. Exemplo:
+//! `eet run --world-file mundo.bin --walk --speed 8 --mesh 1024`
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -160,8 +169,15 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
         eprintln!("uso: eet <fixture|render|smoke|serve|cliente> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--endereco host:porta] [--camada nome]");
+        eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };
+    // o app da Haruna le os argumentos do processo: como o comando ja
+    // esta em args[1] no formato que ela espera, delegar e direto
+    if matches!(comando.as_str(), "run" | "shot" | "gen" | "map" | "params" | "species" | "plant") {
+        enki::app::main();
+        return ExitCode::SUCCESS;
+    }
     match analisar(&args[1..]).and_then(|op| executar(comando, &op)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(erro) => {

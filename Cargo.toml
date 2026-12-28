@@ -1,6 +1,6 @@
 [package]
 name = "eet"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Enuma Elish Tests (EET): servidor e cliente juntos para testar mundo do Enki com shaders da Ishtar"
 license = "AGPL-3.0-only"
@@ -15,6 +15,12 @@ path = "src/main.rs"
 
 [dependencies]
 ishtar = { git = "https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor" }
+# o 3D e o app da Haruna como biblioteca, sem copia: run/shot/gen/map/
+# params/species/plant delegam para enki::app, com camera e movimento
+# dela. Path ao lado, igual o Temenanki faz (../../enki): o repo dela e
+# sha256 e o cargo nao clona sha256, entao o run.sh clona o Enki ao
+# lado se faltar
+enki = { path = "../Enki-Open-WorldGenerator" }
 
 [profile.release]
 opt-level = 3

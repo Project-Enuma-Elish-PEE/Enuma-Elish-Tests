@@ -800,6 +800,38 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
     assinatura[0] = b'X';
     conferir(carregar_bin_bytes(&assinatura).is_err(), "erro limpo em assinatura invalida".to_string())?;
 
+    // camera do Enki, a mesma do Jogar 3D: direcao unitaria, mouse
+    // (yaw/pitch) muda a vista e WASD desloca o olho no plano
+    {
+        let mut cam = enki::render::Camera {
+            eye: [1000.0, 500.0, 1000.0],
+            yaw: 0.7,
+            pitch: -0.12,
+            fov: 62f32.to_radians(),
+        };
+        let d = cam.dir();
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        conferir((len - 1.0).abs() < 1e-5, format!("camera 3D direcao unitaria {len:.6}"))?;
+        let antes = cam.view_proj(16.0 / 9.0, 50_000.0);
+        cam.yaw += 0.5;
+        cam.pitch = (cam.pitch + 0.2).clamp(-1.45, 1.45);
+        let depois_mouse = cam.view_proj(16.0 / 9.0, 50_000.0);
+        conferir(antes != depois_mouse, "camera 3D mouse yaw/pitch muda a vista".to_string())?;
+        // W: avanca no plano pela direcao horizontal, como no app dela
+        let d = cam.dir();
+        let flat = (d[0] * d[0] + d[2] * d[2]).sqrt().max(1e-3);
+        let fwd = [d[0] / flat, d[2] / flat];
+        let right = [-fwd[1], fwd[0]];
+        let olho_antes = cam.eye;
+        cam.eye[0] += (fwd[0] + right[0]) * 10.0;
+        cam.eye[2] += (fwd[1] + right[1]) * 10.0;
+        cam.eye[1] += 10.0; // Espaco voando sobe
+        conferir(
+            cam.eye != olho_antes && cam.view_proj(16.0 / 9.0, 50_000.0) != depois_mouse,
+            format!("camera 3D WASD e subida deslocam o olho para {:?}", cam.eye),
+        )?;
+    }
+
     linhas.push(format!(
         "smoke inteiro em {:.1} ms, cache da Ishtar com {} acertos",
         inicio.elapsed().as_secs_f64() * 1000.0,

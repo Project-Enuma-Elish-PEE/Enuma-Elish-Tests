@@ -136,6 +136,14 @@ case "$GFORTRAN_BIN" in
         ;;
 esac
 
+# O 3D e o app do Enki como biblioteca, dependencia de caminho ao lado
+# igual o Temenanki faz. O repo dela e sha256 e o cargo nao clona
+# sha256, entao quem clona e o git, aqui, uma vez so.
+if [ ! -f ../Enki-Open-WorldGenerator/Cargo.toml ]; then
+    echo "Enki nao encontrado ao lado. Clonando para ../Enki-Open-WorldGenerator"
+    git clone https://github.com/Project-Enuma-Elish-PEE/Enki-Open-WorldGenerator ../Enki-Open-WorldGenerator
+fi
+
 echo "compilando o EET em release com $GFORTRAN_BIN"
 GFORTRAN="$GFORTRAN_BIN" cargo build --release
 

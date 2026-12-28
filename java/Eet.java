@@ -4,31 +4,57 @@ import javax.swing.border.EmptyBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.filechooser.FileNameExtensionFilter;
+import javax.swing.table.DefaultTableModel;
+import javax.swing.table.TableRowSorter;
+import javax.swing.text.BadLocationException;
 import java.awt.*;
 import java.awt.datatransfer.DataFlavor;
+import java.awt.event.KeyAdapter;
+import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.awt.image.BufferedImage;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
  * Enuma Elish Tests (EET): servidor e cliente juntos, mundo do Enki com
- * shaders da Ishtar e arvores, numa interface so.
+ * shaders da Ishtar e árvores, numa interface só.
  *
- * Swing puro (sem dependencias), Java 17+, no mesmo padrao do launcher do
- * Enki: configuracoes a esquerda, abas Mapa e Mundos a direita, console
- * embaixo, paineis divisiveis e arrastar .bin para dentro da janela.
- * A aba Mundos lista os world_*.bin da pasta do cache igual a do Enki,
- * sem gerenciador externo: Atualizar, Usar selecionado, duplo clique usa.
+ * Swing puro (sem dependências), Java 17+, copiando o padrão do launcher
+ * do Enki de verdade: toolbar com Jogar 3D, configurações à esquerda com
+ * seções, abas Mapa, Mundos, Natureza e Avançado à direita, console
+ * embaixo com fonte ajustável, barra de status com progresso, processo
+ * assíncrono com Parar, config persistida em eet.properties, validações
+ * antes de rodar e arrastar .bin para dentro da janela.
+ *
+ * O 3D é o app da Haruna como biblioteca (enki::app): o botão Jogar
+ * chama `eet run --world-file ...` e o movimento é o dela, WASD move,
+ * Shift corre, Espaço pula ou sobe, Ctrl desce ou agacha, F alterna
+ * andar e voar, roda do mouse muda a velocidade, clique captura o
+ * mouse, Esc libera ou sai.
  *
  *   javac -d out Eet.java
  *   java -cp out Eet [binario-eet] [mundo.bin] [--cache pasta]
@@ -39,47 +65,134 @@ public final class Eet extends JFrame {
     private static final String[] CAMADAS = {
         "composto", "tipo", "iluminacao", "agua", "arvores", "ceu"
     };
+    private static final Path CONFIG = Path.of("eet.properties");
 
-    // ---- configuracoes (painel da esquerda, como no Enki) ----
-    private final JTextField binary;
-    private final JTextField worldFile = new JTextField(46);
+    // ---- configurações persistidas, como o Settings do Enki ----
+    private final Properties cfg = new Properties();
+    private int logFont = 12;
+
+    // ---- painel da esquerda ----
+    private final JTextField binary = new JTextField(30);
+    private final JTextField worldFile = new JTextField(30);
     private final JTextField cacheDir = new JTextField("cache", 30);
-    private final JSpinner seed = new JSpinner(new SpinnerNumberModel(7L, 0L, 4_294_967_295L, 1L));
+    private final JLabel worldInfo = new JLabel(" ");
+    private final JSpinner seed = spin(7L, 0L, 4_294_967_295L, 1L, "0");
+    private final JButton rndSeed = new JButton("Aleatória");
     private final JSlider hora = new JSlider(0, 240, 105);
     private final JLabel horaValor = new JLabel("10.5h");
     private final JComboBox<String> camada = new JComboBox<>(CAMADAS);
+    private final JCheckBox aoVivo = new JCheckBox("Atualizar ao vivo ao mudar seed e hora", true);
+    private final JSpinner mesh = spin(1024, 64, 8192, 64, "0");
+    private final JSpinner view = spin(0.0, 0.0, 400_000.0, 500.0, "0");
+    private final JSpinner speed = spin(8.0, 0.5, 400.0, 0.5, "0.0");
+    private final JSpinner width = spin(1600, 640, 7680, 80, "0");
+    private final JSpinner height = spin(900, 360, 4320, 60, "0");
+    private final JCheckBox walk = new JCheckBox("Começar andando no chão (F alterna voar/andar)", false);
 
-    // ---- acoes / saida ----
+    // ---- ações e saída ----
+    private final JButton play = new JButton("Jogar 3D");
     private final JButton render = new JButton("Renderizar no servidor");
-    private final JButton refresh = new JButton("Atualizar");
+    private final JButton maps = new JButton("Gerar mapas 2D");
+    private final JButton stop = new JButton("Parar");
     private final JTextArea log = new JTextArea(10, 80);
     private final JLabel status = new JLabel(" pronto");
+    private final JProgressBar progressBar = new JProgressBar(0, 100);
+    private volatile Process processo;
+    private volatile boolean rodando;
 
-    // ---- mapa / mundos ----
+    // ---- mapa ----
+    private final ImageView mapView = new ImageView();
+    private final JLabel mapSummary = new JLabel(" ");
+    private final DefaultTableModel layerModel = new DefaultTableModel(
+        new Object[] {"Camada", "Arquivo", "MB", "Data"}, 0) {
+        @Override public boolean isCellEditable(int r, int c) { return false; }
+    };
+    private final JTable layerTable = new JTable(layerModel);
+    private Path pastaRender;
+    private JFrame mapWindow;
+    private final ImageView mapWindowView = new ImageView();
+
+    // ---- mundos ----
     private final DefaultListModel<Path> worlds = new DefaultListModel<>();
     private final JList<Path> worldList = new JList<>(worlds);
     private final JTextField worldFilter = new JTextField();
-    private final JLabel imagem = new JLabel("escolha um mundo na aba Mundos e renderize", JLabel.CENTER);
-    private Path pastaRender;
-    private BufferedImage atual;
+    private final JLabel worldSummary = new JLabel(" ");
+    private List<Path> allWorlds = List.of();
+
+    // ---- natureza ----
+    private final JComboBox<String> plantSpecies = new JComboBox<>();
+    private final JSlider plantAge = new JSlider(1, 130, 60);
+    private final PlantView plantView = new PlantView();
+    private final JLabel plantInfo = new JLabel(" ");
+    private final Timer plantTimer = new Timer(40, e -> plantView.spin());
+    private boolean speciesLoaded;
+
+    // ---- avançado ----
+    private final DefaultTableModel tuneModel = new DefaultTableModel(
+        new Object[] {"Grupo", "Parâmetro", "Valor", "Padrão"}, 0) {
+        @Override public boolean isCellEditable(int r, int c) { return c == 2; }
+    };
+    private final JTable tuneTable = new JTable(tuneModel);
+    private final TableRowSorter<DefaultTableModel> tuneSorter = new TableRowSorter<>(tuneModel);
+    private final JTextField tuneFilter = new JTextField();
+    private final Map<String, String> tuning = new LinkedHashMap<>();
+    private boolean tuneLoaded;
+
+    private final Timer liveTimer = new Timer(600, e -> {
+        if (aoVivo.isSelected() && pastaRender != null && !rodando) renderizar();
+    });
 
     private Eet(Path binario, Path mundoBin, Path cache) {
         super("Enuma Elish Tests (EET)");
-        binary = new JTextField(binario.toString(), 46);
-        if (mundoBin != null) worldFile.setText(mundoBin.toAbsolutePath().toString());
-        if (cache != null) cacheDir.setText(cache.toString());
+        loadConfig();
+        binary.setText(cfg.getProperty("binary", binario.toString()));
+        worldFile.setText(mundoBin != null ? mundoBin.toAbsolutePath().toString()
+            : cfg.getProperty("worldFile", ""));
+        cacheDir.setText(cache != null ? cache.toString() : cfg.getProperty("cacheDir", "cache"));
+        seed.setValue(longCfg("seed", 7L));
+        hora.setValue((int) Math.round(doubleCfg("hora", 10.5) * 10));
+        camada.setSelectedItem(cfg.getProperty("camada", "composto"));
+        aoVivo.setSelected(Boolean.parseBoolean(cfg.getProperty("aoVivo", "true")));
+        mesh.setValue((int) longCfg("mesh", 1024));
+        view.setValue(doubleCfg("view", 0));
+        speed.setValue(doubleCfg("speed", 8));
+        width.setValue((int) longCfg("width", 1600));
+        height.setValue((int) longCfg("height", 900));
+        walk.setSelected(Boolean.parseBoolean(cfg.getProperty("walk", "false")));
+        logFont = (int) longCfg("logFont", 12);
+        for (String k : cfg.stringPropertyNames()) {
+            if (k.startsWith("tune.")) tuning.put(k.substring(5), cfg.getProperty(k));
+        }
+
         setDefaultCloseOperation(EXIT_ON_CLOSE);
+        addWindowListener(new WindowAdapter() {
+            @Override public void windowClosing(WindowEvent e) {
+                collect();
+                cfg.setProperty("winW", String.valueOf(getWidth()));
+                cfg.setProperty("winH", String.valueOf(getHeight()));
+                saveConfig();
+                stopProcess();
+            }
+        });
         log.setEditable(false);
-        log.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
-        hora.addChangeListener(e -> horaValor.setText((hora.getValue() / 10.0) + "h"));
+        log.setFont(new Font(Font.MONOSPACED, Font.PLAIN, logFont));
+        horaValor.setText((hora.getValue() / 10.0) + "h");
+        liveTimer.setRepeats(false);
 
         JTabbedPane tabs = new JTabbedPane();
         tabs.addTab("Mapa", mapTab());
         tabs.addTab("Mundos", worldsTab());
+        tabs.addTab("Natureza", natureTab());
+        tabs.addTab("Avançado", advancedTab());
+        tabs.addChangeListener(e -> {
+            String t = tabs.getTitleAt(tabs.getSelectedIndex());
+            if ("Avançado".equals(t)) loadTuning(false);
+            if ("Natureza".equals(t)) loadSpecies();
+        });
 
         JSplitPane lower = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tabs, consolePanel());
-        lower.setResizeWeight(0.68);
-        lower.setDividerLocation(460);
+        lower.setResizeWeight(0.62);
+        lower.setDividerLocation(430);
         JSplitPane main = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, settingsScroll(), lower);
         main.setResizeWeight(0.30);
         main.setDividerLocation(430);
@@ -89,40 +202,135 @@ public final class Eet extends JFrame {
         add(main, BorderLayout.CENTER);
         add(statusBar(), BorderLayout.SOUTH);
         dropFiles(getRootPane());
+        wireLive();
+        setRunning(false);
         refreshWorlds();
+        validateWorld();
         Dimension scr = Toolkit.getDefaultToolkit().getScreenSize();
-        setSize(Math.max(900, Math.min(1280, scr.width)), Math.max(600, Math.min(840, scr.height)));
+        int w = (int) longCfg("winW", 1280);
+        int h = (int) longCfg("winH", 840);
+        setSize(Math.max(900, Math.min(w, scr.width)), Math.max(600, Math.min(h, scr.height)));
         setLocationRelativeTo(null);
+        append("EET pronto. Jogar 3D abre o mundo no app do Enki, com o movimento dela.");
+    }
+
+    // ================================================================ config
+    private void loadConfig() {
+        try (InputStream in = Files.newInputStream(CONFIG)) {
+            cfg.load(in);
+        } catch (IOException ignored) {
+            // primeira execução: padrões
+        }
+    }
+
+    private void saveConfig() {
+        try (OutputStream out = Files.newOutputStream(CONFIG)) {
+            cfg.store(out, "Enuma Elish Tests");
+        } catch (IOException ignored) {
+            // sem permissão de escrita: segue em memória, como no Enki
+        }
+    }
+
+    private long longCfg(String k, long d) {
+        try { return Long.parseLong(cfg.getProperty(k)); } catch (RuntimeException e) { return d; }
+    }
+
+    private double doubleCfg(String k, double d) {
+        try { return Double.parseDouble(cfg.getProperty(k)); } catch (RuntimeException e) { return d; }
+    }
+
+    /** UI para config, centralizado como o collect() do Enki. */
+    private void collect() {
+        collectTuning();
+        cfg.setProperty("binary", binary.getText().trim());
+        cfg.setProperty("worldFile", worldFile.getText().trim());
+        cfg.setProperty("cacheDir", cacheDir.getText().trim().isEmpty() ? "cache" : cacheDir.getText().trim());
+        cfg.setProperty("seed", String.valueOf(num(seed).longValue()));
+        cfg.setProperty("hora", String.valueOf(hora.getValue() / 10.0));
+        Object c = camada.getSelectedItem();
+        cfg.setProperty("camada", c == null ? "composto" : c.toString());
+        cfg.setProperty("aoVivo", String.valueOf(aoVivo.isSelected()));
+        cfg.setProperty("mesh", String.valueOf(num(mesh).intValue()));
+        cfg.setProperty("view", String.valueOf(num(view).doubleValue()));
+        cfg.setProperty("speed", String.valueOf(num(speed).doubleValue()));
+        cfg.setProperty("width", String.valueOf(num(width).intValue()));
+        cfg.setProperty("height", String.valueOf(num(height).intValue()));
+        cfg.setProperty("walk", String.valueOf(walk.isSelected()));
+        cfg.setProperty("logFont", String.valueOf(logFont));
+        cfg.stringPropertyNames().stream().filter(k -> k.startsWith("tune.")).toList()
+            .forEach(cfg::remove);
+        tuning.forEach((k, v) -> cfg.setProperty("tune." + k, v));
     }
 
     // ================================================================ barras
     private JToolBar toolbar() {
+        play.addActionListener(e -> jogar3d());
+        play.setToolTipText("Abrir o mundo em 3D no app do Enki: WASD move, Shift corre, "
+            + "Espaço pula/sobe, Ctrl desce, F alterna andar/voar, roda muda a velocidade, "
+            + "clique captura o mouse, Esc libera/sai");
         render.addActionListener(e -> renderizar());
         render.setToolTipText("Servidor calcula as camadas com a Ishtar, cliente mostra pronto");
-        refresh.setToolTipText("Relistar os world_*.bin da pasta do cache");
-        refresh.addActionListener(e -> refreshWorlds());
+        maps.addActionListener(e -> startEngine(comandoEnki("map"), "mapas 2D"));
+        maps.setToolTipText("Gerar os mapas 2D do Enki em out/");
+        stop.addActionListener(e -> stopProcess());
+        stop.setToolTipText("Encerrar o processo do motor");
+        JButton save = new JButton("Salvar config");
+        save.addActionListener(e -> {
+            collect();
+            saveConfig();
+            append("configurações salvas em eet.properties");
+        });
         JToolBar tb = new JToolBar();
         tb.setFloatable(false);
         tb.setBorder(new EmptyBorder(6, 8, 6, 8));
-        tb.add(render);
+        tb.add(play);
         tb.addSeparator(new Dimension(8, 0));
-        tb.add(refresh);
+        tb.add(render);
+        tb.add(maps);
+        tb.addSeparator(new Dimension(8, 0));
+        tb.add(stop);
+        tb.add(Box.createHorizontalGlue());
+        tb.add(save);
         return tb;
     }
 
     private JPanel statusBar() {
+        progressBar.setStringPainted(true);
+        progressBar.setPreferredSize(new Dimension(360, 20));
+        progressBar.setString("");
         JPanel p = new JPanel(new BorderLayout(8, 0));
         p.setBorder(new EmptyBorder(2, 8, 2, 8));
         p.add(status, BorderLayout.WEST);
+        p.add(progressBar, BorderLayout.EAST);
         return p;
+    }
+
+    /** linha "PROGRESS 0.42 etapa" do motor vira barra, como no Enki. */
+    private void showProgress(String line) {
+        String[] f = line.trim().split("\\s+", 3);
+        try {
+            int pct = (int) Math.round(Double.parseDouble(f[1]) * 100);
+            String stage = f.length > 2 ? f[2] : "";
+            progressBar.setIndeterminate(false);
+            progressBar.setValue(Math.max(0, Math.min(100, pct)));
+            progressBar.setString(pct + "% " + stage);
+        } catch (RuntimeException ignored) {
+            // linha malformada: ignora
+        }
     }
 
     private JPanel consolePanel() {
         JButton clear = new JButton("Limpar");
         clear.addActionListener(e -> log.setText(""));
+        JButton bigger = new JButton("A+");
+        JButton smaller = new JButton("A-");
+        bigger.addActionListener(e -> setLogFont(logFont + 1));
+        smaller.addActionListener(e -> setLogFont(logFont - 1));
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
-        bar.add(new JLabel("Saida do servidor"));
+        bar.add(new JLabel("Saída do motor"));
         bar.add(Box.createHorizontalStrut(8));
+        bar.add(smaller);
+        bar.add(bigger);
         bar.add(clear);
         JPanel p = new JPanel(new BorderLayout());
         p.add(bar, BorderLayout.NORTH);
@@ -130,42 +338,87 @@ public final class Eet extends JFrame {
         return p;
     }
 
+    private void setLogFont(int px) {
+        logFont = Math.max(8, Math.min(28, px));
+        log.setFont(new Font(Font.MONOSPACED, Font.PLAIN, logFont));
+        log.repaint();
+    }
+
     private void append(String linha) {
         log.append(linha + "\n");
+        if (log.getDocument().getLength() > 200_000) {
+            try {
+                log.getDocument().remove(0, 100_000);
+            } catch (BadLocationException ignored) {
+                // nada a fazer
+            }
+        }
         log.setCaretPosition(log.getDocument().getLength());
     }
 
-    // ================================================================ paineis
+    // ================================================================ painéis
     private JScrollPane settingsScroll() {
         JPanel p = new JPanel(new GridBagLayout());
         p.setBorder(new EmptyBorder(8, 8, 8, 8));
         int y = 0;
         y = section(p, "Mundo", y);
         y = row(p, "Arquivo .bin (vazio = fixture)", worldFileRow(), y);
+        y = row(p, "", worldInfo, y);
         y = row(p, "Pasta do cache", cacheDir, y);
         y = section(p, "Shader (Ishtar, no servidor)", y);
-        y = row(p, "Seed", seed, y);
+        y = row(p, "Seed", seedRow(), y);
         JPanel horaRow = new JPanel(new BorderLayout(6, 0));
         horaRow.add(hora, BorderLayout.CENTER);
         horaRow.add(horaValor, BorderLayout.EAST);
         y = row(p, "Hora do sol", horaRow, y);
         y = row(p, "Camada", camada, y);
+        y = row(p, "", aoVivo, y);
+        y = section(p, "Visualização 3D", y);
+        y = row(p, "Malha máxima (vértices)", mesh, y);
+        y = row(p, "Distância de vista (m, 0 = auto)", view, y);
+        y = row(p, "Janela (largura x altura)", sizeRow(), y);
+        y = section(p, "Jogador", y);
+        y = row(p, "Velocidade de caminhada (m/s)", speed, y);
+        y = row(p, "", walk, y);
+        JLabel controles = new JLabel("<html>WASD move, Shift corre, Espaço pula/sobe,<br>"
+            + "Ctrl desce/agacha, F alterna andar/voar,<br>roda muda a velocidade, clique captura<br>"
+            + "o mouse, Esc libera/sai</html>");
+        controles.setForeground(Color.GRAY);
+        y = row(p, "Controles 3D", controles, y);
         y = section(p, "Motor", y);
-        y = row(p, "Executavel eet", binary, y);
+        y = row(p, "Executável eet", binaryRow(), y);
         GridBagConstraints c = new GridBagConstraints();
         c.gridx = 0;
         c.gridy = y;
         c.weighty = 1;
         p.add(Box.createVerticalGlue(), c);
         JScrollPane sc = new JScrollPane(p);
-        sc.setBorder(BorderFactory.createTitledBorder("Configuracoes"));
+        sc.setBorder(BorderFactory.createTitledBorder("Configurações"));
         sc.getVerticalScrollBar().setUnitIncrement(18);
         return sc;
     }
 
+    private JPanel seedRow() {
+        rndSeed.setToolTipText("Sortear uma seed nova");
+        rndSeed.addActionListener(e -> seed.setValue(
+            ThreadLocalRandom.current().nextLong(0L, 4_294_967_296L)));
+        JPanel p = new JPanel(new BorderLayout(6, 0));
+        p.add(seed, BorderLayout.CENTER);
+        p.add(rndSeed, BorderLayout.EAST);
+        return p;
+    }
+
+    private JPanel sizeRow() {
+        JPanel p = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        p.add(width);
+        p.add(new JLabel("x"));
+        p.add(height);
+        return p;
+    }
+
     private JPanel worldFileRow() {
-        JButton pick = new JButton("Escolher...");
-        pick.setToolTipText("Escolher o .bin do mundo a mao, comecando na pasta do cache");
+        JButton pick = new JButton("...");
+        pick.setToolTipText("Escolher o .bin do mundo à mão, começando na pasta do cache");
         pick.addActionListener(e -> {
             Path start = Files.isDirectory(cachePath()) ? cachePath() : Path.of(".");
             JFileChooser fc = new JFileChooser(start.toFile());
@@ -173,26 +426,91 @@ public final class Eet extends JFrame {
             if (fc.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
                 worldFile.setText(fc.getSelectedFile().getAbsolutePath());
                 append("mundo escolhido: " + fc.getSelectedFile().getName());
+                validateWorld();
+            }
+        });
+        JButton auto = new JButton("Auto");
+        auto.setToolTipText("Limpar: voltar para a fixture sintética do EET");
+        auto.addActionListener(e -> {
+            worldFile.setText("");
+            validateWorld();
+        });
+        worldFile.setToolTipText("Vazio: o EET usa a fixture sintética. Preenchido: carrega "
+            + "exatamente este .bin do Enki, no mapa e no 3D.");
+        JPanel p = new JPanel(new BorderLayout(6, 0));
+        p.add(worldFile, BorderLayout.CENTER);
+        JPanel btns = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        btns.add(pick);
+        btns.add(auto);
+        p.add(btns, BorderLayout.EAST);
+        return p;
+    }
+
+    private JPanel binaryRow() {
+        JButton pick = new JButton("...");
+        pick.setToolTipText("Escolher o executável eet compilado");
+        pick.addActionListener(e -> {
+            JFileChooser fc = new JFileChooser(Path.of(".").toFile());
+            if (fc.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+                binary.setText(fc.getSelectedFile().getAbsolutePath());
             }
         });
         JPanel p = new JPanel(new BorderLayout(6, 0));
-        p.add(worldFile, BorderLayout.CENTER);
+        p.add(binary, BorderLayout.CENTER);
         p.add(pick, BorderLayout.EAST);
         return p;
     }
 
     private JPanel mapTab() {
         camada.addActionListener(e -> mostrarCamada());
+        JButton open = new JButton("Abrir...");
+        open.setToolTipText("Abrir uma imagem de camada .png de fora");
+        open.addActionListener(e -> openLayerFile());
+        JButton reload = new JButton("Recarregar");
+        reload.addActionListener(e -> refreshLayers());
+        JButton detach = new JButton("Janela");
+        detach.setToolTipText("Abrir a camada numa janela separada (redimensionável)");
+        detach.addActionListener(e -> toggleMapWindow());
+        JButton savePng = new JButton("Salvar PNG...");
+        savePng.setToolTipText("Copiar a camada atual para um arquivo escolhido");
+        savePng.addActionListener(e -> saveLayerCopy());
+        JButton zoomFit = new JButton("Ajustar");
+        zoomFit.addActionListener(e -> mapView.setZoom(0));
+        JButton zoom100 = new JButton("100%");
+        zoom100.addActionListener(e -> mapView.setZoom(1.0));
+        layerTable.setFillsViewportHeight(true);
+        layerTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        layerTable.getSelectionModel().addListSelectionListener(e -> {
+            if (e.getValueIsAdjusting()) return;
+            int r = layerTable.getSelectedRow();
+            if (r >= 0) {
+                camada.setSelectedItem(String.valueOf(layerModel.getValueAt(r, 0)));
+                mostrarCamada();
+            }
+        });
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
-        bar.add(new JLabel("Filtrar mundos:"));
-        worldFilter.setColumns(12);
-        bar.add(worldFilter);
-        JLabel hint = new JLabel("  (arraste um .bin para ca; duplo clique na aba Mundos usa o mundo)");
-        hint.setForeground(Color.GRAY);
-        bar.add(hint);
+        bar.add(open);
+        bar.add(reload);
+        bar.add(detach);
+        bar.add(savePng);
+        bar.add(zoomFit);
+        bar.add(zoom100);
+        JPanel left = new JPanel(new BorderLayout(4, 4));
+        left.add(bar, BorderLayout.NORTH);
+        left.add(new JScrollPane(layerTable), BorderLayout.CENTER);
+        JSplitPane sp = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, left, mapView);
+        sp.setResizeWeight(0.38);
+        sp.setDividerLocation(360);
         JPanel p = new JPanel(new BorderLayout());
-        p.add(bar, BorderLayout.NORTH);
-        p.add(new JScrollPane(imagem), BorderLayout.CENTER);
+        p.add(sp, BorderLayout.CENTER);
+        JPanel foot = new JPanel(new BorderLayout());
+        JLabel hint = new JLabel("  (arraste um .bin ou .png para cá; duplo clique na aba Mundos usa o mundo)");
+        hint.setForeground(Color.GRAY);
+        mapSummary.setForeground(Color.GRAY);
+        mapSummary.setBorder(new EmptyBorder(0, 6, 0, 6));
+        foot.add(hint, BorderLayout.WEST);
+        foot.add(mapSummary, BorderLayout.EAST);
+        p.add(foot, BorderLayout.SOUTH);
         return p;
     }
 
@@ -212,31 +530,122 @@ public final class Eet extends JFrame {
                 return this;
             }
         });
-        JButton atualizar = new JButton("Atualizar");
+        worldList.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+        JButton refresh = new JButton("Atualizar");
         JButton use = new JButton("Usar selecionado");
-        atualizar.addActionListener(e -> refreshWorlds());
-        use.addActionListener(e -> useSelectedWorld());
+        JButton playSel = new JButton("Jogar 3D selecionado");
+        JButton delete = new JButton("Apagar selecionado");
+        refresh.addActionListener(e -> refreshWorlds());
+        use.addActionListener(e -> useSelectedWorld(true));
+        playSel.setToolTipText("Abrir o mundo selecionado em 3D, com o movimento do Enki");
+        playSel.addActionListener(e -> {
+            Path f = worldList.getSelectedValue();
+            if (f == null) return;
+            worldFile.setText(f.toAbsolutePath().toString());
+            validateWorld();
+            jogar3d();
+        });
+        delete.addActionListener(e -> deleteSelectedWorld());
         worldList.addMouseListener(new MouseAdapter() {
-            @Override
-            public void mouseClicked(MouseEvent e) {
-                if (e.getClickCount() == 2) useSelectedWorld(); // duplo clique = usar
+            @Override public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2) useSelectedWorld(true);
             }
         });
+        worldList.addKeyListener(new KeyAdapter() {
+            @Override public void keyPressed(KeyEvent e) {
+                if (e.getKeyCode() == KeyEvent.VK_ENTER) useSelectedWorld(true);
+                if (e.getKeyCode() == KeyEvent.VK_DELETE) deleteSelectedWorld();
+            }
+        });
+        worldList.addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) updateWorldSummary();
+        });
+        worldFilter.setToolTipText("Filtra os mundos pelo nome");
         worldFilter.getDocument().addDocumentListener(new DocumentListener() {
-            private void apply() { refreshWorlds(); }
+            private void apply() { applyWorldFilter(); }
             @Override public void insertUpdate(DocumentEvent e) { apply(); }
             @Override public void removeUpdate(DocumentEvent e) { apply(); }
             @Override public void changedUpdate(DocumentEvent e) { apply(); }
         });
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 6));
-        bar.add(atualizar);
+        bar.add(new JLabel("Filtrar:"));
+        worldFilter.setColumns(14);
+        bar.add(worldFilter);
+        bar.add(refresh);
         bar.add(use);
-        JLabel hint = new JLabel("world_*.bin da pasta do cache, igual a aba Mundos do Enki");
-        hint.setForeground(Color.GRAY);
-        bar.add(hint);
+        bar.add(playSel);
+        bar.add(delete);
         JPanel p = new JPanel(new BorderLayout());
         p.add(new JScrollPane(worldList), BorderLayout.CENTER);
-        p.add(bar, BorderLayout.SOUTH);
+        JPanel south = new JPanel(new BorderLayout());
+        south.add(bar, BorderLayout.CENTER);
+        worldSummary.setForeground(Color.GRAY);
+        worldSummary.setBorder(new EmptyBorder(0, 8, 4, 8));
+        south.add(worldSummary, BorderLayout.SOUTH);
+        p.add(south, BorderLayout.SOUTH);
+        return p;
+    }
+
+    private JPanel natureTab() {
+        plantSpecies.addActionListener(e -> regenPlant());
+        plantAge.addChangeListener(e -> {
+            if (!plantAge.getValueIsAdjusting()) regenPlant();
+        });
+        JButton regen = new JButton("Gerar de novo");
+        regen.addActionListener(e -> regenPlant());
+        JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+        bar.add(new JLabel("Espécie:"));
+        bar.add(plantSpecies);
+        bar.add(new JLabel("Idade:"));
+        plantAge.setPreferredSize(new Dimension(160, 24));
+        plantAge.setPaintTicks(true);
+        plantAge.setMajorTickSpacing(30);
+        bar.add(plantAge);
+        bar.add(regen);
+        bar.add(plantInfo);
+        JPanel p = new JPanel(new BorderLayout());
+        p.add(bar, BorderLayout.NORTH);
+        p.add(plantView, BorderLayout.CENTER);
+        plantTimer.start();
+        return p;
+    }
+
+    private JPanel advancedTab() {
+        tuneTable.setRowSorter(tuneSorter);
+        tuneTable.setFillsViewportHeight(true);
+        tuneTable.getColumnModel().getColumn(2).setPreferredWidth(140);
+        tuneFilter.setToolTipText("Filtra por grupo ou nome");
+        tuneFilter.getDocument().addDocumentListener(new DocumentListener() {
+            private void apply() {
+                String q = tuneFilter.getText().trim();
+                tuneSorter.setRowFilter(q.isEmpty() ? null
+                    : RowFilter.regexFilter("(?i)" + Pattern.quote(q)));
+            }
+            @Override public void insertUpdate(DocumentEvent e) { apply(); }
+            @Override public void removeUpdate(DocumentEvent e) { apply(); }
+            @Override public void changedUpdate(DocumentEvent e) { apply(); }
+        });
+        JButton reload = new JButton("Recarregar do motor");
+        reload.addActionListener(e -> loadTuning(true));
+        JButton reset = new JButton("Restaurar padrões");
+        reset.addActionListener(e -> {
+            for (int r = 0; r < tuneModel.getRowCount(); r++) {
+                tuneModel.setValueAt(tuneModel.getValueAt(r, 3), r, 2);
+            }
+        });
+        JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
+        bar.add(new JLabel("Filtrar:"));
+        tuneFilter.setColumns(18);
+        bar.add(tuneFilter);
+        bar.add(reload);
+        bar.add(reset);
+        JPanel p = new JPanel(new BorderLayout());
+        p.add(bar, BorderLayout.NORTH);
+        p.add(new JScrollPane(tuneTable), BorderLayout.CENTER);
+        JLabel hint = new JLabel("  (ajustes do Enki, passados como --set ao Jogar 3D e aos mapas; "
+            + "valor igual ao padrão não é passado)");
+        hint.setForeground(Color.GRAY);
+        p.add(hint, BorderLayout.SOUTH);
         return p;
     }
 
@@ -246,7 +655,6 @@ public final class Eet extends JFrame {
         return Path.of(t.isEmpty() ? "cache" : t);
     }
 
-    /** lista os world_*.bin do cache, como o refreshWorlds do Enki, com filtro */
     static List<Path> listarMundos(Path cache, String filtro) {
         List<Path> out = new ArrayList<>();
         String q = filtro == null ? "" : filtro.trim().toLowerCase(Locale.ROOT);
@@ -257,26 +665,189 @@ public final class Eet extends JFrame {
                 .sorted(Comparator.comparing(f -> f.getFileName().toString()))
                 .forEach(out::add);
         } catch (IOException ignored) {
-            // pasta ainda nao existe: nenhum mundo salvo
+            // pasta ainda não existe: nenhum mundo salvo
         }
         return out;
     }
 
     private void refreshWorlds() {
-        worlds.clear();
-        listarMundos(cachePath(), worldFilter.getText()).forEach(worlds::addElement);
-        status.setText(" " + worlds.size() + " mundo(s) em " + cachePath());
+        allWorlds = listarMundos(cachePath(), "");
+        applyWorldFilter();
     }
 
-    private void useSelectedWorld() {
+    private void applyWorldFilter() {
+        String q = worldFilter.getText().trim().toLowerCase(Locale.ROOT);
+        worlds.clear();
+        allWorlds.stream()
+            .filter(f -> q.isEmpty() || f.getFileName().toString().toLowerCase(Locale.ROOT).contains(q))
+            .forEach(worlds::addElement);
+        updateWorldSummary();
+    }
+
+    private void updateWorldSummary() {
+        long bytes = 0;
+        for (Path f : allWorlds) {
+            try { bytes += Files.size(f); } catch (IOException ignored) { }
+        }
+        Path sel = worldList.getSelectedValue();
+        worldSummary.setText(allWorlds.size() + " mundo(s) em " + cachePath() + ", "
+            + (bytes / (1024 * 1024)) + " MB no total"
+            + (sel == null ? "" : ", selecionado: " + sel.getFileName()));
+    }
+
+    private void useSelectedWorld(boolean renderizarDepois) {
         Path f = worldList.getSelectedValue();
         if (f == null) return;
         worldFile.setText(f.toAbsolutePath().toString());
-        append("mundo escolhido: " + f.getFileName() + " (Configuracoes > Arquivo .bin)");
-        renderizar();
+        append("mundo escolhido: " + f.getFileName() + " (Configurações > Arquivo .bin)");
+        validateWorld();
+        if (renderizarDepois) renderizar();
     }
 
-    // ================================================================ render
+    private void deleteSelectedWorld() {
+        List<Path> sel = worldList.getSelectedValuesList();
+        if (sel.isEmpty()) return;
+        int ok = JOptionPane.showConfirmDialog(this,
+            "Apagar " + sel.size() + " mundo(s) do cache? Eles serão gerados de novo na próxima vez.",
+            "Apagar", JOptionPane.OK_CANCEL_OPTION);
+        if (ok != JOptionPane.OK_OPTION) return;
+        for (Path f : sel) {
+            try {
+                Files.deleteIfExists(f);
+                append("apagado: " + f.getFileName());
+            } catch (IOException e) {
+                append("não consegui apagar " + f.getFileName() + ": " + e.getMessage());
+            }
+        }
+        refreshWorlds();
+    }
+
+    // ================================================================ validação
+    /** Confere o .bin antes de rodar: existe, assinatura TMNKWRLD, tamanho. */
+    private boolean validateWorld() {
+        String mundo = worldFile.getText().trim();
+        if (mundo.isEmpty()) {
+            worldInfo.setText("fixture sintética do EET (não é saída do Enki)");
+            worldInfo.setForeground(Color.GRAY);
+            return true;
+        }
+        Path f = Path.of(mundo);
+        if (!Files.isRegularFile(f)) {
+            worldInfo.setText("arquivo não encontrado");
+            worldInfo.setForeground(Color.RED);
+            return false;
+        }
+        try (InputStream in = Files.newInputStream(f)) {
+            byte[] head = in.readNBytes(36);
+            String sig = new String(head, 0, Math.min(8, head.length), StandardCharsets.US_ASCII);
+            if (!"TMNKWRLD".equals(sig)) {
+                worldInfo.setText("assinatura inválida, não é .bin do Enki");
+                worldInfo.setForeground(Color.RED);
+                return false;
+            }
+            long mb = Files.size(f) / (1024 * 1024);
+            worldInfo.setText(f.getFileName() + ", " + mb + " MB, TMNKWRLD ok");
+            worldInfo.setForeground(new Color(0, 128, 0));
+            return true;
+        } catch (IOException e) {
+            worldInfo.setText("não consegui ler: " + e.getMessage());
+            worldInfo.setForeground(Color.RED);
+            return false;
+        }
+    }
+
+    private boolean validateBinary() {
+        String b = binary.getText().trim();
+        if (b.isEmpty()) {
+            append("erro: campo Executável eet vazio. Confira o campo \"Executável eet\".");
+            status.setText(" executável não configurado");
+            return false;
+        }
+        Path f = Path.of(b);
+        if (f.getParent() != null && !Files.isRegularFile(f)) {
+            append("erro: executável não encontrado: " + b);
+            append("Confira o campo \"Executável eet\" (compile com ./run.sh).");
+            status.setText(" executável não encontrado");
+            return false;
+        }
+        return true;
+    }
+
+    // ================================================================ motor assíncrono
+    private void setRunning(boolean r) {
+        rodando = r;
+        play.setEnabled(!r);
+        render.setEnabled(!r);
+        maps.setEnabled(!r);
+        stop.setEnabled(r);
+        status.setText(r ? " rodando..." : " pronto");
+    }
+
+    private void stopProcess() {
+        Process p = processo;
+        if (p != null && p.isAlive()) {
+            p.destroy();
+            append("processo encerrado pelo botão Parar");
+        }
+    }
+
+    /** Roda o motor sem travar a interface, como o ProcessEngine do Enki. */
+    private void startEngine(List<String> comando, String rotulo, Runnable aoTerminar) {
+        if (rodando) {
+            append("já tem processo rodando, pare antes de começar outro");
+            return;
+        }
+        collect();
+        saveConfig();
+        setRunning(true);
+        progressBar.setIndeterminate(true);
+        progressBar.setString("iniciando...");
+        append("$ " + String.join(" ", comando));
+        Thread t = new Thread(() -> {
+            int codigo = -1;
+            try {
+                Process p = new ProcessBuilder(comando).redirectErrorStream(true).start();
+                processo = p;
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    String linha;
+                    while ((linha = r.readLine()) != null) {
+                        String l = linha;
+                        SwingUtilities.invokeLater(() -> {
+                            if (l.startsWith("PROGRESS ")) showProgress(l);
+                            else append(l);
+                        });
+                    }
+                }
+                codigo = p.waitFor();
+            } catch (IOException e) {
+                SwingUtilities.invokeLater(() -> {
+                    append("erro ao iniciar: " + e.getMessage());
+                    append("Confira o campo \"Executável eet\" (o binário compilado).");
+                });
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            int cod = codigo;
+            SwingUtilities.invokeLater(() -> {
+                processo = null;
+                setRunning(false);
+                progressBar.setIndeterminate(false);
+                progressBar.setValue(0);
+                progressBar.setString("");
+                append(rotulo + " terminou com código " + cod);
+                refreshWorlds();
+                if (cod == 0 && aoTerminar != null) aoTerminar.run();
+            });
+        }, "eet-motor");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void startEngine(List<String> comando, String rotulo) {
+        startEngine(comando, rotulo, null);
+    }
+
     private List<String> comandoRender(Path saida) {
         List<String> comando = new ArrayList<>();
         comando.add(binary.getText().trim());
@@ -287,68 +858,330 @@ public final class Eet extends JFrame {
             comando.add(mundo);
         }
         comando.add("--seed");
-        comando.add(String.valueOf(((Number) seed.getValue()).longValue()));
+        comando.add(String.valueOf(num(seed).longValue()));
         comando.add("--hora");
-        comando.add(String.valueOf(hora.getValue() / 10.0));
+        comando.add(String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0));
         comando.add("--out");
         comando.add(saida.toString());
         return comando;
     }
 
+    /** Comando do app do Enki delegado: run, map, shot, com as opções dela. */
+    private List<String> comandoEnki(String cmd) {
+        collectTuning();
+        List<String> comando = new ArrayList<>();
+        comando.add(binary.getText().trim());
+        comando.add(cmd);
+        String mundo = worldFile.getText().trim();
+        if (!mundo.isEmpty()) {
+            comando.add("--world-file");
+            comando.add(mundo);
+        } else {
+            comando.add("--seed");
+            comando.add(String.valueOf(num(seed).longValue()));
+            comando.add("--cache");
+            comando.add(cachePath().toString());
+        }
+        comando.add("--mesh");
+        comando.add(String.valueOf(num(mesh).intValue()));
+        if (num(view).doubleValue() > 0) {
+            comando.add("--view");
+            comando.add(String.format(Locale.ROOT, "%.0f", num(view).doubleValue()));
+        }
+        comando.add("--speed");
+        comando.add(String.format(Locale.ROOT, "%.1f", num(speed).doubleValue()));
+        comando.add("--w");
+        comando.add(String.valueOf(num(width).intValue()));
+        comando.add("--h");
+        comando.add(String.valueOf(num(height).intValue()));
+        if (walk.isSelected()) comando.add("--walk");
+        tuning.forEach((k, v) -> {
+            comando.add("--set");
+            comando.add(k + "=" + v);
+        });
+        return comando;
+    }
+
+    private void jogar3d() {
+        if (!validateBinary() || !validateWorld()) return;
+        append("abrindo o mundo em 3D. WASD move, Shift corre, Espaço pula/sobe, "
+            + "Ctrl desce, F alterna andar/voar, roda muda a velocidade, "
+            + "clique captura o mouse, Esc libera/sai.");
+        startEngine(comandoEnki("run"), "3D");
+    }
+
     private void renderizar() {
+        if (!validateBinary() || !validateWorld()) return;
         try {
             pastaRender = Files.createTempDirectory("eet-render");
-            status.setText(" servidor calculando camadas...");
-            Process processo = new ProcessBuilder(comandoRender(pastaRender))
-                .redirectErrorStream(true)
-                .start();
-            String saida = new String(processo.getInputStream().readAllBytes());
-            int codigo = processo.waitFor();
-            saida.lines().forEach(this::append);
-            if (codigo != 0) {
-                status.setText(" render falhou, veja a saida do servidor");
-                return;
-            }
+        } catch (IOException e) {
+            append("erro: " + e.getMessage());
+            return;
+        }
+        Path saida = pastaRender;
+        startEngine(comandoRender(saida), "render", () -> {
+            refreshLayers();
             mostrarCamada();
             status.setText(" hora " + (hora.getValue() / 10.0) + "h, camada " + camada.getSelectedItem());
-        } catch (IOException | InterruptedException e) {
-            status.setText(" erro: " + e.getMessage());
-            append("erro: " + e.getMessage());
+        });
+    }
+
+    private void refreshLayers() {
+        layerModel.setRowCount(0);
+        if (pastaRender == null) return;
+        for (String nome : CAMADAS) {
+            Path f = pastaRender.resolve(nome + ".png");
+            if (!Files.isRegularFile(f)) continue;
+            try {
+                layerModel.addRow(new Object[] {nome, f.getFileName().toString(),
+                    String.format(Locale.ROOT, "%.2f", Files.size(f) / 1048576.0),
+                    Files.getLastModifiedTime(f).toString().replace('T', ' ').substring(0, 16)});
+            } catch (IOException ignored) {
+                // camada some da lista, o log do render já contou
+            }
         }
     }
 
     private void mostrarCamada() {
         if (pastaRender == null) return;
-        File arquivo = pastaRender.resolve(camada.getSelectedItem() + ".png").toFile();
+        Path arquivo = pastaRender.resolve(camada.getSelectedItem() + ".png");
+        showImage(arquivo);
+    }
+
+    private void showImage(Path arquivo) {
         try {
-            atual = ImageIO.read(arquivo);
+            BufferedImage img = ImageIO.read(arquivo.toFile());
+            if (img == null) {
+                status.setText(" não consegui ler " + arquivo);
+                return;
+            }
+            mapView.setImage(img);
+            mapWindowView.setImage(img);
+            mapSummary.setText(arquivo.getFileName() + " " + img.getWidth() + "x" + img.getHeight());
         } catch (IOException e) {
-            status.setText(" nao consegui ler " + arquivo.getPath());
+            status.setText(" não consegui ler " + arquivo);
+            append("erro lendo " + arquivo + ": " + e.getMessage());
+        }
+    }
+
+    private void openLayerFile() {
+        JFileChooser fc = new JFileChooser(Path.of(".").toFile());
+        fc.setFileFilter(new FileNameExtensionFilter("Imagem (.png)", "png"));
+        if (fc.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            showImage(fc.getSelectedFile().toPath());
+            append("imagem aberta: " + fc.getSelectedFile().getName());
+        }
+    }
+
+    private void saveLayerCopy() {
+        if (pastaRender == null) {
+            append("renderize antes de salvar a camada");
             return;
         }
-        if (atual == null) {
-            status.setText(" nao consegui ler " + arquivo.getPath());
+        Path origem = pastaRender.resolve(camada.getSelectedItem() + ".png");
+        if (!Files.isRegularFile(origem)) {
+            append("camada ainda não renderizada: " + origem.getFileName());
             return;
         }
-        int max = 900;
-        double k = Math.min(1.0, max / (double) Math.max(atual.getWidth(), atual.getHeight()));
-        Image escalada = k < 1.0
-            ? atual.getScaledInstance((int) (atual.getWidth() * k), (int) (atual.getHeight() * k), Image.SCALE_SMOOTH)
-            : atual;
-        imagem.setIcon(new ImageIcon(escalada));
-        imagem.setText(null);
+        JFileChooser fc = new JFileChooser(Path.of(".").toFile());
+        fc.setSelectedFile(new File(origem.getFileName().toString()));
+        if (fc.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
+            try {
+                Files.copy(origem, fc.getSelectedFile().toPath(), StandardCopyOption.REPLACE_EXISTING);
+                append("camada salva em " + fc.getSelectedFile().getAbsolutePath());
+            } catch (IOException e) {
+                append("não consegui salvar: " + e.getMessage());
+            }
+        }
+    }
+
+    private void toggleMapWindow() {
+        if (mapWindow == null) {
+            mapWindow = new JFrame("EET: camada");
+            mapWindow.setSize(760, 760);
+            mapWindow.add(mapWindowView);
+            mapWindow.setLocationRelativeTo(this);
+            mapWindow.addWindowListener(new WindowAdapter() {
+                @Override public void windowClosed(WindowEvent e) { mapWindow = null; }
+            });
+            mapWindow.setVisible(true);
+        } else {
+            mapWindow.dispose();
+            mapWindow = null;
+        }
+    }
+
+    // ================================================================ natureza
+    private void loadSpecies() {
+        if (speciesLoaded || !validateBinary()) return;
+        speciesLoaded = true;
+        runCaptureAsync(List.of(binary.getText().trim(), "species"), linhas -> {
+            for (String line : linhas) {
+                String[] f = line.split("\\|");
+                if (f.length >= 2 && !f[1].equals("Animal")) plantSpecies.addItem(f[0]);
+            }
+            if (plantSpecies.getItemCount() == 0) {
+                plantInfo.setText("motor não devolveu espécies");
+            } else {
+                regenPlant();
+            }
+        });
+    }
+
+    private void regenPlant() {
+        Object sp = plantSpecies.getSelectedItem();
+        if (sp == null || !validateBinary()) return;
+        Path out = Path.of(System.getProperty("java.io.tmpdir"), "eet-plant-preview");
+        List<String> cmd = List.of(binary.getText().trim(), "plant",
+            "--species", sp.toString(), "--age", String.valueOf(plantAge.getValue()),
+            "--seed", String.valueOf(num(seed).longValue()), "--out", out.toString());
+        runCaptureAsync(cmd, linhas -> {
+            String path = null;
+            for (String line : linhas) {
+                if (line.endsWith(".obj")) path = line.trim();
+            }
+            if (path == null) {
+                plantInfo.setText("sem árvore para esse clima");
+                return;
+            }
+            try {
+                PlantMesh m = PlantMesh.read(Path.of(path));
+                plantView.setMesh(m);
+                plantInfo.setText(m.tris.size() + " triângulos, " + plantAge.getValue() + " anos");
+            } catch (IOException e) {
+                plantInfo.setText("erro: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Captura curta do motor sem travar a interface. */
+    private void runCaptureAsync(List<String> cmd, java.util.function.Consumer<List<String>> done) {
+        Thread t = new Thread(() -> {
+            List<String> out = new ArrayList<>();
+            try {
+                Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) out.add(line);
+                }
+                p.waitFor(30, TimeUnit.SECONDS);
+            } catch (IOException e) {
+                SwingUtilities.invokeLater(() -> append("erro ao rodar o motor: " + e.getMessage()));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            SwingUtilities.invokeLater(() -> done.accept(out));
+        }, "eet-captura");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // ================================================================ avançado
+    private void loadTuning(boolean force) {
+        if ((tuneLoaded && !force) || !validateBinary()) return;
+        runCaptureAsync(List.of(binary.getText().trim(), "params"), linhas -> {
+            List<String[]> specs = new ArrayList<>();
+            for (String line : linhas) {
+                String[] f = line.split("\\|", 4);
+                if (f.length == 4) specs.add(f);
+            }
+            if (specs.isEmpty()) {
+                append("o motor não devolveu parâmetros; pressione \"Recarregar do motor\".");
+                return;
+            }
+            tuneModel.setRowCount(0);
+            for (String[] f : specs) {
+                tuneModel.addRow(new Object[] {f[0], f[1], tuning.getOrDefault(f[1], f[3]), f[3]});
+            }
+            tuneLoaded = true;
+            append(specs.size() + " parâmetros do Enki carregados na aba Avançado");
+        });
+    }
+
+    private void collectTuning() {
+        if (!tuneLoaded) return;
+        if (tuneTable.isEditing()) tuneTable.getCellEditor().stopCellEditing();
+        for (int r = 0; r < tuneModel.getRowCount(); r++) {
+            String key = String.valueOf(tuneModel.getValueAt(r, 1));
+            String val = String.valueOf(tuneModel.getValueAt(r, 2)).trim();
+            String def = String.valueOf(tuneModel.getValueAt(r, 3));
+            if (val.isEmpty() || val.equals(def)) tuning.remove(key);
+            else tuning.put(key, val);
+        }
+    }
+
+    // ================================================================ ao vivo
+    private void wireLive() {
+        hora.addChangeListener(e -> {
+            horaValor.setText((hora.getValue() / 10.0) + "h");
+            if (!hora.getValueIsAdjusting()) liveTimer.restart();
+        });
+        seed.addChangeListener(e -> liveTimer.restart());
+        worldFile.getDocument().addDocumentListener(new DocumentListener() {
+            private void apply() { validateWorld(); }
+            @Override public void insertUpdate(DocumentEvent e) { apply(); }
+            @Override public void removeUpdate(DocumentEvent e) { apply(); }
+            @Override public void changedUpdate(DocumentEvent e) { apply(); }
+        });
+        cacheDir.getDocument().addDocumentListener(new DocumentListener() {
+            private void apply() { refreshWorlds(); }
+            @Override public void insertUpdate(DocumentEvent e) { apply(); }
+            @Override public void removeUpdate(DocumentEvent e) { apply(); }
+            @Override public void changedUpdate(DocumentEvent e) { apply(); }
+        });
+        JRootPane root = getRootPane();
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+            .put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, KeyEvent.CTRL_DOWN_MASK), "jogar");
+        root.getActionMap().put("jogar", new AbstractAction() {
+            @Override public void actionPerformed(java.awt.event.ActionEvent e) { jogar3d(); }
+        });
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+            .put(KeyStroke.getKeyStroke(KeyEvent.VK_R, KeyEvent.CTRL_DOWN_MASK), "render");
+        root.getActionMap().put("render", new AbstractAction() {
+            @Override public void actionPerformed(java.awt.event.ActionEvent e) { renderizar(); }
+        });
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+            .put(KeyStroke.getKeyStroke(KeyEvent.VK_S, KeyEvent.CTRL_DOWN_MASK), "salvar");
+        root.getActionMap().put("salvar", new AbstractAction() {
+            @Override public void actionPerformed(java.awt.event.ActionEvent e) {
+                collect();
+                saveConfig();
+                append("configurações salvas em eet.properties");
+            }
+        });
     }
 
     // ================================================================ util
+    private static JSpinner spin(Number valor, Comparable<?> min, Comparable<?> max, Number passo, String formato) {
+        JSpinner sp = new JSpinner(new SpinnerNumberModel(valor, min, max, passo));
+        sp.setEditor(new JSpinner.NumberEditor(sp, formato));
+        // valor digitado não confirmado é commitado ao sair do campo
+        ((JSpinner.DefaultEditor) sp.getEditor()).getTextField()
+            .setFocusLostBehavior(JFormattedTextField.COMMIT_OR_REVERT);
+        return sp;
+    }
+
+    private static Number num(JSpinner sp) {
+        try {
+            sp.commitEdit();
+        } catch (java.text.ParseException ignored) {
+            // mantém o último valor válido, como no Enki
+        }
+        return (Number) sp.getValue();
+    }
+
     private int section(JPanel p, String titulo, int y) {
-        JLabel l = new JLabel(titulo);
+        JLabel l = new JLabel(titulo.toUpperCase(Locale.ROOT));
         l.setFont(l.getFont().deriveFont(Font.BOLD));
+        l.setForeground(new Color(0x2E, 0x5A, 0x88));
         l.setBorder(new EmptyBorder(10, 0, 4, 0));
         GridBagConstraints c = new GridBagConstraints();
         c.gridx = 0;
         c.gridy = y;
         c.gridwidth = 2;
         c.anchor = GridBagConstraints.WEST;
+        c.fill = GridBagConstraints.HORIZONTAL;
         p.add(l, c);
         return y + 1;
     }
@@ -370,11 +1203,10 @@ public final class Eet extends JFrame {
         return y + 1;
     }
 
-    /** arrastar e soltar .bin na janela vira mundo escolhido, como no Enki */
+    /** Arrastar .bin ou .png para a janela, vários de uma vez, como no Enki. */
     private void dropFiles(JComponent alvo) {
         alvo.setTransferHandler(new TransferHandler() {
-            @Override
-            public boolean canImport(TransferSupport s) {
+            @Override public boolean canImport(TransferSupport s) {
                 return s.isDataFlavorSupported(DataFlavor.javaFileListFlavor);
             }
 
@@ -384,20 +1216,206 @@ public final class Eet extends JFrame {
                 try {
                     List<File> arquivos = (List<File>) s.getTransferable()
                         .getTransferData(DataFlavor.javaFileListFlavor);
+                    boolean usou = false;
                     for (File f : arquivos) {
-                        if (f.getName().toLowerCase(Locale.ROOT).endsWith(".bin")) {
+                        String nome = f.getName().toLowerCase(Locale.ROOT);
+                        if (nome.endsWith(".bin")) {
                             worldFile.setText(f.getAbsolutePath());
                             append("mundo escolhido: " + f.getName());
-                            renderizar();
-                            return true;
+                            validateWorld();
+                            usou = true;
+                        } else if (nome.endsWith(".png")) {
+                            showImage(f.toPath());
+                            append("imagem aberta: " + f.getName());
+                            usou = true;
+                        } else {
+                            append("formato não reconhecido: " + f.getName());
                         }
                     }
+                    if (usou && !worldFile.getText().trim().isEmpty()) renderizar();
+                    return usou;
                 } catch (Exception e) {
                     append("erro ao soltar arquivo: " + e.getMessage());
+                    return false;
                 }
-                return false;
             }
         });
+    }
+
+    /** Painel de imagem com escala proporcional e zoom, como o MapView do Enki. */
+    private static final class ImageView extends JPanel {
+        private BufferedImage img;
+        private double zoom; // 0 = ajustar à janela
+
+        ImageView() {
+            setBackground(new Color(28, 30, 34));
+            addMouseWheelListener(e -> {
+                if (img == null) return;
+                double base = zoom == 0 ? fitScale() : zoom;
+                zoom = Math.max(0.05, Math.min(8.0, base * Math.pow(1.1, -e.getWheelRotation())));
+                repaint();
+            });
+        }
+
+        void setImage(BufferedImage i) {
+            img = i;
+            repaint();
+        }
+
+        void setZoom(double z) {
+            zoom = z;
+            repaint();
+        }
+
+        private double fitScale() {
+            if (img == null) return 1.0;
+            return Math.min(getWidth() / (double) img.getWidth(), getHeight() / (double) img.getHeight());
+        }
+
+        @Override protected void paintComponent(Graphics g0) {
+            super.paintComponent(g0);
+            Graphics2D g = (Graphics2D) g0;
+            if (img == null) {
+                g.setColor(Color.LIGHT_GRAY);
+                String t = "escolha um mundo na aba Mundos e renderize, ou Jogar 3D";
+                g.drawString(t, Math.max(8, (getWidth() - g.getFontMetrics().stringWidth(t)) / 2),
+                    getHeight() / 2);
+                return;
+            }
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            double k = zoom == 0 ? fitScale() : zoom;
+            int w = Math.max(1, (int) Math.round(img.getWidth() * k));
+            int h = Math.max(1, (int) Math.round(img.getHeight() * k));
+            g.drawImage(img, (getWidth() - w) / 2, (getHeight() - h) / 2, w, h, null);
+        }
+    }
+
+    /** Malha lida do OBJ da planta: triângulos com material, como no Enki. */
+    private static final class PlantMesh {
+        final List<float[]> tris = new ArrayList<>();
+        double maxR = 1e-3;
+        double maxY = 1e-3;
+
+        static PlantMesh read(Path f) throws IOException {
+            PlantMesh m = new PlantMesh();
+            List<float[]> vs = new ArrayList<>();
+            List<int[]> fs = new ArrayList<>();
+            List<Integer> mats = new ArrayList<>();
+            int mat = 1;
+            for (String line : Files.readAllLines(f)) {
+                if (line.startsWith("v ")) {
+                    String[] t = line.trim().split("\\s+");
+                    vs.add(new float[] {Float.parseFloat(t[1]), Float.parseFloat(t[2]), Float.parseFloat(t[3])});
+                } else if (line.startsWith("usemtl")) {
+                    mat = line.trim().split("\\s+")[1].equals("leaf") ? 1 : 0;
+                } else if (line.startsWith("f ")) {
+                    String[] t = line.trim().split("\\s+");
+                    int[] idx = new int[t.length - 1];
+                    for (int i = 1; i < t.length; i++) {
+                        idx[i - 1] = Integer.parseInt(t[i].split("/")[0]) - 1;
+                    }
+                    fs.add(idx);
+                    mats.add(mat);
+                }
+            }
+            for (int fi = 0; fi < fs.size(); fi++) {
+                int[] idx = fs.get(fi);
+                float mt = mats.get(fi);
+                for (int k = 1; k + 1 < idx.length; k++) {
+                    float[] a = vs.get(idx[0]);
+                    float[] b = vs.get(idx[k]);
+                    float[] c = vs.get(idx[k + 1]);
+                    m.tris.add(new float[] {a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], mt});
+                }
+            }
+            for (float[] t : m.tris) {
+                for (int k = 0; k < 3; k++) {
+                    m.maxR = Math.max(m.maxR, Math.hypot(t[k * 3], t[k * 3 + 2]));
+                    m.maxY = Math.max(m.maxY, t[k * 3 + 1]);
+                }
+            }
+            return m;
+        }
+    }
+
+    /** Planta girando em torno de Y, pintor por profundidade, como no Enki. */
+    private static final class PlantView extends JPanel {
+        private PlantMesh mesh;
+        private double ang;
+        private long lastPaintNanos;
+        private int tick;
+
+        PlantView() {
+            setBackground(new Color(28, 30, 34));
+        }
+
+        void setMesh(PlantMesh m) {
+            mesh = m;
+            repaint();
+        }
+
+        void spin() {
+            if (mesh == null || !isShowing()) return;
+            tick++;
+            if (lastPaintNanos > 30_000_000L && (tick & 1) != 0) return;
+            ang += 0.03;
+            repaint();
+        }
+
+        @Override protected void paintComponent(Graphics g0) {
+            super.paintComponent(g0);
+            if (mesh == null || mesh.tris.isEmpty()) return;
+            long t0 = System.nanoTime();
+            Graphics2D g = (Graphics2D) g0;
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            double ca = Math.cos(ang);
+            double sa = Math.sin(ang);
+            double scale = Math.min(getWidth() * 0.42 / mesh.maxR, getHeight() * 0.82 / mesh.maxY);
+            double cx = getWidth() / 2.0;
+            double cy = getHeight() * 0.94;
+            int n = mesh.tris.size();
+            float[][] proj = new float[n][7];
+            float dmin = Float.MAX_VALUE;
+            float dmax = -Float.MAX_VALUE;
+            for (int i = 0; i < n; i++) {
+                float[] t = mesh.tris.get(i);
+                float depth = 0;
+                for (int k = 0; k < 3; k++) {
+                    double x = t[k * 3];
+                    double y = t[k * 3 + 1];
+                    double z = t[k * 3 + 2];
+                    double rx = x * ca - z * sa;
+                    double rz = x * sa + z * ca;
+                    proj[i][k * 2] = (float) (cx + rx * scale);
+                    proj[i][k * 2 + 1] = (float) (cy - y * scale);
+                    depth += (float) rz;
+                }
+                proj[i][6] = depth / 3f;
+                dmin = Math.min(dmin, proj[i][6]);
+                dmax = Math.max(dmax, proj[i][6]);
+            }
+            Integer[] order = new Integer[n];
+            Arrays.setAll(order, i -> i);
+            Arrays.sort(order, Comparator.comparingDouble(i -> -proj[i][6]));
+            float span = Math.max(1e-3f, dmax - dmin);
+            int[] px = new int[3];
+            int[] py = new int[3];
+            for (int i : order) {
+                double k = 1.0 - (proj[i][6] - dmin) / span;
+                int v = (int) (60 + 160 * k);
+                boolean leaf = mesh.tris.get(i)[9] == 1;
+                g.setColor(leaf
+                    ? new Color(v, Math.min(255, (int) (v * 1.1) + 20), (int) (v * 0.8))
+                    : new Color((int) (80 + 100 * k), (int) (55 + 60 * k), (int) (35 + 30 * k)));
+                for (int vtx = 0; vtx < 3; vtx++) {
+                    px[vtx] = (int) proj[i][vtx * 2];
+                    py[vtx] = (int) proj[i][vtx * 2 + 1];
+                }
+                g.fillPolygon(px, py, 3);
+            }
+            lastPaintNanos = System.nanoTime() - t0;
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -434,14 +1452,14 @@ public final class Eet extends JFrame {
             }
             comando.addAll(List.of("--seed", "7", "--hora", "10.5", "--out", pastaRender.toString()));
             Process processo = new ProcessBuilder(comando).redirectErrorStream(true).start();
-            System.out.print(new String(processo.getInputStream().readAllBytes()));
+            System.out.print(new String(processo.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
             if (processo.waitFor() != 0) System.exit(1);
             int conferidas = 0;
             for (String nome : CAMADAS) {
                 File arquivo = pastaRender.resolve(nome + ".png").toFile();
                 BufferedImage lida = ImageIO.read(arquivo);
                 if (lida == null) {
-                    System.err.println("camada nao lida: " + nome);
+                    System.err.println("camada não lida: " + nome);
                     System.exit(1);
                 }
                 System.out.println(nome + " " + lida.getWidth() + "x" + lida.getHeight());
@@ -449,6 +1467,11 @@ public final class Eet extends JFrame {
             }
             System.out.println("EET headless: " + conferidas + " camadas conferidas");
             return;
+        }
+        try {
+            UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+        } catch (Exception ignored) {
+            // segue com o visual padrão
         }
         Path b = binario;
         Path m = mundoBin;

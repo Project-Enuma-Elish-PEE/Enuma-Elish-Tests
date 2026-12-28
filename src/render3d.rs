@@ -65,6 +65,7 @@ pub struct Opcoes3d {
     pub view: f32,
     pub width: u32,
     pub height: u32,
+    pub genero_nuvem: ishtar::GeneroNuvem,
 }
 
 impl Default for Opcoes3d {
@@ -81,6 +82,7 @@ impl Default for Opcoes3d {
             view: 0.0,
             width: 1600,
             height: 900,
+            genero_nuvem: ishtar::GeneroNuvem::Cumulus,
         }
     }
 }
@@ -130,6 +132,7 @@ pub fn preparar(op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
         }
     };
     let mut servidor = Servidor::novo(mundo, op.semente, op.hora);
+    servidor.genero_nuvem = op.genero_nuvem;
     println!(
         "props do scatter real do Enki: {} no total, {} arvores {:?}",
         servidor.props.len(),
@@ -151,9 +154,10 @@ pub fn preparar(op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
     // ceu: panorama equiretangular 2:1 da Ishtar, PNG temporario
     let ceu = servidor.textura_ceu(1024, 512)?;
     let ceu_png = std::env::temp_dir().join(format!(
-        "eet-ceu-ishtar-seed{}-hora{}.png",
+        "eet-ceu-ishtar-seed{}-hora{}-{}.png",
         op.semente,
-        op.hora.to_bits()
+        op.hora.to_bits(),
+        op.genero_nuvem.nome()
     ));
     ishtar::escrever_png(&ceu, &ceu_png).map_err(|e| e.to_string())?;
     std::env::set_var("ENKI_SKY", &ceu_png);

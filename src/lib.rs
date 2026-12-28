@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use enki::terrain::scatter::{species_kind, species_name, Kind, Prop};
 use enki::terrain::{Params, World};
-use ishtar::{CamposEnki, MarcaArvore, Mecanismo, Pedido, Textura, Tipo};
+use ishtar::{CamposEnki, GeneroNuvem, MarcaArvore, Mecanismo, Pedido, Textura, Tipo};
 
 pub mod render3d;
 
@@ -388,6 +388,8 @@ pub struct Servidor {
     pub mundo: Mundo,
     pub semente: i64,
     pub hora: f32,
+    /// Genero de nuvem do ceu fisico da Ishtar.
+    pub genero_nuvem: GeneroNuvem,
     mecanismo: Mecanismo,
     /// Mundo no tipo dela, o mesmo que o scatter e o render consomem.
     pub mundo_enki: World,
@@ -411,6 +413,7 @@ impl Servidor {
             mundo,
             semente,
             hora,
+            genero_nuvem: GeneroNuvem::Cumulus,
             mecanismo: Mecanismo::novo(),
             mundo_enki,
             props,
@@ -503,6 +506,7 @@ impl Servidor {
         let mut pedido = Pedido::novo(Tipo::Ceu, self.semente, largura, altura);
         pedido.sol_elev = elev;
         pedido.sol_azim = azim;
+        pedido.genero_nuvem = self.genero_nuvem;
         Ok(self.mecanismo.atender(pedido)?.0)
     }
 
@@ -564,7 +568,7 @@ impl Servidor {
     }
 
     /// Pacote da camada, pronto para transmitir ao cliente: o mesmo
-    /// pacote comprimido da Ishtar, cabecalho de 48 bytes mais payload.
+    /// pacote comprimido da Ishtar, cabecalho v3 de 52 bytes mais payload.
     pub fn pacote(&mut self, camada: Camada) -> Result<Vec<u8>, String> {
         Ok(self.camada(camada)?.serializar_comprimido())
     }
@@ -577,17 +581,17 @@ impl Servidor {
 /// Cliente do EET: recebe o pacote, confere assinatura, tamanho e
 /// hash, descomprime e devolve o RGBA. Transporte exato, sem perda.
 pub fn cliente_receber(pacote: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    if pacote.len() < 48 || &pacote[0..4] != b"ISHT" {
+    if pacote.len() < 52 || &pacote[0..4] != b"ISHT" {
         return Err("pacote sem assinatura ISHT".to_string());
     }
     let largura = u32_em(pacote, 8);
     let altura = u32_em(pacote, 12);
     let tamanho = u32_em(pacote, 36) as usize;
     let hash = u64_em(pacote, 40);
-    if pacote.len() != 48 + tamanho {
+    if pacote.len() != 52 + tamanho {
         return Err("tamanho do pacote nao confere".to_string());
     }
-    let rgba = ishtar::descomprimir(&pacote[48..], largura as usize, altura as usize)?;
+    let rgba = ishtar::descomprimir(&pacote[52..], largura as usize, altura as usize)?;
     if ishtar::fnv1a64(&rgba) != hash {
         return Err("hash do payload nao confere".to_string());
     }

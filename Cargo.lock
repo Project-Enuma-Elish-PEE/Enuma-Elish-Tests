@@ -859,8 +859,8 @@ dependencies = [
 
 [[package]]
 name = "ishtar"
-version = "0.2.0"
-source = "git+https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor#d2ac0f1c155027fcff3815b49b05ed4ebd437d39"
+version = "0.3.0"
+source = "git+https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor#fd8e64a5bd273c235df01445dd666bedd8c74399"
 
 [[package]]
 name = "itertools"

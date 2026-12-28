@@ -37,6 +37,7 @@ struct Opcoes {
     width: u32,
     height: u32,
     sets: Vec<(String, String)>,
+    genero: ishtar::GeneroNuvem,
 }
 
 impl Default for Opcoes {
@@ -56,6 +57,7 @@ impl Default for Opcoes {
             width: 1600,
             height: 900,
             sets: Vec::new(),
+            genero: ishtar::GeneroNuvem::Cumulus,
         }
     }
 }
@@ -84,6 +86,11 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
                 }
             }
             "--seed" => op.semente = valor(&mut i)?.parse().map_err(|_| "seed invalida")?,
+            "--genero" => {
+                let v = valor(&mut i)?;
+                op.genero = ishtar::GeneroNuvem::de_nome(&v)
+                    .ok_or_else(|| format!("genero desconhecido {v}"))?;
+            }
             "--hora" => op.hora = valor(&mut i)?.parse().map_err(|_| "hora invalida")?,
             "--grade" => op.grade = valor(&mut i)?.parse().map_err(|_| "grade invalida")?,
             "--out" => op.saida = PathBuf::from(valor(&mut i)?),
@@ -124,7 +131,8 @@ fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
             mundo
         }
     };
-    let servidor = Servidor::novo(mundo, op.semente, op.hora);
+    let mut servidor = Servidor::novo(mundo, op.semente, op.hora);
+    servidor.genero_nuvem = op.genero;
     println!(
         "props do scatter real do Enki: {} no total, {} arvores {:?}",
         servidor.props.len(),
@@ -209,6 +217,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 view: op.view,
                 width: op.width,
                 height: op.height,
+                genero_nuvem: op.genero,
             };
             if comando == "shot3d" {
                 eet::render3d::shot3d(&op3d)?;
@@ -226,7 +235,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
-        eprintln!("uso: eet <fixture|render|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--endereco host:porta] [--camada nome] [--walk] [--speed N] [--mesh N]");
+        eprintln!("uso: eet <fixture|render|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--endereco host:porta] [--camada nome] [--genero nome] [--walk] [--speed N] [--mesh N]");
         eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };

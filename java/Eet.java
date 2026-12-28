@@ -67,6 +67,9 @@ public final class Eet extends JFrame {
     private static final String[] CAMADAS = {
         "composto", "tipo", "iluminacao", "agua", "arvores", "ceu"
     };
+    private static final String[] GENEROS = {"sem-nuvem", "cirrus", "cirrocumulus",
+        "cirrostratus", "altocumulus", "altostratus", "nimbostratus", "stratocumulus",
+        "stratus", "cumulus", "cumulonimbus"};
     private static final Path CONFIG = Path.of("eet.properties");
 
     // ---- configurações persistidas, como o Settings do Enki ----
@@ -83,6 +86,7 @@ public final class Eet extends JFrame {
     private final JSlider hora = new JSlider(0, 240, 105);
     private final JLabel horaValor = new JLabel("10.5h");
     private final JComboBox<String> camada = new JComboBox<>(CAMADAS);
+    private final JComboBox<String> genero = new JComboBox<>(GENEROS);
     private final JCheckBox aoVivo = new JCheckBox("Atualizar ao vivo ao mudar seed e hora", true);
     private final JSpinner mesh = spin(1024, 64, 8192, 64, "0");
     private final JSpinner view = spin(0.0, 0.0, 400_000.0, 500.0, "0");
@@ -154,6 +158,7 @@ public final class Eet extends JFrame {
         seed.setValue(longCfg("seed", 7L));
         hora.setValue((int) Math.round(doubleCfg("hora", 10.5) * 10));
         camada.setSelectedItem(cfg.getProperty("camada", "composto"));
+        genero.setSelectedItem(cfg.getProperty("genero", "cumulus"));
         aoVivo.setSelected(Boolean.parseBoolean(cfg.getProperty("aoVivo", "true")));
         mesh.setValue((int) longCfg("mesh", 1024));
         view.setValue(doubleCfg("view", 0));
@@ -251,6 +256,8 @@ public final class Eet extends JFrame {
         cfg.setProperty("hora", String.valueOf(hora.getValue() / 10.0));
         Object c = camada.getSelectedItem();
         cfg.setProperty("camada", c == null ? "composto" : c.toString());
+        Object g = genero.getSelectedItem();
+        cfg.setProperty("genero", g == null ? "cumulus" : g.toString());
         cfg.setProperty("aoVivo", String.valueOf(aoVivo.isSelected()));
         cfg.setProperty("mesh", String.valueOf(num(mesh).intValue()));
         cfg.setProperty("view", String.valueOf(num(view).doubleValue()));
@@ -374,6 +381,7 @@ public final class Eet extends JFrame {
         horaRow.add(horaValor, BorderLayout.EAST);
         y = row(p, "Hora do sol", horaRow, y);
         y = row(p, "Camada", camada, y);
+        y = row(p, "Gênero de nuvem (céu)", genero, y);
         y = row(p, "", aoVivo, y);
         y = section(p, "Visualização 3D", y);
         y = row(p, "Malha máxima (vértices)", mesh, y);
@@ -863,6 +871,8 @@ public final class Eet extends JFrame {
         comando.add(String.valueOf(num(seed).longValue()));
         comando.add("--hora");
         comando.add(String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0));
+        comando.add("--genero");
+        comando.add(String.valueOf(genero.getSelectedItem()));
         comando.add("--out");
         comando.add(saida.toString());
         return comando;
@@ -920,6 +930,8 @@ public final class Eet extends JFrame {
         comando.add(String.valueOf(num(seed).longValue()));
         comando.add("--hora");
         comando.add(String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0));
+        comando.add("--genero");
+        comando.add(String.valueOf(genero.getSelectedItem()));
         comando.add("--mesh");
         comando.add(String.valueOf(num(mesh).intValue()));
         if (num(view).doubleValue() > 0) {
@@ -1157,6 +1169,7 @@ public final class Eet extends JFrame {
             if (!hora.getValueIsAdjusting()) liveTimer.restart();
         });
         seed.addChangeListener(e -> liveTimer.restart());
+        genero.addActionListener(e -> liveTimer.restart());
         worldFile.getDocument().addDocumentListener(new DocumentListener() {
             private void apply() { validateWorld(); }
             @Override public void insertUpdate(DocumentEvent e) { apply(); }

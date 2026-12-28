@@ -129,7 +129,9 @@ nao foi alterado.
 - `iluminacao`: tipo iluminado pelo sol da hora escolhida.
 - `agua`: textura de agua da Ishtar misturada so onde o campo
   `water` do Enki passa da altura, com peso pela profundidade.
-- `ceu`: panorama de ceu da Ishtar com o mesmo sol.
+- `ceu`: panorama de ceu fisico da Ishtar com o mesmo sol e genero de
+  nuvem selecionavel, `--genero nome` na CLI e combo na interface,
+  padrao cumulus. Os 10 generos mais sem-nuvem vem da Ishtar 0.3.0.
 - `arvores`: tipo atenuado com a apresentacao da Ishtar das arvores
   do scatter dela, cor de copa por especie.
 - `composto`: iluminacao mais agua mais arvores, a vista de teste
@@ -195,8 +197,9 @@ celulas, agua 50.296.
 Ishtar dentro do Enki com arvores, medido em 2026-12-28:
 
 - Ishtar atualizada no `Cargo.lock` para o commit
-  `d2ac0f1c155027fcff3815b49b05ed4ebd437d39`, o da apresentacao de
-  arvores.
+  `fd8e64a5bd273c235df01445dd666bedd8c74399`, ceu fisico com ozonio e
+  nuvem volumetrica dos 10 generos, pacote v3 com cabecalho de 52
+  bytes e genero no pacote. O cliente do EET le o cabecalho novo.
 - Scatter real dela sobre esse mundo, seed 7: 260.130 props no
   total, 108.652 arvores, BirchTree 46.716, CommonTree 46.206,
   BirchTree_Autumn 8.442, PineTree 6.647, PalmTree 641. Nenhuma
@@ -219,7 +222,11 @@ Ishtar dentro do Enki com arvores, medido em 2026-12-28:
   278.104 bytes, iluminacao 949.241, agua 559.458, ceu 140.369,
   arvores 494.906, composto 522.507. A floresta do mapa satura,
   porque sao 108.652 copas marcadas numa textura de 768x768.
-- Smoke com 28 checagens em 568 ms, tudo passou: fixture 384x384
+- Render do mundo real seed 7 com `--genero cumulonimbus`: camada ceu
+  512x256 em 531,7 ms, pacote 120.397 bytes, amostra em
+  `amostras/ceu.png`. Smoke com ceu cumulus padrao: camada ceu em
+  578,0 ms, pacote servidor para cliente exato com 98.611 bytes.
+- Smoke com 28 checagens em 1.290,9 ms, tudo passou: fixture 384x384
   com scatter real dela sobre ela, 34.594 props e 13.460 arvores,
   BirchTree 4.040, BirchTree_Autumn 724, CommonTree 6.664,
   PalmTree 2.032, nenhuma arvore em agua, marcas da Ishtar so das

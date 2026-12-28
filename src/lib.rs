@@ -4,12 +4,16 @@
 //! do Enki com os shaders da Ishtar, a geracao de arvores e o pacote
 //! de transmissao, antes de tudo isso entrar no Temenanki-Server.
 //!
-//! Responsabilidades, corrigidas pela Haruna em 2026-12-28: o Enki
-//! gera o mundo e espalha a natureza (`terrain::scatter::scatter` de
-//! verdade, sem copia nem versao simplificada aqui), a Ishtar so
-//! mostra (textura, iluminacao, agua, ceu e apresentacao das arvores
-//! geradas por ele, via `ishtar::desenhar_arvores`), e o EET junta e
-//! mostra, no mapa e no 3D (`render3d`, com o `Renderer` dela).
+//! Responsabilidades, corrigidas pela Haruna e por Mateus em
+//! 2026-12-28: o Enki gera o mundo e espalha a natureza
+//! (`terrain::scatter::scatter` de verdade, sem copia nem versao
+//! simplificada aqui), a Ishtar so mostra (textura, iluminacao, ceu,
+//! apresentacao das arvores geradas por ele e a agua inteira, regra,
+//! textura, normal, Fresnel, especular e superficie), e o EET junta
+//! e mostra, no mapa e no 3D (`render3d`, com o `Renderer` dela para
+//! malha, chunks, props e camera, e passe proprio para a agua da
+//! Ishtar). O campo `water` do `.bin` e so gabarito de teste: entra
+//! na concordancia medida, nunca na agua apresentada.
 //!
 //! O que e proposta do EET: a composicao das camadas, o protocolo
 //! local servidor para cliente, a fixture sintetica de teste e o
@@ -24,7 +28,9 @@ use std::time::Instant;
 
 use enki::terrain::scatter::{species_kind, species_name, Kind, Prop};
 use enki::terrain::{Params, World};
-use ishtar::{CamposEnki, GeneroNuvem, MarcaArvore, Mecanismo, Pedido, Textura, Tipo};
+use ishtar::{
+    CamposEnki, GeneroNuvem, MarcaArvore, Mecanismo, Pedido, SuperficieAgua, Textura, Tipo,
+};
 
 pub mod render3d;
 
@@ -43,6 +49,8 @@ pub struct Mundo {
     pub mar_m: f32,
     pub chave: u64,
     pub height: Vec<f32>,
+    /// Campo `water` do `.bin`: gabarito de teste da concordancia,
+    /// nunca entrada da agua da Ishtar.
     pub water: Vec<f32>,
     pub river: Vec<f32>,
     pub temp: Vec<f32>,
@@ -62,15 +70,18 @@ impl Mundo {
     pub fn idx(&self, i: usize, j: usize) -> usize {
         j * self.n + i
     }
-    /// Celulas dentro da forma do mundo e acima da agua.
-    pub fn terra_seca(&self) -> usize {
+    /// Terra seca pelo campo de teste `water`. So estatistica de
+    /// conferencia, nao manda em nada apresentado.
+    pub fn terra_seca_teste(&self) -> usize {
         (0..self.n * self.n)
             .filter(|&k| {
                 self.mask[k] == 1 && self.height[k] > self.mar_m && self.height[k] >= self.water[k]
             })
             .count()
     }
-    pub fn agua(&self) -> usize {
+    /// Celulas com agua pelo campo de teste `water`, gabarito da
+    /// concordancia com a superficie da Ishtar.
+    pub fn agua_teste(&self) -> usize {
         (0..self.n * self.n)
             .filter(|&k| self.mask[k] == 1 && self.water[k] > self.height[k])
             .count()
@@ -378,6 +389,39 @@ pub fn sol_da_hora(hora: f32) -> (f32, f32) {
     (elev, azim)
 }
 
+/// Matriz de confusao da agua da Ishtar contra o gabarito de teste.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConcordanciaAgua {
+    pub verdadeiros_positivos: usize,
+    pub falsos_positivos: usize,
+    pub falsos_negativos: usize,
+    pub verdadeiros_negativos: usize,
+}
+
+impl ConcordanciaAgua {
+    pub fn precisao(&self) -> f64 {
+        let d = self.verdadeiros_positivos + self.falsos_positivos;
+        if d == 0 { 0.0 } else { self.verdadeiros_positivos as f64 / d as f64 }
+    }
+    pub fn revocacao(&self) -> f64 {
+        let d = self.verdadeiros_positivos + self.falsos_negativos;
+        if d == 0 { 0.0 } else { self.verdadeiros_positivos as f64 / d as f64 }
+    }
+    pub fn acuracia(&self) -> f64 {
+        let total = self.verdadeiros_positivos + self.falsos_positivos
+            + self.falsos_negativos + self.verdadeiros_negativos;
+        if total == 0 {
+            0.0
+        } else {
+            (self.verdadeiros_positivos + self.verdadeiros_negativos) as f64 / total as f64
+        }
+    }
+    pub fn iou(&self) -> f64 {
+        let d = self.verdadeiros_positivos + self.falsos_positivos + self.falsos_negativos;
+        if d == 0 { 0.0 } else { self.verdadeiros_positivos as f64 / d as f64 }
+    }
+}
+
 /// Servidor embutido do EET: guarda o mundo, a semente, a hora do sol,
 /// os props do scatter real do Enki e o mecanismo da Ishtar com cache.
 /// O cliente pede camada, o servidor calcula e devolve o pacote
@@ -396,6 +440,8 @@ pub struct Servidor {
     /// Props do scatter real dela, arvores, arbustos, pedras, gramineas
     /// e animais, na ordem que ela devolveu.
     pub props: Vec<Prop>,
+    /// Superficie de agua decidida pela Ishtar, sem o campo `water`.
+    pub superficie: SuperficieAgua,
 }
 
 impl Servidor {
@@ -409,6 +455,18 @@ impl Servidor {
             ..Params::default()
         };
         let props = enki::terrain::scatter::scatter(&mundo_enki, &params);
+        let campos = CamposEnki {
+            n: mundo.n,
+            mundo_m: mundo.mundo_m as f64,
+            mar_m: mundo.mar_m as f64,
+            height: &mundo.height,
+            river: &mundo.river,
+            temp: &mundo.temp,
+            humid: &mundo.humid,
+            mask: &mundo.mask,
+        };
+        let superficie = ishtar::superficie_agua(&campos)
+            .expect("superficie de agua da Ishtar sobre o mundo carregado");
         Servidor {
             mundo,
             semente,
@@ -417,6 +475,7 @@ impl Servidor {
             mecanismo: Mecanismo::novo(),
             mundo_enki,
             props,
+            superficie,
         }
     }
 
@@ -442,6 +501,28 @@ impl Servidor {
         v
     }
 
+    /// Concordancia da superficie da Ishtar contra o campo `water`
+    /// do `.bin`, que aqui e so gabarito de teste. Presenca de agua
+    /// dos dois lados com profundidade maior que 0,05 m, dentro da
+    /// mascara.
+    pub fn concordancia_agua_teste(&self) -> ConcordanciaAgua {
+        let mut c = ConcordanciaAgua::default();
+        for k in 0..self.mundo.n * self.mundo.n {
+            if self.mundo.mask[k] == 0 {
+                continue;
+            }
+            let ishtar = self.superficie.profundidade[k] > 0.05;
+            let gabarito = self.mundo.water[k] > self.mundo.height[k] + 0.05;
+            match (ishtar, gabarito) {
+                (true, true) => c.verdadeiros_positivos += 1,
+                (true, false) => c.falsos_positivos += 1,
+                (false, true) => c.falsos_negativos += 1,
+                (false, false) => c.verdadeiros_negativos += 1,
+            }
+        }
+        c
+    }
+
     /// Marcas para a apresentacao da Ishtar: so arvores, posicao em
     /// metros convertida para celula i/j da grade da textura base e
     /// nome via `species_name` dela. A Ishtar desenha, nao espalha.
@@ -464,7 +545,6 @@ impl Servidor {
             mundo_m: self.mundo.mundo_m as f64,
             mar_m: self.mundo.mar_m as f64,
             height: &self.mundo.height,
-            water: &self.mundo.water,
             river: &self.mundo.river,
             temp: &self.mundo.temp,
             humid: &self.mundo.humid,
@@ -511,9 +591,10 @@ impl Servidor {
     }
 
     /// Cor do terreno pela Ishtar, sem marcador de arvore: iluminacao
-    /// dela misturada com a textura de agua dela onde `water` passa da
-    /// altura, peso por profundidade. E o que substitui `world.color`
-    /// no render 3D dela, onde arvore e modelo, nao marcador.
+    /// dela misturada com a textura de agua dela onde a superficie da
+    /// Ishtar tem profundidade, peso por essa profundidade. E o que
+    /// substitui `world.color` no render 3D dela, onde arvore e
+    /// modelo, nao marcador e a superficie da agua e passe proprio.
     pub fn textura_terreno_ishtar(&mut self) -> Result<Textura, String> {
         let (elev, azim) = sol_da_hora(self.hora);
         let n = self.mundo.n as u32;
@@ -550,12 +631,13 @@ impl Servidor {
         }
     }
 
-    /// Agua da Ishtar so onde o campo `water` do Enki passa da altura.
+    /// Agua da Ishtar so onde a superficie dela tem profundidade.
+    /// O campo `water` do Enki nao participa, e gabarito de teste.
     fn misturar_sobre(&self, mut base: Textura, agua: &Textura) -> Textura {
         let nn = self.mundo.n * self.mundo.n;
         for k in 0..nn {
-            if self.mundo.mask[k] == 1 && self.mundo.water[k] > self.mundo.height[k] {
-                let profundidade = (self.mundo.water[k] - self.mundo.height[k]).clamp(0.0, 60.0) / 60.0;
+            if self.mundo.mask[k] == 1 && self.superficie.profundidade[k] > 0.05 {
+                let profundidade = self.superficie.profundidade[k].clamp(0.0, 60.0) / 60.0;
                 let peso = 0.55 + profundidade * 0.45;
                 for canal in 0..3 {
                     let a = agua.rgba[k * 4 + canal] as f32;
@@ -667,8 +749,8 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
     let inicio = Instant::now();
     let mundo = fixture(semente, 384);
     conferir(mundo.n == 384, format!("fixture 384x384, celula {:.1} m", mundo.celula_m()))?;
-    conferir(mundo.terra_seca() > 10_000, format!("terra seca {} celulas", mundo.terra_seca()))?;
-    conferir(mundo.agua() > 1_000, format!("agua {} celulas", mundo.agua()))?;
+    conferir(mundo.terra_seca_teste() > 10_000, format!("terra seca pelo gabarito {} celulas", mundo.terra_seca_teste()))?;
+    conferir(mundo.agua_teste() > 1_000, format!("agua pelo gabarito {} celulas", mundo.agua_teste()))?;
 
     let caminho = std::env::temp_dir().join("eet-fixture.bin");
     gravar_bin(&mundo, &caminho)?;
@@ -703,6 +785,18 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 && servidor.mundo.height[k] >= servidor.mundo.water[k]
         }),
         "nenhuma arvore em agua ou fora da forma".to_string(),
+    )?;
+    let conc = servidor.concordancia_agua_teste();
+    conferir(
+        conc.acuracia() > 0.90 && servidor.superficie.celulas_com_agua() > 1_000,
+        format!(
+            "agua so da Ishtar contra gabarito water: {} celulas, precisao {:.3}, revocacao {:.3}, acuracia {:.3}, IoU {:.3}",
+            servidor.superficie.celulas_com_agua(),
+            conc.precisao(),
+            conc.revocacao(),
+            conc.acuracia(),
+            conc.iou()
+        ),
     )?;
     conferir(
         servidor.marcas_arvores().len() == servidor.total_arvores(),

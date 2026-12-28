@@ -6,10 +6,13 @@ Ishtar, arvores e pacote de transmissao. Pedido da Haruna para testar
 as pecas juntas antes de elas entrarem no Temenanki-Server separado
 do Client.
 
-Responsabilidades, corrigidas pela Haruna em 2026-12-28: o Enki gera
-o mundo e espalha a natureza, a Ishtar so mostra, e o EET junta e
-mostra no 3D. Nada de espalhamento proprio do EET nem da Ishtar: a
-versao simplificada que existia aqui foi removida.
+Responsabilidades, corrigidas pela Haruna e por Mateus em
+2026-12-28: o Enki gera o mundo e espalha a natureza, a Ishtar so
+mostra, e o EET junta e mostra no 3D. Nada de espalhamento proprio
+do EET nem da Ishtar: a versao simplificada que existia aqui foi
+removida. A agua apresentada e so da Ishtar, regra, textura, normal,
+Fresnel, especular e superficie: o campo `water` do `.bin` e apenas
+gabarito de teste da concordancia, nunca entrada.
 
 O servidor calcula, o cliente recebe pronto. Shader pode ser
 entropico porque roda so no servidor, sem precisao bit a bit como o
@@ -32,18 +35,22 @@ Do Enki, sem copia, pela biblioteca de caminho ao lado:
   moita, Poisson disk, dossel e sub-bosque, arvore, arbusto, pedra,
   graminea e animal. Especie, tipo e altura real vem do catalogo
   dela, `species_name`, `species_kind` e `species_height`.
-- Render 3D inteiro pelo `enki::render::Renderer` publico: malha do
-  terreno em chunks com LOD e recorte por frustum, superficie da
-  agua, pipeline de ceu, modelos modulares dos props e camera. O
-  terreno le `world.color` por celula como cor de vertice, e e ai
-  que a Ishtar entra.
+- Render 3D pelo `enki::render::Renderer` publico: malha do terreno
+  em chunks com LOD e recorte por frustum, pipeline de ceu, modelos
+  modulares dos props e camera. A superficie de agua dela nao
+  desenha aqui: o mundo entregue ao render dela vai com `water`
+  igual a `height`, profundidade zero, e a malha de agua dela nasce
+  vazia. O terreno le `world.color` por celula como cor de vertice,
+  e e ai que a Ishtar entra.
 - App puro delegado para `enki::app`: `run`, `shot`, `gen`, `map`,
   `params`, `species` e `plant` sao os mesmos do binario dela.
 
 Da Ishtar, que so mostra:
 
-- Textura e iluminacao do terreno, textura de agua e panorama de
-  ceu, pelo mecanismo com cache dela.
+- Textura e iluminacao do terreno, panorama de ceu e a agua
+  inteira: regra da superficie sem o campo `water`, textura de cor,
+  mapa de normais, Fresnel de Schlick, especular GGX e nivel por
+  celula, pelo mecanismo com cache dela.
 - Apresentacao das arvores geradas pelo Enki no mapa:
   `ishtar::desenhar_arvores` com marcas `MarcaArvore` so das arvores
   do scatter dela, celula i/j convertida da posicao em metros e nome
@@ -54,14 +61,18 @@ Do EET, que junta:
 
 - Servidor embutido que monta o `World` dela a partir do `.bin`
   carregado ou da fixture, chama o scatter real dela e guarda os
-  props; composicao das camadas; mistura da agua da Ishtar onde o
-  campo `water` passa da altura, com peso por profundidade; hora do
+  props; composicao das camadas; mistura da agua da Ishtar onde a
+  superficie dela tem profundidade, com peso por essa profundidade;
+  concordancia contra o gabarito `water` so como teste; hora do
   dia para elevacao e azimute do sol, conta simples, nasce as 6h,
   culmina ao meio-dia, se poe as 18h.
 - Modulo 3D em `src/render3d.rs`: substitui `world.color` pela
   textura de iluminacao da Ishtar misturada com a agua dela, gera o
   ceu dela em 1024x512 PNG temporario e aponta `ENKI_SKY` antes de
-  `Renderer::new`, converte os props do scatter dela para
+  `Renderer::new`, desenha a superficie de agua da Ishtar em passe
+  proprio depois do render dela, malha dos quads onde a superficie
+  dela tem profundidade com textura e normal dela e shader
+  `src/agua_ishtar.wgsl`, e converte os props do scatter dela para
   `PropInst`, posicao assentada com `ground_at` menos 0,15, altura
   `species_height` vezes escala vezes `scatter_size`, rotacao dela.
 - Laco de janela do `jogar3d` espelhando os controles dela, porque o
@@ -127,11 +138,12 @@ nao foi alterado.
 
 - `tipo`: classificacao da Ishtar direto dos campos do mundo.
 - `iluminacao`: tipo iluminado pelo sol da hora escolhida.
-- `agua`: textura de agua da Ishtar misturada so onde o campo
-  `water` do Enki passa da altura, com peso pela profundidade.
+- `agua`: textura de agua da Ishtar misturada so onde a superficie
+  dela tem profundidade, com peso por essa profundidade. O campo
+  `water` do Enki nao participa, e gabarito de teste.
 - `ceu`: panorama de ceu fisico da Ishtar com o mesmo sol e genero de
   nuvem selecionavel, `--genero nome` na CLI e combo na interface,
-  padrao cumulus. Os 10 generos mais sem-nuvem vem da Ishtar 0.3.0.
+  padrao cumulus. Os 10 generos mais sem-nuvem vem da Ishtar 0.4.0.
 - `arvores`: tipo atenuado com a apresentacao da Ishtar das arvores
   do scatter dela, cor de copa por especie.
 - `composto`: iluminacao mais agua mais arvores, a vista de teste
@@ -247,19 +259,31 @@ Enki 1.2.3 release em 5m03s, mundo seed 7 grade 768 gerado em 1,54 s,
 quadros 3D offscreen pelo `shot` dela com 0 instancias de props,
 porque no app dela props so vem do servidor no modo connect.
 
+Agua so da Ishtar, mundo real seed 7 grade 768: superficie dela com
+52329 celulas, concordancia contra o gabarito `water` com precisao
+0,927, revocacao 0,964, acuracia 0,987 e IoU 0,896. Malha da
+superficie com 64365 vertices e 116816 triangulos, quadros
+`shot3d` 960x540 olhados um a um com a agua dela azul sobre lagos e
+rios, diferenca media de cor contra o quadro sem Ishtar de 18,62
+por canal. Na fixture do smoke, 58773 celulas, precisao 0,952,
+revocacao 1,000, acuracia 0,974 e IoU 0,952. O quadro offscreen
+rodou com SwiftShader como Vulkan de software nesta maquina.
+
 ## Limites honestos
 
 - Fixture nao e mundo do Enki, e so teste unitario do smoke, com
   scatter real dela sobre ela. A prova acima usa `.bin` gerado pelo
   Enki compilado aqui, seed 7. Mundo do cache de Mateus ou da Haruna
   ainda nao foi aberto.
-- Superficie da agua no 3D ainda e o shader dela, sem ponto de
-  injecao de textura: a cor sob a agua e da Ishtar, misturada no
-  `world.color`, e a superficie por cima e dela.
-- Movimento do `jogar3d` e espelhado, nao o app dela rodando: o
-  desenho, a malha, os chunks, a agua, o ceu e os modelos sao dela,
-  o laco de janela e do EET. A proposta de ponto de ligacao para a
-  Haruna esta na secao de responsabilidades.
+- A regra da agua da Ishtar nao copia a hidrologia do Enki:
+  concordancia de 0,987 de acuracia e 0,896 de IoU contra o
+  gabarito no mundo seed 7, com lago sem sorteio e profundidade de
+  rio artistica. Onde ela discorda do gabarito, a agua mostrada e a
+  dela, nao a dele.
+- Movimento do `jogar3d` e espelhado, nao o app dela rodando: a
+  malha, os chunks, o ceu e os modelos sao dela, a agua e da
+  Ishtar e o laco de janela e do EET. A proposta de ponto de
+  ligacao para a Haruna esta na secao de responsabilidades.
 - Props por quadro sao janela ao redor da camera ou amostra na visao
   geral, nao o scatter inteiro de uma vez, porque o `set_props` dela
   nao recorta por distancia. O scatter completo fica guardado e

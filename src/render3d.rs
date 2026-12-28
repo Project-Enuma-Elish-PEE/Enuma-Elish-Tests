@@ -1,13 +1,18 @@
 //! 3D do EET: Ishtar dentro do render do Enki, arvores do scatter dela.
 //!
 //! Responsabilidades neste modulo, sem copia do render dela:
-//! - Dela (Enki): malha do terreno em chunks com LOD, superficie da
-//!   agua, pipeline de ceu, modelos dos props, camera e o desenho
-//!   inteiro, tudo pelo `enki::render::Renderer` publico.
-//! - Da Ishtar: cor do terreno (iluminacao misturada com a textura de
-//!   agua onde `water` passa da altura), panorama de ceu 1024x512 e,
-//!   no mapa 2D, a apresentacao das arvores. Ela so mostra, nao
-//!   espalha nada.
+//! - Dela (Enki): malha do terreno em chunks com LOD, pipeline de
+//!   ceu, modelos dos props, camera e movimento, pelo
+//!   `enki::render::Renderer` publico. A superficie de agua dela nao
+//!   desenha aqui: o mundo entregue ao render dela vai com `water`
+//!   igual a `height`, profundidade zero, entao a malha de agua dela
+//!   nasce vazia.
+//! - Da Ishtar: a agua inteira, regra da superficie sem o campo
+//!   `water`, textura, mapa de normais, Fresnel, especular e o passe
+//!   de superficie desenhado pelo EET depois do render dela, mais cor
+//!   do terreno, panorama de ceu 1024x512 e, no mapa 2D, a
+//!   apresentacao das arvores. Ela so mostra, nao espalha nada. O
+//!   campo `water` do `.bin` e so gabarito de teste da concordancia.
 //! - Do EET: juntar. Troca `world.color` pela textura da Ishtar antes
 //!   de `set_world`, aponta `ENKI_SKY` para o panorama dela antes de
 //!   `Renderer::new`, converte os props do scatter real dela para
@@ -97,6 +102,14 @@ pub struct Preparado {
     pub props: Vec<PropInst>,
     /// Panorama de ceu da Ishtar gravado, apontado em `ENKI_SKY`.
     pub ceu_png: PathBuf,
+    /// Nivel e profundidade da superficie decidida pela Ishtar.
+    pub superficie_nivel: Vec<f32>,
+    pub superficie_profundidade: Vec<f32>,
+    /// Textura de cor e mapa de normais da agua da Ishtar.
+    pub textura_agua: ishtar::Textura,
+    pub textura_normal: ishtar::Textura,
+    /// Elevacao e azimute do sol da hora escolhida.
+    pub sol: (f32, f32),
 }
 
 /// Carrega o mundo, roda o scatter real dela dentro do `Servidor` e
@@ -108,25 +121,25 @@ pub fn preparar(op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
         Some(caminho) => {
             let mundo = carregar_bin(caminho)?;
             println!(
-                "mundo do Enki {}: grade {}x{}, {:.0} m de lado, mar {:.1} m, terra seca {}, agua {}",
+                "mundo do Enki {}: grade {}x{}, {:.0} m de lado, mar {:.1} m, terra seca pelo gabarito {}, agua pelo gabarito {}",
                 caminho.display(),
                 mundo.n,
                 mundo.n,
                 mundo.mundo_m,
                 mundo.mar_m,
-                mundo.terra_seca(),
-                mundo.agua()
+                mundo.terra_seca_teste(),
+                mundo.agua_teste()
             );
             mundo
         }
         None => {
             let mundo = fixture(op.semente, op.grade);
             println!(
-                "fixture sintetica do EET (nao e saida do Enki, mas o scatter sobre ela e o real dela): grade {}x{}, terra seca {}, agua {}",
+                "fixture sintetica do EET (nao e saida do Enki, mas o scatter sobre ela e o real dela): grade {}x{}, terra seca pelo gabarito {}, agua pelo gabarito {}",
                 mundo.n,
                 mundo.n,
-                mundo.terra_seca(),
-                mundo.agua()
+                mundo.terra_seca_teste(),
+                mundo.agua_teste()
             );
             mundo
         }
@@ -140,7 +153,18 @@ pub fn preparar(op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
         servidor.arvores_por_especie()
     );
 
+    let conc = servidor.concordancia_agua_teste();
+    println!(
+        "agua so da Ishtar: {} celulas, concordancia com o gabarito water precisao {:.3} revocacao {:.3} acuracia {:.3} IoU {:.3}",
+        servidor.superficie.celulas_com_agua(),
+        conc.precisao(),
+        conc.revocacao(),
+        conc.acuracia(),
+        conc.iou()
+    );
+
     // cor do terreno: iluminacao da Ishtar misturada com a agua dela
+    // onde a superficie dela tem profundidade
     let textura = servidor.textura_terreno_ishtar()?;
     let mut mundo_ishtar = crate::mundo_enki(&servidor.mundo);
     for (k, cor) in mundo_ishtar.color.iter_mut().enumerate() {
@@ -150,6 +174,19 @@ pub fn preparar(op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
             textura.rgba[k * 4 + 2],
         ];
     }
+
+    // a superficie de agua dela nao desenha: profundidade zero no
+    // mundo entregue ao render dela, a agua e passe proprio da Ishtar
+    mundo_ishtar.water = mundo_ishtar.height.clone();
+
+    // textura e normal da agua da Ishtar para o passe de superficie
+    let (elev, azim) = crate::sol_da_hora(op.hora);
+    let mut pedido_agua = ishtar::Pedido::novo(ishtar::Tipo::Agua, op.semente, 512, 512);
+    pedido_agua.sol_elev = elev;
+    pedido_agua.sol_azim = azim;
+    pedido_agua.tempo = op.hora;
+    let textura_agua = ishtar::gerar(pedido_agua)?;
+    let textura_normal = ishtar::mapa_normal_agua(op.semente, 512, 512, op.hora)?;
 
     // ceu: panorama equiretangular 2:1 da Ishtar, PNG temporario
     let ceu = servidor.textura_ceu(1024, 512)?;
@@ -181,6 +218,11 @@ pub fn preparar(op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
         mundo_original: Arc::new(crate::mundo_enki(&servidor.mundo)),
         props,
         ceu_png,
+        superficie_nivel: servidor.superficie.nivel.clone(),
+        superficie_profundidade: servidor.superficie.profundidade.clone(),
+        textura_agua,
+        textura_normal,
+        sol: (elev, azim),
     };
     Ok((servidor, preparado))
 }
@@ -273,6 +315,304 @@ fn camera_arvores(servidor: &Servidor) -> (Camera, usize, [f32; 3]) {
     (cam, contagem, [cx, chao, cz])
 }
 
+/// Passe de superficie de agua da Ishtar, desenhado pelo EET depois do
+/// render dela: malha dos quads onde a superficie dela tem
+/// profundidade, textura de cor e mapa de normais do nucleo Fortran
+/// dela, Fresnel e especular no `agua_ishtar.wgsl`. A malha de agua
+/// do `Renderer` dela nasce vazia porque o mundo entregue a ele vai
+/// com profundidade zero.
+pub struct AguaIshtar {
+    pipe: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    icount: u32,
+    sol: (f32, f32),
+}
+
+fn subir_textura(r: &Renderer, textura: &ishtar::Textura, rotulo: &str) -> wgpu::TextureView {
+    let (w, h) = (textura.pedido.largura, textura.pedido.altura);
+    let tex = r.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(rotulo),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    r.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &textura.rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    tex.create_view(&Default::default())
+}
+
+impl AguaIshtar {
+    pub fn novo(r: &Renderer, format: wgpu::TextureFormat, prep: &Preparado) -> AguaIshtar {
+        let w = &prep.mundo_ishtar;
+        let n = w.n;
+        let cs = w.cell_size();
+        // vertices na grade do mundo, so onde a Ishtar tem agua ou na
+        // borda dela, nivel dela onde molhado e chao onde seco
+        let mut mapa = vec![-1i32; n * n];
+        let mut verts: Vec<[f32; 4]> = Vec::new();
+        let vertice = |i: usize, j: usize, mapa: &mut Vec<i32>, verts: &mut Vec<[f32; 4]>| -> u32 {
+            let k = j * n + i;
+            if mapa[k] < 0 {
+                mapa[k] = verts.len() as i32;
+                let y = prep.superficie_nivel[k].max(w.height[k]) + 0.06;
+                verts.push([i as f32 * cs, y, j as f32 * cs, prep.superficie_profundidade[k]]);
+            }
+            mapa[k] as u32
+        };
+        let mut idx: Vec<u32> = Vec::new();
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let cantos = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)];
+                let molhado = cantos
+                    .iter()
+                    .any(|&(ci, cj)| prep.superficie_profundidade[cj * n + ci] > 0.05);
+                let dentro = cantos.iter().all(|&(ci, cj)| w.mask[cj * n + ci] == 1);
+                if !molhado || !dentro {
+                    continue;
+                }
+                let ia = vertice(i, j, &mut mapa, &mut verts);
+                let ib = vertice(i + 1, j, &mut mapa, &mut verts);
+                let ic = vertice(i, j + 1, &mut mapa, &mut verts);
+                let id = vertice(i + 1, j + 1, &mut mapa, &mut verts);
+                idx.extend_from_slice(&[ia, ic, ib, ib, ic, id]);
+            }
+        }
+        println!(
+            "superficie de agua da Ishtar: {} vertices, {} triangulos",
+            verts.len(),
+            idx.len() / 3
+        );
+        let vb = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("agua-ishtar-vb"),
+            size: (verts.len() * 16) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let verts_bytes: Vec<u8> = verts.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        r.queue.write_buffer(&vb, 0, &verts_bytes);
+        let ib = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("agua-ishtar-ib"),
+            size: (idx.len() * 4) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let idx_bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
+        r.queue.write_buffer(&ib, 0, &idx_bytes);
+        let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("agua-ishtar-uniform"),
+            size: 112,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vista_cor = subir_textura(r, &prep.textura_agua, "agua-ishtar-cor");
+        let vista_normal = subir_textura(r, &prep.textura_normal, "agua-ishtar-normal");
+        let amost = r.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("agua-ishtar-amost"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bgl = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("agua-ishtar-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("agua-ishtar-bind"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vista_cor) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&vista_normal) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&amost) },
+            ],
+        });
+        let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("agua-ishtar-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let sh = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("agua-ishtar"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("agua_ishtar.wgsl").into()),
+        });
+        let pipe = r.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("agua-ishtar-pipe"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &sh,
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sh,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: enki::render::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        AguaIshtar {
+            pipe,
+            bind,
+            uniform,
+            vb,
+            ib,
+            icount: idx.len() as u32,
+            sol: prep.sol,
+        }
+    }
+
+    /// Desenha a superficie sobre o quadro ja renderizado por ela.
+    pub fn desenhar(
+        &self,
+        r: &Renderer,
+        view: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        cam: &Camera,
+        aspect: f32,
+        far: f32,
+        tempo: f32,
+    ) {
+        if self.icount == 0 {
+            return;
+        }
+        let vp = cam.view_proj(aspect, far);
+        let (elev, azim) = self.sol;
+        let sun = [elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()];
+        let mut dados = [0f32; 28];
+        dados[..16].copy_from_slice(&vp);
+        dados[16..19].copy_from_slice(&cam.eye);
+        dados[20..23].copy_from_slice(&sun);
+        dados[23] = tempo;
+        dados[24] = 0.00016;
+        dados[25] = 256.0;
+        let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
+        r.queue.write_buffer(&self.uniform, 0, &bytes);
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("agua-ishtar"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipe);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_vertex_buffer(0, self.vb.slice(..));
+            pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.icount, 0, 0..1);
+        }
+        r.queue.submit([enc.finish()]);
+    }
+}
+
 /// Renderiza um quadro offscreen e devolve RGBA e chunks desenhados.
 fn quadro(
     r: &mut Renderer,
@@ -280,6 +620,7 @@ fn quadro(
     largura: u32,
     altura: u32,
     far: f32,
+    agua: Option<&AguaIshtar>,
 ) -> Result<(Vec<u8>, usize, usize), String> {
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
     let alvo = r.device.create_texture(&wgpu::TextureDescriptor {
@@ -302,6 +643,9 @@ fn quadro(
     let aspect = largura as f32 / altura as f32;
     r.prefetch(cam, aspect, far);
     r.render(&tview, &dview, cam, aspect, far);
+    if let Some(agua) = agua {
+        agua.desenhar(r, &tview, &dview, cam, aspect, far, 3.0);
+    }
     let (desenhados, residentes) = r.stats();
 
     let bpr = (largura * 4).div_ceil(256) * 256;
@@ -431,7 +775,7 @@ pub fn shot3d(op: &Opcoes3d) -> Result<Vec<PathBuf>, String> {
     let mut sem = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
     sem.set_world(prep.mundo_original.clone(), op.mesh, view);
     sem.set_props(&cameras[0].2);
-    let (rgba_sem, chunks_sem, _) = quadro(&mut sem, &cameras[0].1, largura, altura, far)?;
+    let (rgba_sem, chunks_sem, _) = quadro(&mut sem, &cameras[0].1, largura, altura, far, None)?;
     println!("sem Ishtar, visao geral: {chunks_sem} chunks desenhados");
     drop(sem);
 
@@ -439,12 +783,13 @@ pub fn shot3d(op: &Opcoes3d) -> Result<Vec<PathBuf>, String> {
     std::env::set_var("ENKI_SKY", &prep.ceu_png);
     let mut r = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
     r.set_world(prep.mundo_ishtar.clone(), op.mesh, view);
+    let agua = AguaIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep);
 
     let mut caminhos = Vec::new();
     for (nome, cam, props_quadro) in &cameras {
         r.set_props(props_quadro);
         let t = Instant::now();
-        let (rgba, desenhados, residentes) = quadro(&mut r, cam, largura, altura, far)?;
+        let (rgba, desenhados, residentes) = quadro(&mut r, cam, largura, altura, far, Some(&agua))?;
         let caminho = op.saida.join(format!("{nome}.png"));
         if *nome == "3d-ishtar-visao-geral" {
             println!(
@@ -489,6 +834,14 @@ pub fn shot3d(op: &Opcoes3d) -> Result<Vec<PathBuf>, String> {
 /// o ceu da Ishtar e os props do scatter dela ja dentro.
 struct Jogo {
     mundo: Arc<World>,
+    /// Nivel da superficie da Ishtar na grade do mundo, para nadar.
+    superficie_nivel: Vec<f32>,
+    /// Texturas da agua da Ishtar e sol, para o passe de superficie.
+    textura_agua: ishtar::Textura,
+    textura_normal: ishtar::Textura,
+    superficie_profundidade: Vec<f32>,
+    sol: (f32, f32),
+    agua_gpu: Option<AguaIshtar>,
     /// Scatter completo dela convertido; o quadro recebe a janela.
     props: Vec<PropInst>,
     props_centro: Option<(f32, f32)>,
@@ -514,6 +867,23 @@ struct Jogo {
 }
 
 impl Jogo {
+    /// Nivel da agua da Ishtar em coordenada de mundo, bilinear.
+    fn nivel_agua_at(&self, x: f32, z: f32) -> f32 {
+        let n = self.mundo.n;
+        let cs = self.mundo.cell_size();
+        let max = (n - 1) as f32;
+        let fx = (x / cs).clamp(0.0, max);
+        let fz = (z / cs).clamp(0.0, max);
+        let (i0, j0) = (fx.floor() as usize, fz.floor() as usize);
+        let (i1, j1) = ((i0 + 1).min(n - 1), (j0 + 1).min(n - 1));
+        let (u, v) = (fx - i0 as f32, fz - j0 as f32);
+        let a = self.superficie_nivel[j0 * n + i0] * (1.0 - u)
+            + self.superficie_nivel[j0 * n + i1] * u;
+        let b = self.superficie_nivel[j1 * n + i0] * (1.0 - u)
+            + self.superficie_nivel[j1 * n + i1] * u;
+        a * (1.0 - v) + b * v
+    }
+
     fn current_view(&self) -> f32 {
         if self.walking {
             self.walk_view
@@ -567,7 +937,7 @@ impl Jogo {
             fwd[1] * axes[1] + right[1] * axes[0],
         ];
         let (ex, ez) = (self.cam.eye[0], self.cam.eye[2]);
-        let depth_here = (w.water_at(ex, ez) - w.ground_at(ex, ez)).max(0.0);
+        let depth_here = (self.nivel_agua_at(ex, ez) - w.ground_at(ex, ez)).max(0.0);
         let mut spd = self.walk_speed * self.speed_mult;
         if self.keys.contains(&KeyCode::ShiftLeft) {
             spd *= 3.0;
@@ -603,7 +973,7 @@ impl Jogo {
         }
         let (x, z) = (self.cam.eye[0], self.cam.eye[2]);
         let g = w.ground_at(x, z);
-        let wl = w.water_at(x, z);
+        let wl = self.nivel_agua_at(x, z);
         let eye_h = if crouch { EYE_H * 0.45 } else { EYE_H };
         let target = if wl > g + 1.2 { wl + 0.35 } else { g + eye_h };
         if self.grounded && jump {
@@ -677,6 +1047,27 @@ impl ApplicationHandler for Jogo {
         // ENKI_SKY ja apontado em preparar, antes deste Renderer::new
         let mut renderer = Renderer::new(device, queue, config.format);
         renderer.set_world(self.mundo.clone(), self.mesh, self.current_view());
+        // passe de superficie da Ishtar, com as texturas dela
+        let prep_agua = Preparado {
+            mundo_ishtar: self.mundo.clone(),
+            mundo_original: self.mundo.clone(),
+            props: Vec::new(),
+            ceu_png: PathBuf::new(),
+            superficie_nivel: self.superficie_nivel.clone(),
+            superficie_profundidade: self.superficie_profundidade.clone(),
+            textura_agua: ishtar::Textura {
+                pedido: self.textura_agua.pedido.clone(),
+                rgba: self.textura_agua.rgba.clone(),
+                tempo_geracao: std::time::Duration::ZERO,
+            },
+            textura_normal: ishtar::Textura {
+                pedido: self.textura_normal.pedido.clone(),
+                rgba: self.textura_normal.rgba.clone(),
+                tempo_geracao: std::time::Duration::ZERO,
+            },
+            sol: self.sol,
+        };
+        self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua));
         self.gpu = Some(renderer);
         self.refresh_props();
         let renderer = self.gpu.take().unwrap();
@@ -844,13 +1235,12 @@ impl ApplicationHandler for Jogo {
                         _ => return,
                     };
                     let view = frame.texture.create_view(&Default::default());
-                    g.render(
-                        &view,
-                        depth,
-                        &self.cam,
-                        cfg.width as f32 / cfg.height as f32,
-                        self.world_size * 1.8,
-                    );
+                    let aspect = cfg.width as f32 / cfg.height as f32;
+                    let far = self.world_size * 1.8;
+                    g.render(&view, depth, &self.cam, aspect, far);
+                    if let Some(agua) = self.agua_gpu.as_ref() {
+                        agua.desenhar(g, &view, depth, &self.cam, aspect, far, g.start.elapsed().as_secs_f32());
+                    }
                     g.queue.present(frame);
                 }
             }
@@ -883,6 +1273,12 @@ pub fn jogar3d(op: &Opcoes3d) -> Result<(), String> {
     };
     let mut jogo = Jogo {
         mundo: prep.mundo_ishtar,
+        superficie_nivel: prep.superficie_nivel,
+        textura_agua: prep.textura_agua,
+        textura_normal: prep.textura_normal,
+        superficie_profundidade: prep.superficie_profundidade,
+        sol: prep.sol,
+        agua_gpu: None,
         props: prep.props,
         props_centro: None,
         mesh: op.mesh,

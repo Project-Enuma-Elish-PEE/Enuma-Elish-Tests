@@ -108,25 +108,25 @@ fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
         Some(caminho) => {
             let mundo = carregar_bin(caminho)?;
             println!(
-                "mundo do Enki {}: grade {}x{}, {:.0} m de lado, mar {:.1} m, terra seca {}, agua {}",
+                "mundo do Enki {}: grade {}x{}, {:.0} m de lado, mar {:.1} m, terra seca pelo gabarito {}, agua pelo gabarito {}",
                 caminho.display(),
                 mundo.n,
                 mundo.n,
                 mundo.mundo_m,
                 mundo.mar_m,
-                mundo.terra_seca(),
-                mundo.agua()
+                mundo.terra_seca_teste(),
+                mundo.agua_teste()
             );
             mundo
         }
         None => {
             let mundo = fixture(op.semente, op.grade);
             println!(
-                "fixture sintetica do EET (nao e saida do Enki): grade {}x{}, terra seca {}, agua {}",
+                "fixture sintetica do EET (nao e saida do Enki): grade {}x{}, terra seca pelo gabarito {}, agua pelo gabarito {}",
                 mundo.n,
                 mundo.n,
-                mundo.terra_seca(),
-                mundo.agua()
+                mundo.terra_seca_teste(),
+                mundo.agua_teste()
             );
             mundo
         }
@@ -138,6 +138,15 @@ fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
         servidor.props.len(),
         servidor.total_arvores(),
         servidor.arvores_por_especie()
+    );
+    let conc = servidor.concordancia_agua_teste();
+    println!(
+        "agua so da Ishtar: {} celulas, concordancia com o gabarito water precisao {:.3} revocacao {:.3} acuracia {:.3} IoU {:.3}",
+        servidor.superficie.celulas_com_agua(),
+        conc.precisao(),
+        conc.revocacao(),
+        conc.acuracia(),
+        conc.iou()
     );
     Ok(servidor)
 }

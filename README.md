@@ -111,6 +111,18 @@ nao foi alterado.
   o pacote, servidor e cliente TCP em loopback e o smoke inteiro.
 - `src/render3d.rs`: `shot3d` offscreen e `jogar3d` em janela, com
   Ishtar dentro do render dela e arvores do scatter dela.
+- `src/streaming.rs`: mundo grande sem OOM. Abertura so pelo
+  cabecalho de 36 bytes, regiao por leitura posicionada linha a
+  linha, textura da Ishtar por chunk, scatter real dela por area
+  com halo de 64 celulas, cache de chunks com teto de bytes
+  configuravel e despejo LRU, fila de pedidos com limite e
+  deduplicacao, progresso `PROGRESS` com memoria RSS, pico e
+  cache. Grade acima de 2048 entra em streaming sozinha em
+  `render`, `shot3d` e `jogar3d`: render vira visao geral amostrada
+  1024x1024, 3D trabalha sobre a regiao extraida, padrao 1024 no
+  `shot3d` e 1536 no `jogar3d`, centro no meio do mundo ou em
+  `--centro-i` e `--centro-j`. A interface Java mostra progresso e
+  memoria na barra de status.
 - `src/main.rs`: comandos do EET `fixture`, `render`, `smoke`,
   `serve`, `cliente`, `shot3d` e `jogar3d`, e comandos do Enki puro
   delegados para `enki::app`.
@@ -177,6 +189,8 @@ para compilar a Ishtar e, para a interface, Java 17 ou maior.
 cargo build --release
 ./target/release/eet smoke
 ./target/release/eet render --bin caminho/do/mundo.bin --seed 7 --hora 10.5 --out amostras
+./target/release/eet stream --bin caminho/do/mundo.bin --lado 1024 --chunk 512 --cache-mb 256 --fila 8 --out amostras-stream
+./target/release/eet fixture-stream --grade 8100 --seed 7 --out mundo-sintetico-8100.bin
 ./target/release/eet shot3d --bin caminho/do/mundo.bin --seed 7 --hora 10.5 --out amostras
 ./target/release/eet jogar3d --world-file caminho/do/mundo.bin --seed 7 --hora 10.5 --walk --speed 8 --mesh 1024
 ./target/release/eet fixture --seed 7 --grade 384 --out mundo-teste.bin
@@ -269,6 +283,33 @@ por canal. Na fixture do smoke, 58773 celulas, precisao 0,952,
 revocacao 1,000, acuracia 0,974 e IoU 0,952. O quadro offscreen
 rodou com SwiftShader como Vulkan de software nesta maquina.
 
+Streaming de mundo grande, medido em 2026-12-28 com fixture
+sintetica declarada no formato real, grade 8100x8100, 12 km por
+12 km, arquivo de 1.574.640.036 bytes, 1501,7 MiB, o padrao de
+qualidade da Haruna. Pico RSS por `wait4` e `ru_maxrss`, mesmo
+numero do `/usr/bin/time -v`, que nao existe nesta VM de 7,8 GiB:
+
+- Gerar a fixture em streaming, linha a linha: 25,3 s, pico
+  13,8 MiB.
+- Abrir e renderizar regiao 1024x1024 do centro, 4 chunks de 512,
+  cache com teto de 256 MiB: 4,1 s, pico 97,0 MiB, cache final
+  61,5 MiB, 12.257 props das areas e 667 arvores. Amostras em
+  `amostras-stream/composto-regiao.png` e
+  `amostras-stream/tipo-regiao.png`, olhadas uma a uma. O relevo
+  sintetico e escuro e molhado demais, e fixture, nao mundo dela.
+- `render` das seis camadas em visao geral amostrada 1024x1024:
+  26,0 s, pico 121,1 MiB, quase tudo no ceu cumulus da Ishtar.
+  Amostras em `amostras-stream/visao-geral/`.
+- `shot3d` sobre regiao 1024x1024 extraida: extracao, scatter da
+  area e preparo da Ishtar com pico de 137,0 MiB ate a inicializacao
+  da GPU. Nesta VM sem Vulkan de software carregavel o quadro 3D
+  nao renderizou e o comando saiu com erro limpo de adapter, sem
+  OOM. Na maquina com GPU o `Renderer` dela recebe so a regiao.
+- Mundo pequeno continua igual: smoke com 34 checagens, incluindo
+  abertura so pelo cabecalho, regiao igual ao corte do mundo
+  carregado, cache LRU despejando no teto, fila com limite e
+  amostra. Pico do smoke 35,4 MiB.
+
 ## Limites honestos
 
 - Fixture nao e mundo do Enki, e so teste unitario do smoke, com
@@ -295,7 +336,14 @@ rodou com SwiftShader como Vulkan de software nesta maquina.
 - Janela Swing e janela 3D nao foram abertas na maquina de medicao.
   Compilacao Rust, smoke e quadros 3D offscreen passaram.
 - Servidor TCP e ensaio local em loopback, um cliente por vez, sem
-  autenticacao nem streaming de chunk.
+  autenticacao nem streaming de chunk pela rede.
+- Streaming 3D anda dentro da regiao extraida, 1536 celulas no
+  `jogar3d`: atravessar o mundo inteiro pedindo regiao nova ao
+  cruzar a borda ainda nao existe. Scatter por area enxerga
+  coordenada local, entao nao e bit a bit o scatter do mundo
+  inteiro: proposta para a Haruna e scatter com origem de mundo
+  no Enki. Superficie de agua por chunk tambem decide lago dentro
+  do chunk, com halo so no scatter.
 - Limiares de bioma e cores de copa da Ishtar sao escolha artistica
   declarada, para ajustar com a Haruna.
 

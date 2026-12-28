@@ -20,6 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use eet::streaming::{fixture_stream, progresso, render_regiao, render_visao_geral, MundoStream, OpcoesStream, GRADE_STREAMING};
 use eet::{carregar_bin, cliente_receber, cliente_tcp, fixture, gravar_bin, servir_tcp, smoke, Camada, Servidor};
 
 struct Opcoes {
@@ -38,6 +39,13 @@ struct Opcoes {
     height: u32,
     sets: Vec<(String, String)>,
     genero: ishtar::GeneroNuvem,
+    centro_i: i64,
+    centro_j: i64,
+    lado: usize,
+    chunk: usize,
+    cache_mb: usize,
+    fila: usize,
+    stream: bool,
 }
 
 impl Default for Opcoes {
@@ -58,6 +66,13 @@ impl Default for Opcoes {
             height: 900,
             sets: Vec::new(),
             genero: ishtar::GeneroNuvem::Cumulus,
+            centro_i: -1,
+            centro_j: -1,
+            lado: 1024,
+            chunk: 512,
+            cache_mb: 256,
+            fila: 8,
+            stream: false,
         }
     }
 }
@@ -96,6 +111,13 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
             "--out" => op.saida = PathBuf::from(valor(&mut i)?),
             "--endereco" => op.endereco = valor(&mut i)?,
             "--camada" => op.camada = valor(&mut i)?,
+            "--centro-i" => op.centro_i = valor(&mut i)?.parse().map_err(|_| "centro-i invalido")?,
+            "--centro-j" => op.centro_j = valor(&mut i)?.parse().map_err(|_| "centro-j invalido")?,
+            "--lado" => op.lado = valor(&mut i)?.parse().map_err(|_| "lado invalido")?,
+            "--chunk" => op.chunk = valor(&mut i)?.parse().map_err(|_| "chunk invalido")?,
+            "--cache-mb" | "--memoria-mb" => op.cache_mb = valor(&mut i)?.parse().map_err(|_| "cache-mb invalido")?,
+            "--fila" => op.fila = valor(&mut i)?.parse().map_err(|_| "fila invalida")?,
+            "--stream" => op.stream = true,
             outro => return Err(format!("opcao desconhecida {outro}")),
         }
         i += 1;
@@ -151,6 +173,40 @@ fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
     Ok(servidor)
 }
 
+/// Mundo grande entra em streaming sozinho: grade acima do limite
+/// ou `--stream` forcado, sempre com `.bin`.
+fn streaming_ativo(op: &Opcoes) -> Result<Option<MundoStream>, String> {
+    let Some(caminho) = &op.bin else { return Ok(None) };
+    let stream = MundoStream::abrir(caminho)?;
+    if op.stream || stream.cab.n > GRADE_STREAMING {
+        println!(
+            "streaming: mundo grade {}x{}, {:.0} m de lado, arquivo {:.1} MiB, abertura so pelo cabecalho",
+            stream.cab.n,
+            stream.cab.n,
+            stream.cab.mundo_m,
+            stream.cab.bytes_arquivo as f64 / 1048576.0
+        );
+        Ok(Some(stream))
+    } else {
+        Ok(None)
+    }
+}
+
+fn opcoes_stream(op: &Opcoes) -> OpcoesStream {
+    OpcoesStream {
+        centro_i: op.centro_i,
+        centro_j: op.centro_j,
+        lado: op.lado,
+        chunk: op.chunk,
+        cache_bytes: op.cache_mb * 1024 * 1024,
+        fila_limite: op.fila,
+        semente: op.semente,
+        hora: op.hora,
+        genero_nuvem: op.genero,
+        saida: op.saida.clone(),
+    }
+}
+
 fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
     match comando {
         "fixture" => {
@@ -160,6 +216,9 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             Ok(())
         }
         "render" => {
+            if let Some(stream) = streaming_ativo(op)? {
+                return render_visao_geral(&stream, op.semente, op.hora, op.genero, &op.saida);
+            }
             let mut servidor = servidor_de(op)?;
             std::fs::create_dir_all(&op.saida).map_err(|e| e.to_string())?;
             for camada in Camada::todas() {
@@ -212,6 +271,35 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             }
             Ok(())
         }
+        "stream" => {
+            let Some(caminho) = &op.bin else {
+                return Err("stream precisa de --bin mundo.bin".to_string());
+            };
+            let stream = MundoStream::abrir(caminho)?;
+            println!(
+                "streaming: mundo grade {}x{}, {:.0} m de lado, arquivo {:.1} MiB, abertura so pelo cabecalho",
+                stream.cab.n,
+                stream.cab.n,
+                stream.cab.mundo_m,
+                stream.cab.bytes_arquivo as f64 / 1048576.0
+            );
+            progresso(0.01, "mundo aberto por streaming", 0.0);
+            let caminhos = render_regiao(&stream, &opcoes_stream(op))?;
+            for caminho in caminhos {
+                println!("regiao -> {}", caminho.display());
+            }
+            Ok(())
+        }
+        "fixture-stream" => {
+            let bytes = fixture_stream(&op.saida, op.grade, op.semente)?;
+            println!(
+                "fixture grande sintetica grade {} gravada em {} com {} bytes, em streaming linha a linha",
+                op.grade,
+                op.saida.display(),
+                bytes
+            );
+            Ok(())
+        }
         "shot3d" | "jogar3d" => {
             enki::terrain::tuning::init(&op.sets)?;
             let op3d = eet::render3d::Opcoes3d {
@@ -228,7 +316,25 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 height: op.height,
                 genero_nuvem: op.genero,
             };
-            if comando == "shot3d" {
+            if let Some(stream) = streaming_ativo(op)? {
+                // 3D sobre a regiao pedida, extraida por leitura
+                // posicionada: o Renderer dela nunca ve a grade inteira
+                let lado = if comando == "shot3d" { op.lado } else { op.lado.max(1536) };
+                let centro_i = if op.centro_i < 0 { stream.cab.n as i64 / 2 } else { op.centro_i };
+                let centro_j = if op.centro_j < 0 { stream.cab.n as i64 / 2 } else { op.centro_j };
+                progresso(0.05, "extraindo regiao do mundo grande", 0.0);
+                let mundo = stream.extrair_mundo(centro_i, centro_j, lado)?;
+                println!(
+                    "streaming 3D: regiao {}x{} em torno de ({}, {}) do mundo grade {}",
+                    lado, lado, centro_i, centro_j, stream.cab.n
+                );
+                progresso(0.15, "regiao extraida, scatter e Ishtar sobre a regiao", 0.0);
+                if comando == "shot3d" {
+                    eet::render3d::shot3d_de_mundo(&op3d, mundo)?;
+                } else {
+                    eet::render3d::jogar3d_de_mundo(&op3d, mundo)?;
+                }
+            } else if comando == "shot3d" {
                 eet::render3d::shot3d(&op3d)?;
             } else {
                 eet::render3d::jogar3d(&op3d)?;
@@ -236,7 +342,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             Ok(())
         }
         outro => Err(format!(
-            "comando desconhecido {outro}. Use fixture, render, smoke, serve, cliente, shot3d ou jogar3d."
+            "comando desconhecido {outro}. Use fixture, fixture-stream, render, stream, smoke, serve, cliente, shot3d ou jogar3d."
         )),
     }
 }
@@ -244,7 +350,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
-        eprintln!("uso: eet <fixture|render|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--endereco host:porta] [--camada nome] [--genero nome] [--walk] [--speed N] [--mesh N]");
+        eprintln!("uso: eet <fixture|fixture-stream|render|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--walk] [--speed N] [--mesh N]");
         eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };

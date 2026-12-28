@@ -33,6 +33,7 @@ use ishtar::{
 };
 
 pub mod render3d;
+pub mod streaming;
 
 // ---------------------------------------------------------------- mundo
 
@@ -189,6 +190,12 @@ pub fn gravar_bin(mundo: &Mundo, caminho: &Path) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------- ruido
+
+/// Hash deterministico 0..1, exposto para a fixture grande em
+/// streaming usar a mesma realizacao de ruido.
+pub fn hash01_publico(semente: i64, x: i64, y: i64) -> f64 {
+    hash01(semente, x, y)
+}
 
 fn hash01(semente: i64, x: i64, y: i64) -> f64 {
     let mut h = (semente as u64) ^ 0x9E37_79B9_7F4A_7C15;
@@ -851,6 +858,53 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
     let mut assinatura = std::fs::read(&caminho).map_err(|e| e.to_string())?;
     assinatura[0] = b'X';
     conferir(carregar_bin_bytes(&assinatura).is_err(), "erro limpo em assinatura invalida".to_string())?;
+
+    // streaming: abertura so pelo cabecalho, regiao igual ao corte
+    // da fixture, cache LRU com teto e fila com limite
+    {
+        use crate::streaming::{CacheChunks, FilaChunks, MundoStream};
+        let stream = MundoStream::abrir(&caminho)?;
+        conferir(
+            stream.cab.n == 384 && stream.cab.bytes_arquivo == 36 + 384 * 384 * 24,
+            format!(
+                "streaming abre so pelo cabecalho, grade {} arquivo {} bytes",
+                stream.cab.n, stream.cab.bytes_arquivo
+            ),
+        )?;
+        let regiao = stream.ler_regiao(100, 50, 64)?;
+        conferir(
+            regiao.height[0] == mundo.height[mundo.idx(100, 50)]
+                && regiao.mask[63 * 64 + 63] == mundo.mask[mundo.idx(163, 113)],
+            "streaming regiao igual ao corte do mundo carregado".to_string(),
+        )?;
+        // teto de 2 chunks de 64: o terceiro despeja o mais velho
+        let teto = 64 * 64 * 24 * 2;
+        let mut cache = CacheChunks::novo(teto);
+        let _ = cache.obter(&stream, 0, 0, 64)?;
+        let _ = cache.obter(&stream, 64, 0, 64)?;
+        let _ = cache.obter(&stream, 0, 0, 64)?;
+        let _ = cache.obter(&stream, 128, 0, 64)?;
+        conferir(
+            cache.bytes <= teto && cache.despejos == 1 && cache.acertos == 1,
+            format!(
+                "cache LRU com teto {} bytes, despejos {}, acertos {}",
+                cache.bytes, cache.despejos, cache.acertos
+            ),
+        )?;
+        let mut fila = FilaChunks::nova(2);
+        let _ = fila.enfileirar((0, 0, 64))?;
+        let repetido = fila.enfileirar((0, 0, 64))?;
+        let _ = fila.enfileirar((64, 0, 64))?;
+        conferir(
+            !repetido && fila.enfileirar((128, 0, 64)).is_err() && fila.pendentes() == 2,
+            "fila de chunks com limite e deduplicacao".to_string(),
+        )?;
+        let amostra = stream.ler_amostra(128)?;
+        conferir(
+            amostra.n == 128 && amostra.height[0] == mundo.height[0],
+            "streaming amostra do mundo inteiro em grade menor".to_string(),
+        )?;
+    }
 
     // camera do Enki, a mesma do Jogar 3D: direcao unitaria, mouse
     // (yaw/pitch) muda a vista e WASD desloca o olho no plano

@@ -144,6 +144,13 @@ pub fn preparar(op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
             mundo
         }
     };
+    preparar_de_mundo(mundo, op)
+}
+
+/// Prepara cor, ceu e props sobre um mundo ja em memoria. No
+/// streaming de mundo grande esse mundo e so a regiao extraida por
+/// leitura posicionada, nunca a grade inteira.
+pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
     let mut servidor = Servidor::novo(mundo, op.semente, op.hora);
     servidor.genero_nuvem = op.genero_nuvem;
     println!(
@@ -740,8 +747,18 @@ fn props_amostra(props: &[PropInst], passo: usize) -> Vec<PropInst> {
 /// mesmo quadro sem Ishtar, cor original do `.bin` e ceu procedural
 /// dela, na camera da visao geral.
 pub fn shot3d(op: &Opcoes3d) -> Result<Vec<PathBuf>, String> {
-    let inicio = Instant::now();
     let (servidor, prep) = preparar(op)?;
+    shot3d_preparado(op, servidor, prep)
+}
+
+/// `shot3d` sobre uma regiao extraida em streaming de mundo grande.
+pub fn shot3d_de_mundo(op: &Opcoes3d, mundo: crate::Mundo) -> Result<Vec<PathBuf>, String> {
+    let (servidor, prep) = preparar_de_mundo(mundo, op)?;
+    shot3d_preparado(op, servidor, prep)
+}
+
+fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Result<Vec<PathBuf>, String> {
+    let inicio = Instant::now();
     std::fs::create_dir_all(&op.saida).map_err(|e| e.to_string())?;
     let (largura, altura) = (960u32, 540u32);
     let far = prep.mundo_ishtar.world * 1.8;
@@ -1259,6 +1276,17 @@ impl ApplicationHandler for Jogo {
 /// scatter dela. Sem display nao abre, e o erro diz isso sem panic.
 pub fn jogar3d(op: &Opcoes3d) -> Result<(), String> {
     let (_servidor, prep) = preparar(op)?;
+    jogar3d_preparado(op, prep)
+}
+
+/// `jogar3d` sobre uma regiao extraida em streaming de mundo grande:
+/// a janela anda dentro da regiao carregada, sem o mundo inteiro.
+pub fn jogar3d_de_mundo(op: &Opcoes3d, mundo: crate::Mundo) -> Result<(), String> {
+    let (_servidor, prep) = preparar_de_mundo(mundo, op)?;
+    jogar3d_preparado(op, prep)
+}
+
+fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado) -> Result<(), String> {
     let world_size = prep.mundo_ishtar.world;
     let cam = if op.walk {
         camera_andando(&prep.mundo_ishtar)

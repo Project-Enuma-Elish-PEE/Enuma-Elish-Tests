@@ -102,6 +102,7 @@ public final class Eet extends JFrame {
     private final JButton stop = new JButton("Parar");
     private final JTextArea log = new JTextArea(10, 80);
     private final JLabel status = new JLabel(" pronto");
+    private final JLabel memoria = new JLabel(" memoria -");
     private final JProgressBar progressBar = new JProgressBar(0, 100);
     private volatile Process processo;
     private volatile boolean rodando;
@@ -310,7 +311,10 @@ public final class Eet extends JFrame {
         JPanel p = new JPanel(new BorderLayout(8, 0));
         p.setBorder(new EmptyBorder(2, 8, 2, 8));
         p.add(status, BorderLayout.WEST);
-        p.add(progressBar, BorderLayout.EAST);
+        JPanel direita = new JPanel(new BorderLayout(8, 0));
+        direita.add(memoria, BorderLayout.WEST);
+        direita.add(progressBar, BorderLayout.EAST);
+        p.add(direita, BorderLayout.EAST);
         return p;
     }
 
@@ -323,6 +327,10 @@ public final class Eet extends JFrame {
             progressBar.setIndeterminate(false);
             progressBar.setValue(Math.max(0, Math.min(100, pct)));
             progressBar.setString(pct + "% " + stage);
+            // etapa do streaming carrega "memoria X MiB pico Y MiB
+            // cache Z MiB": vira rotulo fixo na barra de status
+            int m = stage.indexOf("memoria ");
+            if (m >= 0) memoria.setText(" " + stage.substring(m) + " ");
         } catch (RuntimeException ignored) {
             // linha malformada: ignora
         }

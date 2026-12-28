@@ -50,8 +50,10 @@ import java.util.stream.Stream;
  * assíncrono com Parar, config persistida em eet.properties, validações
  * antes de rodar e arrastar .bin para dentro da janela.
  *
- * O 3D é o app da Haruna como biblioteca (enki::app): o botão Jogar
- * chama `eet run --world-file ...` e o movimento é o dela, WASD move,
+ * O 3D junta as peças: mundo e scatter do Enki, cor, água e céu da
+ * Ishtar dentro do render dela, árvores dela como modelo. O botão
+ * Jogar chama `eet jogar3d --world-file ... --seed ... --hora ...`
+ * e o movimento espelha o dela, WASD move,
  * Shift corre, Espaço pula ou sobe, Ctrl desce ou agacha, F alterna
  * andar e voar, roda do mouse muda a velocidade, clique captura o
  * mouse, Esc libera ou sai.
@@ -211,7 +213,7 @@ public final class Eet extends JFrame {
         int h = (int) longCfg("winH", 840);
         setSize(Math.max(900, Math.min(w, scr.width)), Math.max(600, Math.min(h, scr.height)));
         setLocationRelativeTo(null);
-        append("EET pronto. Jogar 3D abre o mundo no app do Enki, com o movimento dela.");
+        append("EET pronto. Jogar 3D abre o mundo do Enki com Ishtar dentro e árvores do scatter dela.");
     }
 
     // ================================================================ config
@@ -902,12 +904,49 @@ public final class Eet extends JFrame {
         return comando;
     }
 
+    /** Jogar 3D do EET: jogar3d com seed e hora da interface, mundo e
+     *  scatter do Enki, cor, água e céu da Ishtar dentro do render dela. */
+    private List<String> comandoJogar3d() {
+        collectTuning();
+        List<String> comando = new ArrayList<>();
+        comando.add(binary.getText().trim());
+        comando.add("jogar3d");
+        String mundo = worldFile.getText().trim();
+        if (!mundo.isEmpty()) {
+            comando.add("--world-file");
+            comando.add(mundo);
+        }
+        comando.add("--seed");
+        comando.add(String.valueOf(num(seed).longValue()));
+        comando.add("--hora");
+        comando.add(String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0));
+        comando.add("--mesh");
+        comando.add(String.valueOf(num(mesh).intValue()));
+        if (num(view).doubleValue() > 0) {
+            comando.add("--view");
+            comando.add(String.format(Locale.ROOT, "%.0f", num(view).doubleValue()));
+        }
+        comando.add("--speed");
+        comando.add(String.format(Locale.ROOT, "%.1f", num(speed).doubleValue()));
+        comando.add("--w");
+        comando.add(String.valueOf(num(width).intValue()));
+        comando.add("--h");
+        comando.add(String.valueOf(num(height).intValue()));
+        if (walk.isSelected()) comando.add("--walk");
+        tuning.forEach((k, v) -> {
+            comando.add("--set");
+            comando.add(k + "=" + v);
+        });
+        return comando;
+    }
+
     private void jogar3d() {
         if (!validateBinary() || !validateWorld()) return;
-        append("abrindo o mundo em 3D. WASD move, Shift corre, Espaço pula/sobe, "
+        append("abrindo o mundo em 3D com Ishtar dentro e árvores do scatter do Enki. "
+            + "WASD move, Shift corre, Espaço pula/sobe, "
             + "Ctrl desce, F alterna andar/voar, roda muda a velocidade, "
             + "clique captura o mouse, Esc libera/sai.");
-        startEngine(comandoEnki("run"), "3D");
+        startEngine(comandoJogar3d(), "3D");
     }
 
     private void renderizar() {

@@ -437,6 +437,9 @@ version = "0.2.0"
 dependencies = [
  "enki",
  "ishtar",
+ "pollster",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]
@@ -857,7 +860,7 @@ dependencies = [
 [[package]]
 name = "ishtar"
 version = "0.2.0"
-source = "git+https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor#1179b40863e4168df739c49581afa3b8d503c35a"
+source = "git+https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor#d2ac0f1c155027fcff3815b49b05ed4ebd437d39"
 
 [[package]]
 name = "itertools"

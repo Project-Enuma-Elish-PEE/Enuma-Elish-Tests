@@ -4,15 +4,17 @@
 //! do Enki com os shaders da Ishtar, a geracao de arvores e o pacote
 //! de transmissao, antes de tudo isso entrar no Temenanki-Server.
 //!
-//! O que e do Enki: o formato do `.bin` de mundo, lido em
-//! `Enki-Open-WorldGenerator/src/persist.rs`, e o contrato dos campos
-//! do `World` em `src/terrain/mod.rs`. As especies e tolerancias de
-//! arvore vem de `src/terrain/scatter.rs`.
+//! Responsabilidades, corrigidas pela Haruna em 2026-12-28: o Enki
+//! gera o mundo e espalha a natureza (`terrain::scatter::scatter` de
+//! verdade, sem copia nem versao simplificada aqui), a Ishtar so
+//! mostra (textura, iluminacao, agua, ceu e apresentacao das arvores
+//! geradas por ele, via `ishtar::desenhar_arvores`), e o EET junta e
+//! mostra, no mapa e no 3D (`render3d`, com o `Renderer` dela).
 //!
-//! O que e proposta do EET: o espalhamento simplificado de arvores
-//! sobre o `.bin` carregado, a composicao das camadas, o protocolo
-//! local servidor para cliente e a fixture sintetica de teste. Nada
-//! disso e API existente do Enki, da Ishtar ou do Temenanki.
+//! O que e proposta do EET: a composicao das camadas, o protocolo
+//! local servidor para cliente, a fixture sintetica de teste e o
+//! laco de janela do `jogar3d` espelhando os controles dela, porque
+//! o app dela nao expoe injecao de textura nem props locais.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -20,7 +22,11 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Instant;
 
-use ishtar::{CamposEnki, Mecanismo, Pedido, Textura, Tipo};
+use enki::terrain::scatter::{species_kind, species_name, Kind, Prop};
+use enki::terrain::{Params, World};
+use ishtar::{CamposEnki, MarcaArvore, Mecanismo, Pedido, Textura, Tipo};
+
+pub mod render3d;
 
 // ---------------------------------------------------------------- mundo
 
@@ -297,123 +303,24 @@ fn cor_bioma(h: f32, t: f32, um: f32, rio: f32) -> [u8; 3] {
     [vermelho, verde, 52]
 }
 
-// ---------------------------------------------------------------- arvores
+// ---------------------------------------------------------------- scatter dela
 
-/// Especie de arvore com as tolerancias lidas em `scatter.rs` do Enki:
-/// faixa de temperatura, faixa de umidade, faixa de altitude acima do
-/// mar, inclinacao maxima, margem de agua, peso e altura real.
-pub struct Especie {
-    pub nome: &'static str,
-    pub t: (f32, f32),
-    pub h: (f32, f32),
-    pub alt: (f32, f32),
-    pub inclinacao: f32,
-    pub margem: bool,
-    pub peso: f32,
-    pub altura_m: f32,
-    pub copa: [u8; 3],
-}
-
-/// Arvores do catalogo do Enki, com cor de copa proposta pelo EET para
-/// o marcador no mapa.
-pub static ARVORES: &[Especie] = &[
-    Especie { nome: "PineTree", t: (0.00, 0.30), h: (0.35, 0.90), alt: (800.0, 3200.0), inclinacao: 1.4, margem: false, peso: 1.2, altura_m: 22.0, copa: [34, 84, 48] },
-    Especie { nome: "BirchTree", t: (0.28, 0.58), h: (0.35, 0.80), alt: (0.0, 1800.0), inclinacao: 1.2, margem: false, peso: 1.0, altura_m: 18.0, copa: [96, 150, 70] },
-    Especie { nome: "BirchTree_Autumn", t: (0.30, 0.55), h: (0.25, 0.60), alt: (0.0, 1500.0), inclinacao: 1.2, margem: false, peso: 0.4, altura_m: 16.0, copa: [196, 128, 44] },
-    Especie { nome: "CommonTree", t: (0.36, 0.66), h: (0.38, 0.80), alt: (0.0, 1700.0), inclinacao: 1.1, margem: false, peso: 1.1, altura_m: 15.0, copa: [52, 118, 52] },
-    Especie { nome: "PalmTree", t: (0.70, 1.00), h: (0.55, 1.00), alt: (0.0, 700.0), inclinacao: 0.9, margem: false, peso: 1.2, altura_m: 12.0, copa: [66, 168, 92] },
-    Especie { nome: "Willow", t: (0.30, 0.85), h: (0.50, 1.00), alt: (0.0, 1300.0), inclinacao: 0.7, margem: true, peso: 1.0, altura_m: 12.0, copa: [88, 146, 84] },
-];
-
-#[derive(Clone, Copy, Debug)]
-pub struct Arvore {
-    pub i: usize,
-    pub j: usize,
-    pub especie: usize,
-    pub escala: f32,
-}
-
-fn faixa(v: f32, faixa: (f32, f32)) -> f32 {
-    if v < faixa.0 || v > faixa.1 {
-        0.0
-    } else {
-        let meio = (faixa.0 + faixa.1) / 2.0;
-        let meia = ((faixa.1 - faixa.0) / 2.0).max(1e-6);
-        1.0 - ((v - meio) / meia).abs() * 0.5
+/// Monta o `World` do Enki a partir do mundo carregado ou da fixture,
+/// campo a campo, sem reinterpretar nada: e esse mundo que o scatter
+/// real dela e o render dela consomem.
+pub fn mundo_enki(mundo: &Mundo) -> World {
+    World {
+        n: mundo.n,
+        world: mundo.mundo_m,
+        sea: mundo.mar_m,
+        height: mundo.height.clone(),
+        water: mundo.water.clone(),
+        river: mundo.river.clone(),
+        temp: mundo.temp.clone(),
+        humid: mundo.humid.clone(),
+        color: mundo.color.clone(),
+        mask: mundo.mask.clone(),
     }
-}
-
-/// Espalhamento de arvores proposto pelo EET, simplificado a partir do
-/// desenho do `scatter.rs` do Enki: aptidao por tolerancia da especie,
-/// mascara de moita por ruido de baixa frequencia, nada em agua, rio ou
-/// fora da forma, distancia minima entre troncos. Nao e o scatter do
-/// Enki: o dele tem Poisson disk, camadas de floresta, arbusto, pedra,
-/// graminea e animal, e recalcula por area no servidor.
-pub fn espalhar_arvores(mundo: &Mundo, semente: i64) -> Vec<Arvore> {
-    let n = mundo.n;
-    let celula = mundo.celula_m();
-    let mut arvores = Vec::new();
-    let mut ocupadas: HashMap<(i64, i64), ()> = HashMap::new();
-    // passo em celulas para o mapa de teste nao virar sopa de marcador
-    let passo = (n / 256).max(1);
-    for j in (0..n).step_by(passo) {
-        for i in (0..n).step_by(passo) {
-            let k = mundo.idx(i, j);
-            if mundo.mask[k] == 0 || mundo.height[k] <= mundo.mar_m || mundo.height[k] < mundo.water[k] || mundo.river[k] > 0.3 {
-                continue;
-            }
-            let i1 = (i + 1).min(n - 1);
-            let j1 = (j + 1).min(n - 1);
-            let gx = (mundo.height[mundo.idx(i1, j)] - mundo.height[k]) / celula;
-            let gz = (mundo.height[mundo.idx(i, j1)] - mundo.height[k]) / celula;
-            let inclinacao = (gx * gx + gz * gz).sqrt();
-            let perto_agua = [
-                (i.saturating_sub(1), j),
-                (i1, j),
-                (i, j.saturating_sub(1)),
-                (i, j1),
-            ]
-            .iter()
-            .any(|&(a, b)| {
-                let kk = mundo.idx(a, b);
-                mundo.water[kk] > mundo.height[kk] || mundo.river[kk] > 0.3
-            });
-            let moita = fbm(
-                semente + 55,
-                i as f64 / n as f64 * 7.0,
-                j as f64 / n as f64 * 7.0,
-                3,
-            );
-            let mut melhor: Option<(usize, f32)> = None;
-            for (e, esp) in ARVORES.iter().enumerate() {
-                if esp.margem && !perto_agua {
-                    continue;
-                }
-                if inclinacao > esp.inclinacao {
-                    continue;
-                }
-                let aptidao = faixa(mundo.temp[k], esp.t)
-                    * faixa(mundo.humid[k], esp.h)
-                    * faixa(mundo.height[k] - mundo.mar_m, esp.alt)
-                    * esp.peso;
-                if aptidao > 0.0 && melhor.map_or(true, |(_, a)| aptidao > a) {
-                    melhor = Some((e, aptidao));
-                }
-            }
-            let Some((especie, aptidao)) = melhor else { continue };
-            let chance = aptidao as f64 * (0.02 + moita * moita * 0.35);
-            if hash01(semente + 77, i as i64, j as i64) > chance {
-                continue;
-            }
-            let chave_grade = ((i / (passo * 2)) as i64, (j / (passo * 2)) as i64);
-            if ocupadas.insert(chave_grade, ()).is_some() {
-                continue;
-            }
-            let escala = 0.75 + hash01(semente + 91, i as i64, j as i64) as f32 * 0.6;
-            arvores.push(Arvore { i, j, especie, escala });
-        }
-    }
-    arvores
 }
 
 // ---------------------------------------------------------------- camadas
@@ -471,28 +378,81 @@ pub fn sol_da_hora(hora: f32) -> (f32, f32) {
     (elev, azim)
 }
 
-/// Servidor embutido do EET: guarda o mundo, a semente, a hora do sol
-/// e o mecanismo da Ishtar com cache. O cliente pede camada, o
-/// servidor calcula e devolve o pacote pronto, igual ao desenho do
-/// Temenanki-Server futuro, so que no mesmo processo ou em loopback.
+/// Servidor embutido do EET: guarda o mundo, a semente, a hora do sol,
+/// os props do scatter real do Enki e o mecanismo da Ishtar com cache.
+/// O cliente pede camada, o servidor calcula e devolve o pacote
+/// pronto, igual ao desenho do Temenanki-Server futuro, so que no
+/// mesmo processo ou em loopback. Espalhamento nao mora aqui: quem
+/// decide onde cada prop nasce e o `scatter` dela.
 pub struct Servidor {
     pub mundo: Mundo,
     pub semente: i64,
     pub hora: f32,
     mecanismo: Mecanismo,
-    pub arvores: Vec<Arvore>,
+    /// Mundo no tipo dela, o mesmo que o scatter e o render consomem.
+    pub mundo_enki: World,
+    /// Props do scatter real dela, arvores, arbustos, pedras, gramineas
+    /// e animais, na ordem que ela devolveu.
+    pub props: Vec<Prop>,
 }
 
 impl Servidor {
     pub fn novo(mundo: Mundo, semente: i64, hora: f32) -> Servidor {
-        let arvores = espalhar_arvores(&mundo, semente);
+        let mundo_enki = mundo_enki(&mundo);
+        let params = Params {
+            seed: semente as u32,
+            n: mundo.n,
+            world: mundo.mundo_m,
+            sea: mundo.mar_m,
+            ..Params::default()
+        };
+        let props = enki::terrain::scatter::scatter(&mundo_enki, &params);
         Servidor {
             mundo,
             semente,
             hora,
             mecanismo: Mecanismo::novo(),
-            arvores,
+            mundo_enki,
+            props,
         }
+    }
+
+    /// So as arvores do scatter dela.
+    pub fn arvores(&self) -> impl Iterator<Item = &Prop> {
+        self.props
+            .iter()
+            .filter(|q| species_kind(q.species) == Kind::Tree)
+    }
+
+    pub fn total_arvores(&self) -> usize {
+        self.arvores().count()
+    }
+
+    /// Arvores por especie, nome do catalogo dela, ordenado por nome.
+    pub fn arvores_por_especie(&self) -> Vec<(&'static str, usize)> {
+        let mut mapa: HashMap<&'static str, usize> = HashMap::new();
+        for q in self.arvores() {
+            *mapa.entry(species_name(q.species)).or_default() += 1;
+        }
+        let mut v: Vec<_> = mapa.into_iter().collect();
+        v.sort();
+        v
+    }
+
+    /// Marcas para a apresentacao da Ishtar: so arvores, posicao em
+    /// metros convertida para celula i/j da grade da textura base e
+    /// nome via `species_name` dela. A Ishtar desenha, nao espalha.
+    pub fn marcas_arvores(&self) -> Vec<MarcaArvore> {
+        let celula = self.mundo.celula_m();
+        let max = self.mundo.n - 1;
+        self.arvores()
+            .map(|q| MarcaArvore {
+                i: ((q.x / celula).round().max(0.0) as usize).min(max),
+                j: ((q.z / celula).round().max(0.0) as usize).min(max),
+                especie: species_name(q.species),
+                escala: q.scale,
+            })
+            .collect()
     }
 
     fn campos(&self) -> CamposEnki<'_> {
@@ -516,12 +476,7 @@ impl Servidor {
         match camada {
             Camada::Tipo => ishtar::gerar_campos(&self.campos(), false, elev, azim),
             Camada::Iluminacao => ishtar::gerar_campos(&self.campos(), true, elev, azim),
-            Camada::Ceu => {
-                let mut pedido = Pedido::novo(Tipo::Ceu, self.semente, 512, 256);
-                pedido.sol_elev = elev;
-                pedido.sol_azim = azim;
-                Ok(self.mecanismo.atender(pedido)?.0)
-            }
+            Camada::Ceu => self.textura_ceu(512, 256),
             Camada::Agua => {
                 let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n, n);
                 pedido.sol_elev = elev;
@@ -532,19 +487,39 @@ impl Servidor {
             }
             Camada::Arvores => {
                 let base = ishtar::gerar_campos(&self.campos(), false, elev, azim)?;
-                Ok(self.desenhar_arvores(base, true))
+                Ok(ishtar::desenhar_arvores(base, &self.marcas_arvores(), true))
             }
             Camada::Composto => {
-                let base = ishtar::gerar_campos(&self.campos(), true, elev, azim)?;
-                let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n, n);
-                pedido.sol_elev = elev;
-                pedido.sol_azim = azim;
-                pedido.tempo = self.hora;
-                let agua = self.mecanismo.atender(pedido)?.0;
-                let com_agua = self.misturar_sobre(base, &agua);
-                Ok(self.desenhar_arvores(com_agua, false))
+                let base = self.textura_terreno_ishtar()?;
+                Ok(ishtar::desenhar_arvores(base, &self.marcas_arvores(), false))
             }
         }
+    }
+
+    /// Panorama de ceu da Ishtar no tamanho pedido, com o sol da hora.
+    /// No 3D sai 1024x512 e entra no pipeline de ceu dela via ENKI_SKY.
+    pub fn textura_ceu(&mut self, largura: u32, altura: u32) -> Result<Textura, String> {
+        let (elev, azim) = sol_da_hora(self.hora);
+        let mut pedido = Pedido::novo(Tipo::Ceu, self.semente, largura, altura);
+        pedido.sol_elev = elev;
+        pedido.sol_azim = azim;
+        Ok(self.mecanismo.atender(pedido)?.0)
+    }
+
+    /// Cor do terreno pela Ishtar, sem marcador de arvore: iluminacao
+    /// dela misturada com a textura de agua dela onde `water` passa da
+    /// altura, peso por profundidade. E o que substitui `world.color`
+    /// no render 3D dela, onde arvore e modelo, nao marcador.
+    pub fn textura_terreno_ishtar(&mut self) -> Result<Textura, String> {
+        let (elev, azim) = sol_da_hora(self.hora);
+        let n = self.mundo.n as u32;
+        let base = ishtar::gerar_campos(&self.campos(), true, elev, azim)?;
+        let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n, n);
+        pedido.sol_elev = elev;
+        pedido.sol_azim = azim;
+        pedido.tempo = self.hora;
+        let agua = self.mecanismo.atender(pedido)?.0;
+        Ok(self.misturar_sobre(base, &agua))
     }
 
     fn misturar_agua(&self, agua: Textura) -> Textura {
@@ -582,42 +557,6 @@ impl Servidor {
                     let a = agua.rgba[k * 4 + canal] as f32;
                     let b = base.rgba[k * 4 + canal] as f32;
                     base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)) as u8;
-                }
-            }
-        }
-        base
-    }
-
-    fn desenhar_arvores(&self, mut base: Textura, atenuar_fundo: bool) -> Textura {
-        let n = self.mundo.n;
-        if atenuar_fundo {
-            for px in base.rgba.chunks_exact_mut(4) {
-                px[0] = (px[0] as f32 * 0.55) as u8;
-                px[1] = (px[1] as f32 * 0.55) as u8;
-                px[2] = (px[2] as f32 * 0.55) as u8;
-            }
-        }
-        let raio_base = ((n as f32 / 256.0) * 1.7).max(1.2);
-        for arvore in &self.arvores {
-            let copa = ARVORES[arvore.especie].copa;
-            let raio = (raio_base * arvore.escala).ceil() as i64;
-            for dj in -raio..=raio {
-                for di in -raio..=raio {
-                    if di * di + dj * dj > raio * raio {
-                        continue;
-                    }
-                    let i = arvore.i as i64 + di;
-                    let j = arvore.j as i64 + dj;
-                    if i < 0 || j < 0 || i >= n as i64 || j >= n as i64 {
-                        continue;
-                    }
-                    let k = (j as usize * n + i as usize) * 4;
-                    let borda = di * di + dj * dj > (raio - 1) * (raio - 1);
-                    let fator = if borda { 0.65 } else { 1.0 };
-                    base.rgba[k] = (copa[0] as f32 * fator) as u8;
-                    base.rgba[k + 1] = (copa[1] as f32 * fator) as u8;
-                    base.rgba[k + 2] = (copa[2] as f32 * fator) as u8;
-                    base.rgba[k + 3] = 255;
                 }
             }
         }
@@ -704,8 +643,9 @@ pub struct RelatorioSmoke {
 }
 
 /// Smoke rerodavel do EET inteiro: fixture no formato real, ida e
-/// volta do `.bin`, quatro shaders da Ishtar sobre o mundo, arvores
-/// contadas, pacote servidor para cliente exato em todas as camadas,
+/// volta do `.bin`, scatter real do Enki sobre a fixture, quatro
+/// shaders da Ishtar sobre o mundo, arvores contadas por especie,
+/// pacote servidor para cliente exato em todas as camadas,
 /// TCP em loopback e erro limpo em `.bin` invalido.
 pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
     let mut checagens = 0usize;
@@ -735,20 +675,34 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
     )?;
 
     let mut servidor = Servidor::novo(lido, semente, 10.5);
-    conferir(!servidor.arvores.is_empty(), format!("arvores espalhadas {}", servidor.arvores.len()))?;
-    let mut por_especie: HashMap<&str, usize> = HashMap::new();
-    for a in &servidor.arvores {
-        *por_especie.entry(ARVORES[a.especie].nome).or_default() += 1;
-    }
-    let mut especies: Vec<_> = por_especie.iter().collect();
-    especies.sort();
-    conferir(especies.len() >= 2, format!("especies presentes {especies:?}"))?;
     conferir(
-        servidor.arvores.iter().all(|a| {
-            let k = servidor.mundo.idx(a.i, a.j);
-            servidor.mundo.mask[k] == 1 && servidor.mundo.height[k] > servidor.mundo.mar_m && servidor.mundo.height[k] >= servidor.mundo.water[k]
+        !servidor.props.is_empty(),
+        format!("props do scatter real do Enki {}", servidor.props.len()),
+    )?;
+    conferir(
+        servidor.total_arvores() > 0,
+        format!("arvores do scatter dela {}", servidor.total_arvores()),
+    )?;
+    let especies = servidor.arvores_por_especie();
+    conferir(especies.len() >= 2, format!("arvores por especie {especies:?}"))?;
+    // nenhuma arvore em agua, conferido nos campos do mundo: celula da
+    // arvore dentro da forma, acima do mar e sem agua sobre o chao
+    conferir(
+        servidor.arvores().all(|q| {
+            let celula = servidor.mundo.celula_m();
+            let max = servidor.mundo.n - 1;
+            let i = ((q.x / celula).round().max(0.0) as usize).min(max);
+            let j = ((q.z / celula).round().max(0.0) as usize).min(max);
+            let k = servidor.mundo.idx(i, j);
+            servidor.mundo.mask[k] == 1
+                && servidor.mundo.height[k] > servidor.mundo.mar_m
+                && servidor.mundo.height[k] >= servidor.mundo.water[k]
         }),
         "nenhuma arvore em agua ou fora da forma".to_string(),
+    )?;
+    conferir(
+        servidor.marcas_arvores().len() == servidor.total_arvores(),
+        "marcas da Ishtar so das arvores, uma por arvore".to_string(),
     )?;
 
     for camada in Camada::todas() {

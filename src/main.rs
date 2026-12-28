@@ -1,17 +1,21 @@
 //! Enuma Elish Tests (EET), linha de comando.
 //!
-//! Comandos do EET: `fixture`, `render`, `smoke`, `serve` e `cliente`.
-//! A interface Java chama `render` e mostra as camadas; o `serve`
-//! sobe o servidor em loopback e o `cliente` pede camada a ele.
+//! Comandos do EET: `fixture`, `render`, `smoke`, `serve`, `cliente`,
+//! `shot3d` e `jogar3d`. A interface Java chama `render` e mostra as
+//! camadas, e o botao Jogar 3D chama `jogar3d`; o `serve` sobe o
+//! servidor em loopback e o `cliente` pede camada a ele.
 //!
-//! Comandos do Enki, delegados para `enki::app` sem copia de codigo:
-//! `run` abre o mundo em 3D com a camera e o movimento da Haruna
-//! (WASD, Shift corre, Espaco pula/sobe, Ctrl desce, F alterna
-//! andar/voar, roda muda a velocidade, clique captura o mouse, Esc
-//! libera/sai), `shot` renderiza um quadro 3D offscreen com
+//! `shot3d` e `jogar3d` sao o EET juntando as pecas: mundo e scatter
+//! do Enki, cor, agua e ceu da Ishtar dentro do `Renderer` dela,
+//! arvores dela como modelo. Exemplo:
+//! `eet jogar3d --world-file mundo.bin --seed 7 --hora 10.5 --walk --speed 8 --mesh 1024`
+//! `eet shot3d --bin mundo.bin --seed 7 --hora 10.5 --out amostras`
+//!
+//! Comandos do Enki puro, delegados para `enki::app` sem copia de
+//! codigo: `run` abre o mundo em 3D no app dela, sem Ishtar e sem
+//! props locais, `shot` renderiza um quadro 3D offscreen com
 //! `--eye/--target`, e `gen`, `map`, `params`, `species` e `plant`
-//! sao os mesmos do binario dela. Exemplo:
-//! `eet run --world-file mundo.bin --walk --speed 8 --mesh 1024`
+//! sao os mesmos do binario dela.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,6 +30,13 @@ struct Opcoes {
     saida: PathBuf,
     endereco: String,
     camada: String,
+    walk: bool,
+    speed: f32,
+    mesh: usize,
+    view: f32,
+    width: u32,
+    height: u32,
+    sets: Vec<(String, String)>,
 }
 
 impl Default for Opcoes {
@@ -38,6 +49,13 @@ impl Default for Opcoes {
             saida: PathBuf::from("amostras"),
             endereco: "127.0.0.1:4711".to_string(),
             camada: "composto".to_string(),
+            walk: false,
+            speed: 8.0,
+            mesh: 1024,
+            view: 0.0,
+            width: 1600,
+            height: 900,
+            sets: Vec::new(),
         }
     }
 }
@@ -51,7 +69,20 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
             args.get(*i).cloned().ok_or_else(|| "faltou valor da opcao".to_string())
         };
         match args[i].as_str() {
-            "--bin" => op.bin = Some(PathBuf::from(valor(&mut i)?)),
+            "--bin" | "--world-file" => op.bin = Some(PathBuf::from(valor(&mut i)?)),
+            "--walk" => op.walk = true,
+            "--speed" => op.speed = valor(&mut i)?.parse().map_err(|_| "speed invalida")?,
+            "--mesh" => op.mesh = valor(&mut i)?.parse().map_err(|_| "mesh invalida")?,
+            "--view" => op.view = valor(&mut i)?.parse().map_err(|_| "view invalida")?,
+            "--w" => op.width = valor(&mut i)?.parse().map_err(|_| "largura invalida")?,
+            "--h" => op.height = valor(&mut i)?.parse().map_err(|_| "altura invalida")?,
+            "--set" => {
+                let v = valor(&mut i)?;
+                match v.split_once('=') {
+                    Some((k, val)) => op.sets.push((k.trim().to_string(), val.trim().to_string())),
+                    None => return Err(format!("--set espera chave=valor (recebi {v})")),
+                }
+            }
             "--seed" => op.semente = valor(&mut i)?.parse().map_err(|_| "seed invalida")?,
             "--hora" => op.hora = valor(&mut i)?.parse().map_err(|_| "hora invalida")?,
             "--grade" => op.grade = valor(&mut i)?.parse().map_err(|_| "grade invalida")?,
@@ -94,7 +125,12 @@ fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
         }
     };
     let servidor = Servidor::novo(mundo, op.semente, op.hora);
-    println!("arvores espalhadas: {}", servidor.arvores.len());
+    println!(
+        "props do scatter real do Enki: {} no total, {} arvores {:?}",
+        servidor.props.len(),
+        servidor.total_arvores(),
+        servidor.arvores_por_especie()
+    );
     Ok(servidor)
 }
 
@@ -159,8 +195,30 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             }
             Ok(())
         }
+        "shot3d" | "jogar3d" => {
+            enki::terrain::tuning::init(&op.sets)?;
+            let op3d = eet::render3d::Opcoes3d {
+                bin: op.bin.clone(),
+                semente: op.semente,
+                hora: op.hora,
+                saida: op.saida.clone(),
+                grade: op.grade,
+                walk: op.walk,
+                speed: op.speed,
+                mesh: op.mesh,
+                view: op.view,
+                width: op.width,
+                height: op.height,
+            };
+            if comando == "shot3d" {
+                eet::render3d::shot3d(&op3d)?;
+            } else {
+                eet::render3d::jogar3d(&op3d)?;
+            }
+            Ok(())
+        }
         outro => Err(format!(
-            "comando desconhecido {outro}. Use fixture, render, smoke, serve ou cliente."
+            "comando desconhecido {outro}. Use fixture, render, smoke, serve, cliente, shot3d ou jogar3d."
         )),
     }
 }
@@ -168,7 +226,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
-        eprintln!("uso: eet <fixture|render|smoke|serve|cliente> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--endereco host:porta] [--camada nome]");
+        eprintln!("uso: eet <fixture|render|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--endereco host:porta] [--camada nome] [--walk] [--speed N] [--mesh N]");
         eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };

@@ -2,49 +2,126 @@
 
 Ferramenta de teste do Project Enuma Elish que junta tudo numa
 interface so: servidor e cliente juntos, mundo do Enki, shaders da
-Ishtar, geracao de arvores e pacote de transmissao. Pedido da Haruna
-para testar as pecas juntas antes de elas entrarem no
-Temenanki-Server separado do Client.
+Ishtar, arvores e pacote de transmissao. Pedido da Haruna para testar
+as pecas juntas antes de elas entrarem no Temenanki-Server separado
+do Client.
+
+Responsabilidades, corrigidas pela Haruna em 2026-12-28: o Enki gera
+o mundo e espalha a natureza, a Ishtar so mostra, e o EET junta e
+mostra no 3D. Nada de espalhamento proprio do EET nem da Ishtar: a
+versao simplificada que existia aqui foi removida.
 
 O servidor calcula, o cliente recebe pronto. Shader pode ser
 entropico porque roda so no servidor, sem precisao bit a bit como o
 gerador de mundo. Cache, pacote, hash e compressao continuam exatos
 sobre os bytes produzidos.
 
+## Quem faz o que
+
+Do Enki, sem copia, pela biblioteca de caminho ao lado:
+
+- Geracao do mundo e formato do `.bin`: assinatura `TMNKWRLD`,
+  formato 2, chave u64, grade `n` u64, `world` e `sea` f32 em metros,
+  cinco vetores f32 little-endian (`height`, `water`, `river`,
+  `temp`, `humid`), cor RGB por celula e mascara u8, cabecalho de 36
+  bytes, indice `j * n + i`. O leitor do EET usa as mesmas validacoes
+  do `load_file` dele e erro limpo em arquivo curto, truncado ou com
+  assinatura invalida.
+- Espalhamento da natureza inteiro: `enki::terrain::scatter::scatter`
+  com `Params` de seed igual a semente do EET, aptidao por especie,
+  moita, Poisson disk, dossel e sub-bosque, arvore, arbusto, pedra,
+  graminea e animal. Especie, tipo e altura real vem do catalogo
+  dela, `species_name`, `species_kind` e `species_height`.
+- Render 3D inteiro pelo `enki::render::Renderer` publico: malha do
+  terreno em chunks com LOD e recorte por frustum, superficie da
+  agua, pipeline de ceu, modelos modulares dos props e camera. O
+  terreno le `world.color` por celula como cor de vertice, e e ai
+  que a Ishtar entra.
+- App puro delegado para `enki::app`: `run`, `shot`, `gen`, `map`,
+  `params`, `species` e `plant` sao os mesmos do binario dela.
+
+Da Ishtar, que so mostra:
+
+- Textura e iluminacao do terreno, textura de agua e panorama de
+  ceu, pelo mecanismo com cache dela.
+- Apresentacao das arvores geradas pelo Enki no mapa:
+  `ishtar::desenhar_arvores` com marcas `MarcaArvore` so das arvores
+  do scatter dela, celula i/j convertida da posicao em metros e nome
+  via `species_name`. Cor de copa e marcador sao apresentacao; onde a
+  arvore nasce e decisao do Enki.
+
+Do EET, que junta:
+
+- Servidor embutido que monta o `World` dela a partir do `.bin`
+  carregado ou da fixture, chama o scatter real dela e guarda os
+  props; composicao das camadas; mistura da agua da Ishtar onde o
+  campo `water` passa da altura, com peso por profundidade; hora do
+  dia para elevacao e azimute do sol, conta simples, nasce as 6h,
+  culmina ao meio-dia, se poe as 18h.
+- Modulo 3D em `src/render3d.rs`: substitui `world.color` pela
+  textura de iluminacao da Ishtar misturada com a agua dela, gera o
+  ceu dela em 1024x512 PNG temporario e aponta `ENKI_SKY` antes de
+  `Renderer::new`, converte os props do scatter dela para
+  `PropInst`, posicao assentada com `ground_at` menos 0,15, altura
+  `species_height` vezes escala vezes `scatter_size`, rotacao dela.
+- Laco de janela do `jogar3d` espelhando os controles dela, porque o
+  app dela nao expoe injecao de textura nem props locais: no app
+  dela props so vem do servidor Temenanki no modo connect e a cor do
+  terreno e a que veio no `.bin`. WASD move, Shift corre, Espaco
+  pula andando e sobe voando, Ctrl agacha andando e desce voando, F
+  alterna andar e voar, roda muda a velocidade, clique captura o
+  mouse, Esc libera ou sai, com gravidade, pulo, colisao com subida
+  limitada e agua que freia e nada, contas iguais as dela.
+- Props por quadro: o scatter do mundo inteiro fica guardado, mas o
+  `set_props` dela desenha toda instancia recebida, sem recorte por
+  distancia, e no app dela props ja vem por regiao do servidor.
+  Entao o EET passa ao render a janela de props ao redor da camera,
+  e na visao geral uma amostra deterministica do mundo inteiro,
+  contando as duas coisas no console.
+- Protocolo local servidor para cliente, uma linha com o nome da
+  camada e resposta com tamanho u32 little-endian mais o pacote
+  comprimido da Ishtar, ensaio para o Temenanki-Server, e fixture
+  sintetica no formato real do `.bin`, so teste unitario do smoke.
+  A fixture continua sintetica declarada, mas o scatter sobre ela e
+  o real dela.
+
+Proposta para a Haruna: um ponto de ligacao no app dela, props
+locais do scatter mais textura externa de terreno e ceu, eliminaria
+o laco de janela duplicado do `jogar3d` e ele voltaria a ser
+delegacao pura igual ao `run`. Recorte ou LOD de props dentro do
+`Renderer` dela eliminaria a janela de props do EET. O repo do Enki
+nao foi alterado.
+
 ## Desenho
 
-- `src/lib.rs`: nucleo Rust do EET. Leitor do `.bin` de mundo do
-  Enki, fixture sintetica, espalhamento de arvores, servidor
-  embutido com cache da Ishtar, composicao das camadas, cliente que
-  confere e descomprime o pacote, servidor e cliente TCP em loopback
-  e o smoke inteiro.
-- `src/main.rs`: comandos do EET `fixture`, `render`, `smoke`, `serve`
-  e `cliente`, e comandos do Enki delegados para `enki::app` sem copia
-  de codigo: `run` abre o mundo em 3D com a camera e o movimento da
-  Haruna, `shot` renderiza um quadro 3D offscreen com `--eye/--target`,
-  `gen`, `map`, `params`, `species` e `plant` sao os mesmos do
-  binario dela.
+- `src/lib.rs`: nucleo Rust do EET. Leitor do `.bin`, fixture
+  sintetica, servidor embutido com scatter real dela e cache da
+  Ishtar, composicao das camadas, cliente que confere e descomprime
+  o pacote, servidor e cliente TCP em loopback e o smoke inteiro.
+- `src/render3d.rs`: `shot3d` offscreen e `jogar3d` em janela, com
+  Ishtar dentro do render dela e arvores do scatter dela.
+- `src/main.rs`: comandos do EET `fixture`, `render`, `smoke`,
+  `serve`, `cliente`, `shot3d` e `jogar3d`, e comandos do Enki puro
+  delegados para `enki::app`.
 - `java/Eet.java`: interface Swing sem dependencias, Java 17 ou
-  maior, copiando o padrao do launcher do Enki de verdade: toolbar com
-  Jogar 3D, Renderizar, Gerar mapas 2D, Parar e Salvar config,
+  maior, copiando o padrao do launcher do Enki de verdade: toolbar
+  com Jogar 3D, Renderizar, Gerar mapas 2D, Parar e Salvar config,
   configuracoes a esquerda com secoes, abas Mapa, Mundos, Natureza e
-  Avancado a direita, console embaixo com fonte ajustavel e teto de
-  linhas, barra de status com progresso, processo assincrono que nao
-  trava a janela, config persistida em `eet.properties`, validacao do
-  `.bin` e do executavel antes de rodar, preview ao vivo ao mudar
-  seed e hora, e arrastar `.bin` ou `.png` para dentro da janela.
-  A aba Mundos lista os `world_*.bin` do cache com filtro, selecao
-  multipla, apagar com confirmacao, usar e Jogar 3D selecionado, sem
-  gerenciador externo. A aba Natureza e a do Enki: especie e idade
-  geram a planta pelo motor e ela gira no preview. A aba Avancado le
-  `eet params`, os ajustes finos do Enki, e passa `--set` ao Jogar 3D.
+  Avancado a direita, console embaixo, barra de status, processo
+  assincrono, config persistida em `eet.properties`, validacao do
+  `.bin` e do executavel, preview ao vivo ao mudar seed e hora e
+  arrastar `.bin` ou `.png` para dentro da janela. O botao Jogar 3D
+  chama `jogar3d` com seed e hora da interface. A aba Mundos lista
+  os `world_*.bin` do cache. A aba Natureza gera a planta pelo motor
+  dela. A aba Avancado le `eet params` e passa `--set` ao Jogar 3D.
 - Dependencias: a Ishtar vem do repositorio dela na organizacao,
-  `Ishtar-Open-Shaders-Processor`, com o nucleo Fortran de tipo, ceu,
-  iluminacao e agua. O Enki entra como biblioteca de caminho ao lado,
-  `../Enki-Open-WorldGenerator`, igual o Temenanki faz com `../../enki`:
-  o repo dela e sha256 e o cargo nao clona sha256, entao o `run.sh`
-  clona o Enki ao lado se faltar. Nada do render dela foi copiado, e
-  a licenca AGPL v3 e a mesma dos tres repos.
+  `Ishtar-Open-Shaders-Processor`. O Enki entra como biblioteca de
+  caminho ao lado, `../Enki-Open-WorldGenerator`, igual o Temenanki
+  faz com `../../enki`: o repo dela e sha256 e o cargo nao clona
+  sha256, entao o `run.sh` clona o Enki ao lado se faltar. `wgpu` 31,
+  `winit` 0.30 e `pollster` 0.4 nas mesmas versoes do Cargo dela,
+  para o laco do EET falar com o `Renderer` dela. Licenca AGPL v3,
+  a mesma dos tres repos.
 
 ## Camadas
 
@@ -53,55 +130,10 @@ sobre os bytes produzidos.
 - `agua`: textura de agua da Ishtar misturada so onde o campo
   `water` do Enki passa da altura, com peso pela profundidade.
 - `ceu`: panorama de ceu da Ishtar com o mesmo sol.
-- `arvores`: tipo atenuado com copa de cada arvore espalhada, cor por
-  especie.
+- `arvores`: tipo atenuado com a apresentacao da Ishtar das arvores
+  do scatter dela, cor de copa por especie.
 - `composto`: iluminacao mais agua mais arvores, a vista de teste
   completa.
-
-## O que e do Enki
-
-Formato do `.bin`, lido em `Enki-Open-WorldGenerator/src/persist.rs`:
-assinatura `TMNKWRLD`, formato 2, chave u64, grade `n` u64, `world`
-e `sea` f32 em metros, cinco vetores f32 little-endian (`height`,
-`water`, `river`, `temp`, `humid`), cor RGB por celula e mascara u8,
-cabecalho de 36 bytes, indice `j * n + i`. O leitor do EET usa as
-mesmas validacoes do `load_file` dele e erro limpo em arquivo curto,
-truncado ou com assinatura invalida.
-
-Contrato dos campos, lido em `src/terrain/mod.rs`, struct `World`:
-grade `n` por `n`, mundo e mar em metros, altura e agua em metros,
-rio, temperatura e umidade em 0..1, mascara 1 dentro da forma e 0
-fora. Agua seca tem nivel igual ao chao, entao terra seca aqui e
-altura acima do mar e maior ou igual ao nivel da agua.
-
-Arvores existem no Enki: `src/terrain/scatter.rs` espalha vegetacao
-e animais por aptidao de especie, com mascara de moita, Poisson disk
-e camadas de floresta, e `src/tree.rs` gera a planta modular. As
-especies de arvore e as tolerancias usadas no EET, faixa de
-temperatura, umidade, altitude, inclinacao maxima, margem de agua,
-peso e altura real, vem do catalogo do `scatter.rs`: PineTree,
-BirchTree, BirchTree_Autumn, CommonTree, PalmTree e Willow.
-
-## O que e proposta do EET
-
-- Espalhamento simplificado de arvores sobre o `.bin` carregado:
-  aptidao por tolerancia, moita por ruido de baixa frequencia, nada
-  em agua, rio ou fora da forma, distancia minima entre troncos.
-  Nao e o scatter do Enki, que tem Poisson disk de verdade, dossel e
-  sub-bosque, arbusto, pedra, graminea e animal, e recalcula por
-  area no servidor. Nada de arvore fica gravado no `.bin` do Enki.
-- Composicao das camadas, mistura da agua por profundidade, copa
-  desenhada como marcador circular e cor de copa por especie.
-- Hora do dia para elevacao e azimute do sol, conta simples: nasce
-  as 6h, culmina ao meio-dia, se poe as 18h.
-- Protocolo local servidor para cliente: uma linha com o nome da
-  camada, resposta com tamanho u32 little-endian mais o pacote
-  comprimido da Ishtar. Ensaio para o Temenanki-Server, nao e o
-  protocolo dele.
-- Fixture sintetica no formato real do `.bin`, so teste unitario do
-  smoke. Nao e saida do Enki e nao e a prova do EET: a prova e o
-  mundo real gerado pelo Enki, abaixo. Mundo de verdade entra com
-  `--bin` ou pela aba Mundos.
 
 ## Como rodar
 
@@ -116,10 +148,9 @@ Um comando so:
 
 O `run.sh` detecta Rust, Java 17 ou maior e gfortran com OpenMP. Se
 faltar gfortran, ele baixa uma toolchain portatil para
-`~/.cache/enuma-elish/toolchain`, sem sudo e sem tocar no sistema:
-micromamba do micro.mamba.pm e gfortran do conda-forge, cerca de
-200 MB de download no linux-64, uma vez so, reaproveitada depois e
-compartilhada com a Ishtar. Para mudar o lugar, aponte
+`~/.cache/enuma-elish/toolchain`, sem sudo e sem tocar no sistema,
+cerca de 200 MB de download no linux-64, uma vez so, reaproveitada
+depois e compartilhada com a Ishtar. Para mudar o lugar, aponte
 `ENUMA_TOOLCHAIN` para outra pasta. Linux e macOS, x86_64 e arm64;
 no Windows, use WSL ou instale o gfortran na mao. Rust e Java o
 script so detecta, nao instala. Sem argumento e com o Enki clonado
@@ -131,25 +162,20 @@ para compilar a Ishtar e, para a interface, Java 17 ou maior.
 ```
 cargo build --release
 ./target/release/eet smoke
-./target/release/eet render --seed 7 --hora 10.5 --out amostras
-./target/release/eet render --bin caminho/do/mundo.bin --hora 17.5 --out amostras
+./target/release/eet render --bin caminho/do/mundo.bin --seed 7 --hora 10.5 --out amostras
+./target/release/eet shot3d --bin caminho/do/mundo.bin --seed 7 --hora 10.5 --out amostras
+./target/release/eet jogar3d --world-file caminho/do/mundo.bin --seed 7 --hora 10.5 --walk --speed 8 --mesh 1024
 ./target/release/eet fixture --seed 7 --grade 384 --out mundo-teste.bin
 ./target/release/eet serve --bin caminho/do/mundo.bin --endereco 127.0.0.1:4711
 ./target/release/eet cliente --endereco 127.0.0.1:4711 --camada composto --out composto.png
 cd java && javac -d out Eet.java && java -cp out Eet ../target/release/eet --cache ../../Enki-Open-WorldGenerator/cache
-java -cp out Eet --listar-mundos ../../Enki-Open-WorldGenerator/cache
 ```
 
-Sem `--bin`, o render usa a fixture sintetica e avisa no console.
-Na interface, Jogar 3D abre o mundo escolhido no app do Enki, com o
-movimento dela inteiro: WASD move, Shift corre, Espaco pula andando
-e sobe voando, Ctrl desce voando e agacha andando, F alterna andar
-e voar, roda do mouse muda a velocidade, clique captura o mouse, Esc
-libera ou sai. Andando tem gravidade, pulo, colisao com o chao,
-subida limitada, agua que freia e nada no fundo. Voando e livre.
-Com `--headless`, a interface renderiza e confere as seis camadas
-sem abrir janela. Quadro 3D sem janela sai pelo `shot` do Enki:
-`eet shot --world-file mundo.bin --eye x,y,z --target x,y,z --out quadro.ppm`.
+Sem `--bin`, render e 3D usam a fixture sintetica e avisam no
+console. `eet run --world-file mundo.bin --walk` continua existindo
+como app puro dela, sem Ishtar e sem props locais, para comparar.
+Quadro 3D dela sem janela sai pelo `shot` delegado, com
+`--eye/--target`.
 
 Se o gfortran estiver fora do PATH, aponte `GFORTRAN` para o binario
 e garanta `libgfortran` e `libgomp` no caminho de bibliotecas ao
@@ -157,73 +183,89 @@ rodar, como na Ishtar.
 
 ## Verificacao, numeros reais
 
-Maquina: VM Linux x86_64, 4 nucleos visiveis de AMD EPYC 9D25, AVX2
-e AVX-512 disponiveis, cota de CPU compartilhada. Nao e a maquina de
-Mateus nem o servidor final.
+Maquina: VM Linux x86_64, cota de CPU compartilhada, sem display e
+sem GPU. O 3D offscreen rodou com lavapipe, llvmpipe como Vulkan de
+software. Nao e a maquina de Mateus nem o servidor final.
 
-Prova com o Enki de verdade, compilado e executado aqui:
+Mundo real gerado pelo Enki compilado aqui, seed 7, grade 768x768,
+28960 m de lado, mar 0 m:
+`world_s7_n768_d73728_r100_6d6ba8d7.bin`, terra seca 399.009
+celulas, agua 50.296.
 
-```
-git clone https://github.com/Project-Enuma-Elish-PEE/Enki-Open-WorldGenerator
-cd Enki-Open-WorldGenerator
-cargo build --release
-./target/release/enki gen --seed 7 --size 768 --cache cache
-./target/release/eet render --bin cache/world_s7_n768_d73728_r100_6d6ba8d7.bin --seed 7 --hora 10.5 --out amostras
-```
+Ishtar dentro do Enki com arvores, medido em 2026-12-28:
 
-- Build do Enki 1.2.3 release em 5m03s. Sem a feature `render` o
-  binario nao compila, o `main` usa o `app` do render.
-- Mundo real seed 7, grade 768x768, 28960 m de lado, mar 0 m, gerado
-  em 1,54 s: `world_s7_n768_d73728_r100_6d6ba8d7.bin`, 14.155.812
-  bytes, sha256
-  `0e225a767092cb2a5d62914018ff22ae2e54fa31d273f0950a278ed88756e3d4`.
-  Tambem grade 384 em 0,37 s para a lista da aba Mundos.
-- EET sobre esse `.bin`: terra seca 399.009 celulas, agua 50.296,
-  arvores espalhadas 1.842, nenhuma em agua no smoke. Pacotes:
-  tipo 278.104 bytes, iluminacao 949.241, agua 559.458, ceu
-  140.369, arvores 301.669, composto 769.326.
-- Amostras em `amostras/` sao desse mundo real, renderizadas e
-  olhadas uma a uma: disco com lagos e rios do Enki, floresta nas
-  moitas, agua com especular, ceu com sol e nuvem.
-- Interface headless sobre o mesmo `.bin`: 6 camadas conferidas.
-  Listagem de mundos headless sobre o cache real do Enki: 2 mundos,
-  os de grade 384 e 768, com tamanho em bytes.
-- Interface igualada ao launcher do Enki e 3D ligado, medido nesta
-  maquina: build release com o Enki como biblioteca em 6m18s, smoke
-  com 26 checagens em 513,0 ms incluindo camera 3D (direcao unitaria,
-  mouse yaw/pitch mudando a vista, WASD e subida deslocando o olho),
-  headless Java com 6 camadas sobre o mundo real e lista de 2 mundos
-  do cache. Quadros 3D offscreen pelo `shot` dela, sem display e sem
-  GPU, com lavapipe (llvmpipe) como Vulkan de software: visao geral
-  com 131 chunks desenhados, andando no spawn com 42, sul com 132 e
-  noroeste com 129, todos 960x540 em `amostras/3d-*.png`, olhados um
-  a um, terreno, lagos, rios e ceu do mundo seed 7. Props no shot
-  local: 0 instancias, porque no app dela props so vem do servidor
-  Temenanki no modo connect. Arvore no EET segue na camada do mapa e
-  na aba Natureza.
-- Smoke antigo com 23 checagens, tudo passou, em 429,4 ms. A fixture
-  384x384 do smoke e so teste unitario: ida e volta do `.bin`
-  exata, 1.305 arvores, pacote servidor para cliente exato nas seis
-  camadas com hash conferido, TCP em loopback e erro limpo em `.bin`
-  curto, truncado e com assinatura invalida.
+- Ishtar atualizada no `Cargo.lock` para o commit
+  `d2ac0f1c155027fcff3815b49b05ed4ebd437d39`, o da apresentacao de
+  arvores.
+- Scatter real dela sobre esse mundo, seed 7: 260.130 props no
+  total, 108.652 arvores, BirchTree 46.716, CommonTree 46.206,
+  BirchTree_Autumn 8.442, PineTree 6.647, PalmTree 641. Nenhuma
+  arvore em agua, conferido nos campos no smoke.
+- `shot3d` inteiro em 8,6 s, tres quadros 960x540 olhados um a um,
+  textura da Ishtar e arvores visiveis andando e perto da moita:
+  visao geral com 5.420 instancias de props no quadro, amostra de 1
+  em 48 do mundo inteiro, 131 chunks desenhados; andando no spawn
+  com 3.284 instancias na janela de 1500 m e 54 chunks; perto da
+  moita mais densa do scatter dela, 33 arvores em 250x250 m em torno
+  de (24121, 473, 8114), com 1.141 instancias na janela de 900 m e
+  18 chunks. Diferenca media de cor contra o quadro sem Ishtar na
+  mesma camera da visao geral, cor original do `.bin` e ceu
+  procedural dela: 13,07 por canal, escala de 0 a 255. Amostras em
+  `amostras/3d-ishtar-visao-geral.png`,
+  `amostras/3d-ishtar-andando.png` e
+  `amostras/3d-ishtar-arvores.png`. As amostras antigas
+  `amostras/3d-*.png` sem Ishtar ficam para antes e depois.
+- Camadas 2D do mesmo mundo com o scatter real: pacotes tipo
+  278.104 bytes, iluminacao 949.241, agua 559.458, ceu 140.369,
+  arvores 494.906, composto 522.507. A floresta do mapa satura,
+  porque sao 108.652 copas marcadas numa textura de 768x768.
+- Smoke com 28 checagens em 568 ms, tudo passou: fixture 384x384
+  com scatter real dela sobre ela, 34.594 props e 13.460 arvores,
+  BirchTree 4.040, BirchTree_Autumn 724, CommonTree 6.664,
+  PalmTree 2.032, nenhuma arvore em agua, marcas da Ishtar so das
+  arvores, ida e volta do `.bin` exata, pacote servidor para cliente
+  exato nas seis camadas com hash conferido, TCP em loopback, erro
+  limpo em `.bin` curto, truncado e com assinatura invalida e camera
+  3D dela.
+- Janela do `jogar3d` nao abre nesta maquina, que nao tem display:
+  compilou e o caminho inteiro, mundo, scatter, cor, ceu, props,
+  chunks e movimento espelhado, foi provado pelo `shot3d` offscreen
+  com o mesmo `Renderer` dela. Java nao compilou aqui por falta de
+  JDK nesta maquina; a mudanca do botao e so o comando montado.
+
+Historico anterior, antes da correcao de responsabilidades: build do
+Enki 1.2.3 release em 5m03s, mundo seed 7 grade 768 gerado em 1,54 s,
+14.155.812 bytes, sha256
+`0e225a767092cb2a5d62914018ff22ae2e54fa31d273f0950a278ed88756e3d4`,
+quadros 3D offscreen pelo `shot` dela com 0 instancias de props,
+porque no app dela props so vem do servidor no modo connect.
 
 ## Limites honestos
 
-- Fixture nao e mundo do Enki, e so teste unitario do smoke. A
-  prova acima usa `.bin` gerado pelo Enki compilado aqui, seed 7.
-  Mundo do cache de Mateus ou da Haruna ainda nao foi aberto.
-- Espalhamento de arvores e proposta simplificada, nao o scatter do
-  Enki. Copa e marcador no mapa, nao a planta modular do `tree.rs`.
-- O 3D e o app do Enki como biblioteca, com terreno, agua, ceu e
-  props dela. As texturas da Ishtar entram nas camadas do mapa e no
-  pacote servidor para cliente, ainda nao como textura dentro do
-  render 3D dela: ligar isso e combinacao com a Haruna, nao copia.
-- Janela Swing e janela 3D nao foram abertas na maquina de medicao,
-  que nao tem display nem GPU. Compilacao, headless, smoke e quadros
-  3D offscreen passaram, ver verificacao abaixo.
+- Fixture nao e mundo do Enki, e so teste unitario do smoke, com
+  scatter real dela sobre ela. A prova acima usa `.bin` gerado pelo
+  Enki compilado aqui, seed 7. Mundo do cache de Mateus ou da Haruna
+  ainda nao foi aberto.
+- Superficie da agua no 3D ainda e o shader dela, sem ponto de
+  injecao de textura: a cor sob a agua e da Ishtar, misturada no
+  `world.color`, e a superficie por cima e dela.
+- Movimento do `jogar3d` e espelhado, nao o app dela rodando: o
+  desenho, a malha, os chunks, a agua, o ceu e os modelos sao dela,
+  o laco de janela e do EET. A proposta de ponto de ligacao para a
+  Haruna esta na secao de responsabilidades.
+- Props por quadro sao janela ao redor da camera ou amostra na visao
+  geral, nao o scatter inteiro de uma vez, porque o `set_props` dela
+  nao recorta por distancia. O scatter completo fica guardado e
+  contado, e a janela anda com o jogador.
+- Modelos de prop que nao sao modulares, pedra, graminea, animal e
+  cacto, dependem dos assets de natureza dela, que nao vieram no
+  clone: sem asset o render dela pula a instancia. Arvore e arbusto
+  modular aparecem, como nas amostras.
+- Janela Swing e janela 3D nao foram abertas na maquina de medicao.
+  Compilacao Rust, smoke e quadros 3D offscreen passaram.
 - Servidor TCP e ensaio local em loopback, um cliente por vez, sem
   autenticacao nem streaming de chunk.
-- Limiares de bioma da Ishtar e cores de copa sao escolha artistica
+- Limiares de bioma e cores de copa da Ishtar sao escolha artistica
   declarada, para ajustar com a Haruna.
 
 ## Licenca

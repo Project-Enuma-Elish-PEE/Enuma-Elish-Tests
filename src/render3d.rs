@@ -1,0 +1,907 @@
+//! 3D do EET: Ishtar dentro do render do Enki, arvores do scatter dela.
+//!
+//! Responsabilidades neste modulo, sem copia do render dela:
+//! - Dela (Enki): malha do terreno em chunks com LOD, superficie da
+//!   agua, pipeline de ceu, modelos dos props, camera e o desenho
+//!   inteiro, tudo pelo `enki::render::Renderer` publico.
+//! - Da Ishtar: cor do terreno (iluminacao misturada com a textura de
+//!   agua onde `water` passa da altura), panorama de ceu 1024x512 e,
+//!   no mapa 2D, a apresentacao das arvores. Ela so mostra, nao
+//!   espalha nada.
+//! - Do EET: juntar. Troca `world.color` pela textura da Ishtar antes
+//!   de `set_world`, aponta `ENKI_SKY` para o panorama dela antes de
+//!   `Renderer::new`, converte os props do scatter real dela para
+//!   `PropInst` e roda o laco de janela do `jogar3d` espelhando os
+//!   controles dela, porque o app dela nao expoe injecao de textura
+//!   nem props locais: no app dela props so vem do servidor Temenanki
+//!   no modo connect, e a cor do terreno e a que veio no `.bin`.
+//!
+//! Proposta para a Haruna, documentada no README: um ponto de ligacao
+//! no app dela, props locais do scatter mais textura externa de
+//! terreno e ceu, eliminaria este laco duplicado e o `jogar3d`
+//! voltaria a ser delegacao pura igual ao `run`.
+//!
+//! Props por quadro: o scatter do mundo inteiro fica guardado, mas o
+//! `set_props` dela desenha toda instancia recebida, sem recorte por
+//! distancia, e no app dela props ja vem por regiao do servidor. Entao
+//! o EET passa ao render a janela de props ao redor da camera, e na
+//! visao geral uma amostra deterministica do mundo inteiro, contando
+//! as duas coisas no console. Recorte ou LOD de props dentro do
+//! `Renderer` dela e a outra proposta para a Haruna.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use enki::render::{make_depth, Camera, PropInst, Renderer};
+use enki::terrain::scatter::species_height;
+use enki::terrain::World;
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+use crate::{carregar_bin, fixture, Servidor};
+
+const EYE_H: f32 = 1.75;
+const GRAVITY: f32 = 22.0;
+const JUMP_V: f32 = 6.0;
+
+/// Opcoes dos comandos 3D do EET, `shot3d` e `jogar3d`.
+#[derive(Clone, Debug)]
+pub struct Opcoes3d {
+    /// `.bin` de mundo do Enki; sem ele, fixture sintetica declarada.
+    pub bin: Option<PathBuf>,
+    pub semente: i64,
+    pub hora: f32,
+    /// Pasta de saida do `shot3d`.
+    pub saida: PathBuf,
+    pub grade: usize,
+    pub walk: bool,
+    pub speed: f32,
+    pub mesh: usize,
+    pub view: f32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for Opcoes3d {
+    fn default() -> Self {
+        Opcoes3d {
+            bin: None,
+            semente: 7,
+            hora: 10.5,
+            saida: PathBuf::from("amostras"),
+            grade: 384,
+            walk: false,
+            speed: 8.0,
+            mesh: 1024,
+            view: 0.0,
+            width: 1600,
+            height: 900,
+        }
+    }
+}
+
+/// Mundo pronto para o render dela com a Ishtar dentro.
+pub struct Preparado {
+    /// Mundo dela com `color` substituido pela textura da Ishtar.
+    pub mundo_ishtar: Arc<World>,
+    /// Mundo dela como veio, cor original, para o quadro sem Ishtar.
+    pub mundo_original: Arc<World>,
+    /// Props do scatter real dela, convertidos para instancia.
+    pub props: Vec<PropInst>,
+    /// Panorama de ceu da Ishtar gravado, apontado em `ENKI_SKY`.
+    pub ceu_png: PathBuf,
+}
+
+/// Carrega o mundo, roda o scatter real dela dentro do `Servidor` e
+/// prepara cor, ceu e props. Aponta `ENKI_SKY` para o panorama da
+/// Ishtar: tem que ser chamado antes de `Renderer::new`, que e quem
+/// le a variavel no pipeline de ceu dela.
+pub fn preparar(op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
+    let mundo = match &op.bin {
+        Some(caminho) => {
+            let mundo = carregar_bin(caminho)?;
+            println!(
+                "mundo do Enki {}: grade {}x{}, {:.0} m de lado, mar {:.1} m, terra seca {}, agua {}",
+                caminho.display(),
+                mundo.n,
+                mundo.n,
+                mundo.mundo_m,
+                mundo.mar_m,
+                mundo.terra_seca(),
+                mundo.agua()
+            );
+            mundo
+        }
+        None => {
+            let mundo = fixture(op.semente, op.grade);
+            println!(
+                "fixture sintetica do EET (nao e saida do Enki, mas o scatter sobre ela e o real dela): grade {}x{}, terra seca {}, agua {}",
+                mundo.n,
+                mundo.n,
+                mundo.terra_seca(),
+                mundo.agua()
+            );
+            mundo
+        }
+    };
+    let mut servidor = Servidor::novo(mundo, op.semente, op.hora);
+    println!(
+        "props do scatter real do Enki: {} no total, {} arvores {:?}",
+        servidor.props.len(),
+        servidor.total_arvores(),
+        servidor.arvores_por_especie()
+    );
+
+    // cor do terreno: iluminacao da Ishtar misturada com a agua dela
+    let textura = servidor.textura_terreno_ishtar()?;
+    let mut mundo_ishtar = crate::mundo_enki(&servidor.mundo);
+    for (k, cor) in mundo_ishtar.color.iter_mut().enumerate() {
+        *cor = [
+            textura.rgba[k * 4],
+            textura.rgba[k * 4 + 1],
+            textura.rgba[k * 4 + 2],
+        ];
+    }
+
+    // ceu: panorama equiretangular 2:1 da Ishtar, PNG temporario
+    let ceu = servidor.textura_ceu(1024, 512)?;
+    let ceu_png = std::env::temp_dir().join(format!(
+        "eet-ceu-ishtar-seed{}-hora{}.png",
+        op.semente,
+        op.hora.to_bits()
+    ));
+    ishtar::escrever_png(&ceu, &ceu_png).map_err(|e| e.to_string())?;
+    std::env::set_var("ENKI_SKY", &ceu_png);
+
+    // props: assentados no terreno dela, altura real da especie
+    let tamanho = enki::terrain::tuning::tun().scatter_size;
+    let w = &servidor.mundo_enki;
+    let props = servidor
+        .props
+        .iter()
+        .map(|q| PropInst {
+            species: q.species,
+            pos: [q.x, w.ground_at(q.x, q.z) - 0.15, q.z],
+            height: species_height(q.species) * q.scale * tamanho,
+            rot: q.rot,
+        })
+        .collect();
+
+    let preparado = Preparado {
+        mundo_ishtar: Arc::new(mundo_ishtar),
+        mundo_original: Arc::new(crate::mundo_enki(&servidor.mundo)),
+        props,
+        ceu_png,
+    };
+    Ok((servidor, preparado))
+}
+
+fn init_gpu(
+    format: wgpu::TextureFormat,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<Renderer, String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: surface,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("sem adapter de GPU: {e}"))?;
+    println!("[gpu] {}", adapter.get_info().name);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("dev"),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        ..Default::default()
+    }))
+    .map_err(|e| format!("sem device de GPU: {e}"))?;
+    Ok(Renderer::new(device, queue, format))
+}
+
+fn altura_maxima(w: &World) -> f32 {
+    w.height.iter().fold(0.0f32, |a, &b| a.max(b))
+}
+
+fn camera_para(eye: [f32; 3], alvo: [f32; 3]) -> Camera {
+    let d = [alvo[0] - eye[0], alvo[1] - eye[1], alvo[2] - eye[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
+    Camera {
+        eye,
+        yaw: d[0].atan2(-d[2]),
+        pitch: (d[1] / len).asin(),
+        fov: 62f32.to_radians(),
+    }
+}
+
+/// Visao geral igual a dela: tres quartos a partir do sul, centro do disco.
+fn camera_visao_geral(w: &World) -> Camera {
+    let tamanho = w.world;
+    let hmax = altura_maxima(w);
+    camera_para(
+        [tamanho * 0.50, hmax * 1.1 + tamanho * 0.03, -tamanho * 0.06],
+        [tamanho * 0.50, hmax * 0.30, tamanho * 0.52],
+    )
+}
+
+/// Andando no spawn dela, olhando para o centro, igual ao `run --walk`.
+fn camera_andando(w: &World) -> Camera {
+    let (x, z) = enki::terrain::find_spawn(w);
+    let c = w.world * 0.5;
+    Camera {
+        eye: [x, w.ground_at(x, z) + EYE_H, z],
+        yaw: (c - x).atan2(-(c - z)),
+        pitch: -0.05,
+        fov: 62f32.to_radians(),
+    }
+}
+
+/// Perto de uma moita de verdade: a celula de 250 m com mais arvores do
+/// scatter dela, camera a cerca de 100 m mirando o aglomerado.
+fn camera_arvores(servidor: &Servidor) -> (Camera, usize, [f32; 3]) {
+    let w = &servidor.mundo_enki;
+    let mut baldes: HashMap<(i64, i64), (usize, f32, f32)> = HashMap::new();
+    for q in servidor.arvores() {
+        let chave = ((q.x / 250.0) as i64, (q.z / 250.0) as i64);
+        let e = baldes.entry(chave).or_default();
+        e.0 += 1;
+        e.1 += q.x;
+        e.2 += q.z;
+    }
+    let (contagem, sx, sz) = baldes
+        .values()
+        .copied()
+        .max_by_key(|v| v.0)
+        .unwrap_or((0, w.world * 0.5, w.world * 0.5));
+    let (cx, cz) = if contagem > 0 {
+        (sx / contagem as f32, sz / contagem as f32)
+    } else {
+        (sx, sz)
+    };
+    let chao = w.ground_at(cx, cz);
+    let olho = [cx - 72.0, 0.0, cz - 72.0];
+    let olho_y = w.ground_at(olho[0], olho[2]).max(chao) + 34.0;
+    let cam = camera_para([olho[0], olho_y, olho[2]], [cx, chao + 9.0, cz]);
+    (cam, contagem, [cx, chao, cz])
+}
+
+/// Renderiza um quadro offscreen e devolve RGBA e chunks desenhados.
+fn quadro(
+    r: &mut Renderer,
+    cam: &Camera,
+    largura: u32,
+    altura: u32,
+    far: f32,
+) -> Result<(Vec<u8>, usize, usize), String> {
+    let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let alvo = r.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("target"),
+        size: wgpu::Extent3d {
+            width: largura,
+            height: altura,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: fmt,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let tview = alvo.create_view(&Default::default());
+    let dview = make_depth(&r.device, largura, altura);
+    let aspect = largura as f32 / altura as f32;
+    r.prefetch(cam, aspect, far);
+    r.render(&tview, &dview, cam, aspect, far);
+    let (desenhados, residentes) = r.stats();
+
+    let bpr = (largura * 4).div_ceil(256) * 256;
+    let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("read"),
+        size: (bpr * altura) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &alvo,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpr),
+                rows_per_image: Some(altura),
+            },
+        },
+        wgpu::Extent3d {
+            width: largura,
+            height: altura,
+            depth_or_array_layers: 1,
+        },
+    );
+    r.queue.submit([enc.finish()]);
+    let slice = buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    r.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("poll da GPU: {e:?}"))?;
+    let dados = slice
+        .get_mapped_range()
+        .map_err(|e| format!("leitura do quadro: {e:?}"))?
+        .to_vec();
+    let mut rgba = Vec::with_capacity((largura * altura * 4) as usize);
+    for y in 0..altura as usize {
+        let ini = y * bpr as usize;
+        rgba.extend_from_slice(&dados[ini..ini + largura as usize * 4]);
+    }
+    Ok((rgba, desenhados, residentes))
+}
+
+fn gravar_png(rgba: Vec<u8>, largura: u32, altura: u32, caminho: &Path) -> Result<(), String> {
+    let textura = ishtar::Textura {
+        pedido: ishtar::Pedido::novo(ishtar::Tipo::Classificacao, 0, largura, altura),
+        rgba,
+        tempo_geracao: std::time::Duration::ZERO,
+    };
+    ishtar::escrever_png(&textura, caminho).map_err(|e| e.to_string())
+}
+
+fn diferenca_media(a: &[u8], b: &[u8]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let soma: u64 = (0..n)
+        .map(|k| (a[k] as i32 - b[k] as i32).unsigned_abs() as u64)
+        .sum();
+    soma as f64 / n as f64
+}
+
+/// Janela de props ao redor de um ponto, igual ao desenho dela de
+/// props por regiao vindos do servidor.
+fn props_perto(props: &[PropInst], centro: [f32; 3], raio: f32) -> Vec<PropInst> {
+    props
+        .iter()
+        .copied()
+        .filter(|q| {
+            let dx = q.pos[0] - centro[0];
+            let dz = q.pos[2] - centro[2];
+            dx * dx + dz * dz <= raio * raio
+        })
+        .collect()
+}
+
+/// Amostra deterministica do mundo inteiro para a visao geral, onde
+/// cada arvore e subpixel e a floresta vira textura.
+fn props_amostra(props: &[PropInst], passo: usize) -> Vec<PropInst> {
+    props.iter().copied().step_by(passo.max(1)).collect()
+}
+
+/// `eet shot3d`: tres quadros 960x540 com Ishtar dentro do render dela
+/// e arvores do scatter dela, mais a diferenca media de cor contra o
+/// mesmo quadro sem Ishtar, cor original do `.bin` e ceu procedural
+/// dela, na camera da visao geral.
+pub fn shot3d(op: &Opcoes3d) -> Result<Vec<PathBuf>, String> {
+    let inicio = Instant::now();
+    let (servidor, prep) = preparar(op)?;
+    std::fs::create_dir_all(&op.saida).map_err(|e| e.to_string())?;
+    let (largura, altura) = (960u32, 540u32);
+    let far = prep.mundo_ishtar.world * 1.8;
+    let view = if op.view > 0.0 { op.view } else { 0.0 };
+
+    let (cam_arvores, na_moita, centro_moita) = camera_arvores(&servidor);
+    println!(
+        "moita mais densa do scatter dela: {na_moita} arvores em 250x250 m em torno de ({:.0}, {:.0}, {:.0})",
+        centro_moita[0], centro_moita[1], centro_moita[2]
+    );
+    let cam_geral = camera_visao_geral(&prep.mundo_ishtar);
+    let cam_andando = camera_andando(&prep.mundo_ishtar);
+    // instancias por quadro: amostra do mundo inteiro na visao geral,
+    // janela ao redor da camera andando e perto da moita
+    let cameras: [(&str, Camera, Vec<PropInst>); 3] = [
+        ("3d-ishtar-visao-geral", cam_geral, props_amostra(&prep.props, 48)),
+        (
+            "3d-ishtar-andando",
+            cam_andando,
+            props_perto(&prep.props, cam_andando.eye, 1500.0),
+        ),
+        (
+            "3d-ishtar-arvores",
+            cam_arvores,
+            props_perto(&prep.props, centro_moita, 900.0),
+        ),
+    ];
+
+    // quadro sem Ishtar primeiro, sem ENKI_SKY: cor do .bin e ceu dela
+    std::env::remove_var("ENKI_SKY");
+    let mut sem = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
+    sem.set_world(prep.mundo_original.clone(), op.mesh, view);
+    sem.set_props(&cameras[0].2);
+    let (rgba_sem, chunks_sem, _) = quadro(&mut sem, &cameras[0].1, largura, altura, far)?;
+    println!("sem Ishtar, visao geral: {chunks_sem} chunks desenhados");
+    drop(sem);
+
+    // com Ishtar: ENKI_SKY apontado antes do Renderer::new
+    std::env::set_var("ENKI_SKY", &prep.ceu_png);
+    let mut r = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
+    r.set_world(prep.mundo_ishtar.clone(), op.mesh, view);
+
+    let mut caminhos = Vec::new();
+    for (nome, cam, props_quadro) in &cameras {
+        r.set_props(props_quadro);
+        let t = Instant::now();
+        let (rgba, desenhados, residentes) = quadro(&mut r, cam, largura, altura, far)?;
+        let caminho = op.saida.join(format!("{nome}.png"));
+        if *nome == "3d-ishtar-visao-geral" {
+            println!(
+                "diferenca media de cor com Ishtar contra sem, mesma camera: {:.2} por canal (0 a 255)",
+                diferenca_media(&rgba, &rgba_sem)
+            );
+        }
+        gravar_png(rgba, largura, altura, &caminho)?;
+        println!(
+            "{} {}x{} olho ({:.0}, {:.0}, {:.0}) {} instancias de props no quadro, {} chunks desenhados, {} na GPU, {:.1} ms -> {}",
+            nome,
+            largura,
+            altura,
+            cam.eye[0],
+            cam.eye[1],
+            cam.eye[2],
+            props_quadro.len(),
+            desenhados,
+            residentes,
+            t.elapsed().as_secs_f64() * 1000.0,
+            caminho.display()
+        );
+        caminhos.push(caminho);
+    }
+    println!(
+        "shot3d inteiro em {:.1} ms, props {} no scatter completo dela, arvores {}",
+        inicio.elapsed().as_secs_f64() * 1000.0,
+        prep.props.len(),
+        servidor.total_arvores()
+    );
+    Ok(caminhos)
+}
+
+// ---------------------------------------------------------------- janela
+
+/// Janela do `jogar3d`: laco do EET espelhando os controles dela,
+/// WASD, Shift corre, Espaco pula andando e sobe voando, Ctrl agacha
+/// andando e desce voando, F alterna andar e voar, roda muda a
+/// velocidade, clique captura o mouse, Esc libera ou sai. Gravidade,
+/// pulo, colisao com subida limitada e agua que freia e nada, contas
+/// iguais as do app dela. O desenho e o `Renderer` dela, com a cor e
+/// o ceu da Ishtar e os props do scatter dela ja dentro.
+struct Jogo {
+    mundo: Arc<World>,
+    /// Scatter completo dela convertido; o quadro recebe a janela.
+    props: Vec<PropInst>,
+    props_centro: Option<(f32, f32)>,
+    mesh: usize,
+    gpu: Option<Renderer>,
+    window: Option<Arc<Window>>,
+    surface: Option<wgpu::Surface<'static>>,
+    config: Option<wgpu::SurfaceConfiguration>,
+    depth: Option<wgpu::TextureView>,
+    cam: Camera,
+    keys: HashSet<KeyCode>,
+    last: Instant,
+    grabbed: bool,
+    world_size: f32,
+    walking: bool,
+    vy: f32,
+    grounded: bool,
+    walk_speed: f32,
+    speed_mult: f32,
+    walk_view: f32,
+    fly_view: f32,
+    win: (u32, u32),
+}
+
+impl Jogo {
+    fn current_view(&self) -> f32 {
+        if self.walking {
+            self.walk_view
+        } else {
+            self.fly_view
+        }
+    }
+
+    /// Janela de props do quadro: andando, raio ao redor do olho,
+    /// atualizada ao afastar do centro; voando, amostra do mundo.
+    fn refresh_props(&mut self) {
+        let lista = if self.walking {
+            self.props_centro = Some((self.cam.eye[0], self.cam.eye[2]));
+            props_perto(&self.props, self.cam.eye, 2500.0)
+        } else {
+            self.props_centro = None;
+            props_amostra(&self.props, 24)
+        };
+        if let Some(g) = self.gpu.as_mut() {
+            g.set_props(&lista);
+            eprintln!("[props] {} instancias no quadro, de {} no scatter dela", lista.len(), self.props.len());
+        }
+    }
+
+    fn toggle_walk(&mut self) {
+        self.walking = !self.walking;
+        self.vy = 0.0;
+        self.grounded = false;
+        let view = self.current_view();
+        if let Some(g) = self.gpu.as_mut() {
+            g.set_view(view);
+        }
+        self.refresh_props();
+        eprintln!(
+            "[modo] {}",
+            if self.walking {
+                "andando (F para voar)"
+            } else {
+                "voando (F para andar)"
+            }
+        );
+    }
+
+    /// Um passo de caminhada, espelho do app dela: colisao com o chao,
+    /// subida limitada, gravidade, pulo e agua.
+    fn walk(&mut self, dt: f32, fwd: [f32; 2], right: [f32; 2], axes: [f32; 2], jump: bool, crouch: bool) {
+        let w = self.mundo.clone();
+        let lim = w.world - 2.0;
+        let mut mv = [
+            fwd[0] * axes[1] + right[0] * axes[0],
+            fwd[1] * axes[1] + right[1] * axes[0],
+        ];
+        let (ex, ez) = (self.cam.eye[0], self.cam.eye[2]);
+        let depth_here = (w.water_at(ex, ez) - w.ground_at(ex, ez)).max(0.0);
+        let mut spd = self.walk_speed * self.speed_mult;
+        if self.keys.contains(&KeyCode::ShiftLeft) {
+            spd *= 3.0;
+        }
+        if crouch {
+            spd *= 0.5;
+        }
+        if depth_here > 0.3 {
+            spd *= 0.6;
+        }
+        if depth_here > 1.2 {
+            spd *= 0.6;
+        }
+        let len = (mv[0] * mv[0] + mv[1] * mv[1]).sqrt();
+        if len > 1e-4 {
+            let step = spd * dt;
+            let mag = len.min(1.0);
+            mv = [mv[0] / len * mag, mv[1] / len * mag];
+            for (axis, m) in mv.iter().enumerate() {
+                let d = m * step;
+                if d == 0.0 {
+                    continue;
+                }
+                let (cx, cz) = (self.cam.eye[0], self.cam.eye[2]);
+                let (nx, nz) = if axis == 0 { (cx + d, cz) } else { (cx, cz + d) };
+                let (nx, nz) = (nx.clamp(2.0, lim), nz.clamp(2.0, lim));
+                let climb = w.ground_at(nx, nz) - w.ground_at(cx, cz);
+                if climb <= 1.5 * d.abs() + 0.05 {
+                    self.cam.eye[0] = nx;
+                    self.cam.eye[2] = nz;
+                }
+            }
+        }
+        let (x, z) = (self.cam.eye[0], self.cam.eye[2]);
+        let g = w.ground_at(x, z);
+        let wl = w.water_at(x, z);
+        let eye_h = if crouch { EYE_H * 0.45 } else { EYE_H };
+        let target = if wl > g + 1.2 { wl + 0.35 } else { g + eye_h };
+        if self.grounded && jump {
+            self.vy = JUMP_V;
+            self.grounded = false;
+        }
+        if self.grounded && self.vy <= 0.0 && self.cam.eye[1] - target < 0.8 {
+            self.cam.eye[1] = target;
+        } else {
+            self.vy = (self.vy - GRAVITY * dt).max(-70.0);
+            self.cam.eye[1] += self.vy * dt;
+        }
+        if self.cam.eye[1] <= target {
+            self.cam.eye[1] = target;
+            self.vy = 0.0;
+            self.grounded = true;
+        } else if self.cam.eye[1] - target > 0.05 && self.vy != 0.0 {
+            self.grounded = false;
+        }
+    }
+}
+
+fn srgb_format(f: wgpu::TextureFormat) -> bool {
+    matches!(
+        f,
+        wgpu::TextureFormat::Rgba8UnormSrgb
+            | wgpu::TextureFormat::Bgra8UnormSrgb
+            | wgpu::TextureFormat::Rgb10a2Unorm
+    )
+}
+
+impl ApplicationHandler for Jogo {
+    fn resumed(&mut self, ev: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("EET: mundo do Enki com Ishtar e arvores")
+            .with_inner_size(winit::dpi::PhysicalSize::new(self.win.0, self.win.1));
+        let window = Arc::new(ev.create_window(attrs).expect("janela"));
+        let size = window.inner_size();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = instance.create_surface(Arc::clone(&window)).expect("surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .expect("adapter");
+        eprintln!("[gpu] {}", adapter.get_info().name);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("dev"),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("device");
+        let mut config = surface
+            .get_default_config(&adapter, size.width, size.height)
+            .expect("cfg");
+        if let Some(srgb) = surface
+            .get_capabilities(&adapter)
+            .formats
+            .iter()
+            .copied()
+            .find(|&f| srgb_format(f))
+        {
+            config.format = srgb;
+        }
+        surface.configure(&device, &config);
+        // ENKI_SKY ja apontado em preparar, antes deste Renderer::new
+        let mut renderer = Renderer::new(device, queue, config.format);
+        renderer.set_world(self.mundo.clone(), self.mesh, self.current_view());
+        self.gpu = Some(renderer);
+        self.refresh_props();
+        let renderer = self.gpu.take().unwrap();
+        self.depth = Some(make_depth(&renderer.device, size.width, size.height));
+        self.gpu = Some(renderer);
+        self.config = Some(config);
+        self.surface = Some(surface);
+        self.window = Some(window);
+        if let Some(win) = self.window.as_ref() {
+            win.set_cursor_visible(true);
+        }
+        eprintln!("[controles] WASD move, Shift corre, Espaco pula (andando) / sobe (voando), Ctrl agacha (andando) / desce (voando)");
+        eprintln!("[controles] F alterna andar/voar, roda do mouse muda a velocidade, clique captura o mouse, Esc libera/sai");
+    }
+
+    fn device_event(&mut self, _ev: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.grabbed {
+                self.cam.yaw += delta.0 as f32 * 0.0022;
+                self.cam.pitch -= delta.1 as f32 * 0.0022;
+                self.cam.pitch = self.cam.pitch.clamp(-1.45, 1.45);
+            }
+        }
+    }
+
+    fn window_event(&mut self, ev: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => ev.exit(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match event.state {
+                        ElementState::Pressed => {
+                            if code == KeyCode::Escape && self.grabbed {
+                                self.grabbed = false;
+                                if let Some(win) = self.window.as_ref() {
+                                    let _ = win.set_cursor_grab(CursorGrabMode::None);
+                                    win.set_cursor_visible(true);
+                                }
+                            } else if code == KeyCode::Escape {
+                                ev.exit();
+                            }
+                            if code == KeyCode::KeyF && !event.repeat {
+                                self.toggle_walk();
+                            }
+                            self.keys.insert(code);
+                        }
+                        ElementState::Released => {
+                            self.keys.remove(&code);
+                        }
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.grabbed = false;
+                self.keys.clear();
+                if let Some(win) = self.window.as_ref() {
+                    let _ = win.set_cursor_grab(CursorGrabMode::None);
+                    win.set_cursor_visible(true);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                if !self.grabbed {
+                    if let Some(win) = self.window.as_ref() {
+                        let grab = win
+                            .set_cursor_grab(CursorGrabMode::Locked)
+                            .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined));
+                        if grab.is_ok() {
+                            win.set_cursor_visible(false);
+                            self.grabbed = true;
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let notches = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                self.speed_mult = (self.speed_mult * 1.2f32.powf(notches)).clamp(0.05, 200.0);
+                eprintln!("[velocidade] x{:.2}", self.speed_mult);
+            }
+            WindowEvent::Resized(size) => {
+                if let (Some(cfg), Some(s), Some(g)) =
+                    (self.config.as_mut(), self.surface.as_ref(), self.gpu.as_ref())
+                {
+                    if size.width > 0 && size.height > 0 {
+                        cfg.width = size.width;
+                        cfg.height = size.height;
+                        s.configure(&g.device, cfg);
+                        self.depth = Some(make_depth(&g.device, size.width, size.height));
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if self.walking {
+                    let longe = match self.props_centro {
+                        Some((cx, cz)) => {
+                            let dx = self.cam.eye[0] - cx;
+                            let dz = self.cam.eye[2] - cz;
+                            dx * dx + dz * dz > 600.0 * 600.0
+                        }
+                        None => true,
+                    };
+                    if longe {
+                        self.refresh_props();
+                    }
+                }
+                let now = Instant::now();
+                let dt = (now - self.last).as_secs_f32().min(0.1);
+                self.last = now;
+                let mut axes = [0.0f32; 2];
+                if self.keys.contains(&KeyCode::KeyW) {
+                    axes[1] += 1.0;
+                }
+                if self.keys.contains(&KeyCode::KeyS) {
+                    axes[1] -= 1.0;
+                }
+                if self.keys.contains(&KeyCode::KeyD) {
+                    axes[0] += 1.0;
+                }
+                if self.keys.contains(&KeyCode::KeyA) {
+                    axes[0] -= 1.0;
+                }
+                let jump = self.keys.contains(&KeyCode::Space);
+                let crouch = self.keys.contains(&KeyCode::ControlLeft);
+                let axes = [axes[0].clamp(-1.0, 1.0), axes[1].clamp(-1.0, 1.0)];
+                let d = self.cam.dir();
+                let flat = (d[0] * d[0] + d[2] * d[2]).sqrt().max(1e-3);
+                let fwd = [d[0] / flat, d[2] / flat];
+                let right = [-fwd[1], fwd[0]];
+                if self.walking {
+                    self.walk(dt, fwd, right, axes, jump, crouch);
+                } else {
+                    let mut speed = 260.0 * (self.world_size / 4096.0) * dt * self.speed_mult;
+                    if self.keys.contains(&KeyCode::ShiftLeft) {
+                        speed *= 6.0;
+                    }
+                    self.cam.eye[0] += (fwd[0] * axes[1] + right[0] * axes[0]) * speed;
+                    self.cam.eye[2] += (fwd[1] * axes[1] + right[1] * axes[0]) * speed;
+                    if jump {
+                        self.cam.eye[1] += speed;
+                    }
+                    if crouch {
+                        self.cam.eye[1] -= speed;
+                    }
+                }
+                if let (Some(s), Some(g), Some(cfg), Some(depth)) = (
+                    self.surface.as_ref(),
+                    self.gpu.as_mut(),
+                    self.config.as_ref(),
+                    self.depth.as_ref(),
+                ) {
+                    let frame = match s.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(f) => f,
+                        wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                        wgpu::CurrentSurfaceTexture::Outdated
+                        | wgpu::CurrentSurfaceTexture::Lost => {
+                            s.configure(&g.device, cfg);
+                            return;
+                        }
+                        _ => return,
+                    };
+                    let view = frame.texture.create_view(&Default::default());
+                    g.render(
+                        &view,
+                        depth,
+                        &self.cam,
+                        cfg.width as f32 / cfg.height as f32,
+                        self.world_size * 1.8,
+                    );
+                    g.queue.present(frame);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _ev: &ActiveEventLoop) {
+        if let Some(w) = self.window.as_ref() {
+            w.request_redraw();
+        }
+    }
+}
+
+/// `eet jogar3d`: janela com Ishtar dentro do render dela e arvores do
+/// scatter dela. Sem display nao abre, e o erro diz isso sem panic.
+pub fn jogar3d(op: &Opcoes3d) -> Result<(), String> {
+    let (_servidor, prep) = preparar(op)?;
+    let world_size = prep.mundo_ishtar.world;
+    let cam = if op.walk {
+        camera_andando(&prep.mundo_ishtar)
+    } else {
+        camera_visao_geral(&prep.mundo_ishtar)
+    };
+    let walk_view = if op.view > 0.0 { op.view } else { 9_000.0 };
+    let fly_view = if op.view > 0.0 {
+        op.view
+    } else {
+        world_size * 1.5
+    };
+    let mut jogo = Jogo {
+        mundo: prep.mundo_ishtar,
+        props: prep.props,
+        props_centro: None,
+        mesh: op.mesh,
+        gpu: None,
+        window: None,
+        surface: None,
+        config: None,
+        depth: None,
+        cam,
+        keys: HashSet::new(),
+        last: Instant::now(),
+        grabbed: false,
+        world_size,
+        walking: op.walk,
+        vy: 0.0,
+        grounded: false,
+        walk_speed: op.speed,
+        speed_mult: 1.0,
+        walk_view,
+        fly_view,
+        win: (op.width, op.height),
+    };
+    let ev = EventLoop::new().map_err(|e| format!("sem janela (display?): {e}"))?;
+    ev.run_app(&mut jogo)
+        .map_err(|e| format!("laco de janela: {e}"))
+}

@@ -21,6 +21,11 @@ ishtar = { git = "https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders
 # sha256 e o cargo nao clona sha256, entao o run.sh clona o Enki ao
 # lado se faltar
 enki = { path = "../Enki-Open-WorldGenerator" }
+# mesmas versoes do Cargo do Enki, para o laco de janela do jogar3d e
+# o quadro offscreen do shot3d falarem com o Renderer dela sem copia
+wgpu = "31"
+winit = "0.30"
+pollster = "0.4"
 
 [profile.release]
 opt-level = 3

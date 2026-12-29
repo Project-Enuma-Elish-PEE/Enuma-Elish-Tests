@@ -93,7 +93,7 @@ const GRAVITY: f32 = 22.0;
 const JUMP_V: f32 = 6.0;
 
 /// Opcoes dos comandos 3D do EET, `shot3d` e `jogar3d`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Opcoes3d {
     /// `.bin` de mundo do Enki; sem ele, fixture sintetica declarada.
     pub bin: Option<PathBuf>,
@@ -136,6 +136,13 @@ pub struct Opcoes3d {
     /// cidade.bin ou manifesto.json, `--cidade` e `--marduk`
     /// na CLI, resolvidos em `marduk::resolver_obj_cidade`.
     pub cidade: Option<PathBuf>,
+    /// Assentamento inicial da cidade, zero e a capital. O
+    /// teleporte para fora da regiao carregada reinicia o
+    /// processo centrado nele e passa o indice aqui.
+    pub assentamento_inicial: usize,
+    /// Amostra do mundo inteiro para o minimapa quando o 3D
+    /// roda sobre regiao extraida por streaming.
+    pub minimapa_mundo: Option<Arc<World>>,
 }
 
 impl Default for Opcoes3d {
@@ -166,6 +173,8 @@ impl Default for Opcoes3d {
             relogio_velocidade: 60.0,
             relogio_pausado: false,
             cidade: None,
+            assentamento_inicial: 0,
+            minimapa_mundo: None,
         }
     }
 }
@@ -212,6 +221,12 @@ pub struct Preparado {
     /// capital primeiro, para spawn visivel e teleporte.
     /// Vazio sem cidade pedida.
     pub cidade_assentamentos: Vec<crate::marduk::Assentamento>,
+    /// Origem da janela carregada no mundo inteiro e lado
+    /// total dele. Cena, camera e props vivem em coordenada
+    /// local da janela; cidade, minimapa e log em global.
+    pub origem_m: [f32; 2],
+    pub mundo_total_m: f32,
+    pub minimapa_mundo: Arc<World>,
 }
 
 /// Assentamento da cidade do Marduk no mundo carregado:
@@ -236,6 +251,7 @@ pub fn assentamento_cidade(
     mar_m: f32,
     spawn_xz: [f32; 2],
     chao_spawn: f32,
+    origem_m: [f32; 2],
 ) -> ([f32; 3], Vec<String>) {
     if !pacote.coordenadas_mundo_enki() {
         let mut linhas = Vec::new();
@@ -260,8 +276,12 @@ pub fn assentamento_cidade(
     let centro = pacote.centro_mundo_xz();
     let cota = pacote.cota_base_m();
     let mut linhas = vec![format!(
-        "cidade Marduk em coordenadas do mundo Enki (mundo_enki), gerada para o arquivo {:?}: entra nas coordenadas gravadas, deslocamento zero, centro ({:.0}, {:.0}), cota base {cota:.1} m, LOD1 alem de {:.0} m",
+        "cidade Marduk em coordenadas do mundo Enki (mundo_enki), gerada para o arquivo {:?}: entra nas coordenadas gravadas convertidas para a janela carregada com origem ({:.0}, {:.0}), deslocamento ({:.0}, 0, {:.0}), centro ({:.0}, {:.0}), cota base {cota:.1} m, LOD1 alem de {:.0} m",
         m.mundo_arquivo.as_deref().unwrap_or("nao declarado"),
+        origem_m[0],
+        origem_m[1],
+        if origem_m[0] == 0.0 { 0.0 } else { -origem_m[0] },
+        if origem_m[1] == 0.0 { 0.0 } else { -origem_m[1] },
         centro[0],
         centro[1],
         crate::marduk::DISTANCIA_LOD1_M
@@ -323,7 +343,7 @@ pub fn assentamento_cidade(
     }
     if !ausentes.is_empty() {
         linhas.push(format!(
-            "AVISO FORTE: manifesto mundo_enki sem campos {ausentes:?}, conferencia incompleta contra o mundo carregado; a cidade entra nas coordenadas gravadas, deslocamento zero"
+            "AVISO FORTE: manifesto mundo_enki sem campos {ausentes:?}, conferencia incompleta contra o mundo carregado; a cidade entra nas coordenadas gravadas convertidas pela origem da janela"
         ));
     }
     if !divergencias.is_empty() {
@@ -332,7 +352,38 @@ pub fn assentamento_cidade(
             divergencias.join("; ")
         ));
     }
-    ([0.0; 3], linhas)
+    (
+        [
+            if origem_m[0] == 0.0 { 0.0 } else { -origem_m[0] },
+            0.0,
+            if origem_m[1] == 0.0 { 0.0 } else { -origem_m[1] },
+        ],
+        linhas,
+    )
+}
+
+/// Assentamento global convertido para a janela carregada:
+/// camera, culling e terreno trabalham em coordenada local.
+pub fn assentamento_local(
+    a: &crate::marduk::Assentamento,
+    origem_m: [f32; 2],
+) -> crate::marduk::Assentamento {
+    let mut local = a.clone();
+    local.centro_x -= origem_m[0] as f64;
+    local.centro_z -= origem_m[1] as f64;
+    local
+}
+
+/// Grupo de cidade so desenha se o centro dele cai na janela
+/// de terreno carregada, com a margem do proprio raio. Fora
+/// dela nao ha terreno embaixo e o assentamento virava ilha
+/// flutuando no ceu cinza, foto de Mateus em 2026-12-29. O
+/// teleporte recarrega a regiao centrada nele.
+pub fn grupo_na_janela(centro: [f32; 3], raio_m: f32, lado_m: f32) -> bool {
+    centro[0] >= -raio_m
+        && centro[0] <= lado_m + raio_m
+        && centro[2] >= -raio_m
+        && centro[2] <= lado_m + raio_m
 }
 
 /// Carrega o mundo, roda o scatter real dela dentro do `Servidor` e
@@ -519,10 +570,14 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
 
     // Cidade do Marduk sobre o mundo dela: leitor validado e
     // manifesto conferido. Gerada com --bin para este mundo,
-    // entra assentada nas coordenadas dele, deslocamento zero;
-    // generica local transpoe para o spawn dela, chao dele
-    // menos meio metro. O Enki nao muda, a cidade e passe
-    // proprio do EET depois do render dela.
+    // entra nas coordenadas globais dele convertidas pela
+    // origem da janela carregada, para assentar no terreno
+    // local em vez de flutuar fora dele. Generica local
+    // transpoe para o spawn dela, chao dele menos meio
+    // metro. O Enki nao muda, a cidade e passe proprio do
+    // EET depois do render dela.
+    let origem_m = [servidor.mundo.origem_x_m, servidor.mundo.origem_z_m];
+    let mundo_total_m = servidor.mundo.mundo_total_m;
     let (cidade, cidade_deslocamento, cidade_assentamentos) = match &op.cidade {
         Some(caminho) => {
             let pacote = crate::marduk::carregar_pacote(caminho)?;
@@ -544,23 +599,36 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
             let (deslocamento, linhas) = assentamento_cidade(
                 &pacote,
                 servidor.mundo.chave,
-                servidor.mundo.n,
-                servidor.mundo.mundo_m,
+                servidor.mundo.grade_total,
+                mundo_total_m,
                 servidor.mundo.mar_m,
                 spawn_xz,
                 chao,
+                origem_m,
             );
             for linha in linhas {
                 println!("{linha}");
             }
-            let assentamentos = pacote.assentamentos_no_mundo(deslocamento);
+            // Lista em coordenada global: minimapa, bussola,
+            // titulo e log falam do mundo inteiro. Camera e
+            // malha convertem pela origem na hora de usar.
+            let assentamentos = if pacote.coordenadas_mundo_enki() {
+                pacote.assentamentos_no_mundo([0.0; 3])
+            } else {
+                pacote.assentamentos_no_mundo(deslocamento)
+            };
             // Lista numerada com distancia do spawn dela: a
             // camera inicial nasce na capital, primeiro da
             // lista, e o log diz onde cada assentamento fica
             // e como chegar nele, para a cidade nao sumir de
             // novo num mundo de 12 km.
-            let (spawn_ref_x, spawn_ref_z) =
+            let (spawn_local_x, spawn_local_z) =
                 enki::terrain::find_spawn(&servidor.mundo_enki);
+            let (spawn_ref_x, spawn_ref_z) = if pacote.coordenadas_mundo_enki() {
+                (spawn_local_x + origem_m[0], spawn_local_z + origem_m[1])
+            } else {
+                (spawn_local_x, spawn_local_z)
+            };
             println!(
                 "cidade Marduk assentamentos ({}): camera inicial perto do primeiro, tecla T cicla assentamentos, teclas 1..9 vao direto",
                 assentamentos.len()
@@ -587,8 +655,13 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         None => (None, [0.0; 3], Vec::new()),
     };
 
+    let mundo_ishtar = Arc::new(mundo_ishtar);
+    let minimapa_mundo = op
+        .minimapa_mundo
+        .clone()
+        .unwrap_or_else(|| Arc::clone(&mundo_ishtar));
     let preparado = Preparado {
-        mundo_ishtar: Arc::new(mundo_ishtar),
+        mundo_ishtar,
         mundo_original: Arc::new(crate::mundo_enki(&servidor.mundo)),
         props,
         ceu_png,
@@ -610,6 +683,9 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         cidade,
         cidade_deslocamento,
         cidade_assentamentos,
+        origem_m,
+        mundo_total_m,
+        minimapa_mundo,
     };
     Ok((servidor, preparado))
 }
@@ -2231,6 +2307,10 @@ impl CidadeMarduk {
         let mut plano: Vec<(usize, usize, usize)> = Vec::new();
         let (mut em_lod0, mut em_lod1, mut cortados) = (0usize, 0usize, 0usize);
         for (indice, grupo) in self.grupos.iter().enumerate() {
+            if !grupo_na_janela(grupo.centro, grupo.raio_m, self.mundo_lado) {
+                cortados += 1;
+                continue;
+            }
             let dx = cam.eye[0] - grupo.centro[0];
             let dy = cam.eye[1] - grupo.centro[1];
             let dz = cam.eye[2] - grupo.centro[2];
@@ -3723,15 +3803,22 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     // a cidade sobre o mundo dela sem depender da visao geral
     // nem cair no vazio entre assentamentos.
     if let Some(cidade) = &cidade_pass {
-        let (centro, cam_cidade) = match prep.cidade_assentamentos.first() {
-            Some(capital) => (
-                [
-                    capital.centro_x as f32,
-                    capital.cota_base_m as f32,
-                    capital.centro_z as f32,
-                ],
-                camera_assentamento(capital, &prep.mundo_ishtar),
-            ),
+        let inicial = prep
+            .cidade_assentamentos
+            .get(op.assentamento_inicial)
+            .or_else(|| prep.cidade_assentamentos.first());
+        let (centro, cam_cidade) = match inicial {
+            Some(capital) => {
+                let local = assentamento_local(capital, prep.origem_m);
+                (
+                    [
+                        local.centro_x as f32,
+                        local.cota_base_m as f32,
+                        local.centro_z as f32,
+                    ],
+                    camera_assentamento(&local, &prep.mundo_ishtar),
+                )
+            }
             None => {
                 let centro = cidade.centro();
                 (
@@ -3856,9 +3943,21 @@ struct Jogo {
     /// sem HUD novo.
     assentamentos: Vec<crate::marduk::Assentamento>,
     assentamento_atual: Option<usize>,
-    /// Minimapa e bussola na area inferior, modulo proprio.
+    /// Origem da janela no mundo inteiro, lado total e
+    /// amostra dele para o minimapa. Cena em local, HUD em
+    /// global.
+    origem_m: [f32; 2],
+    mundo_total_m: f32,
+    minimapa_mundo: Arc<World>,
+    /// Opcoes para reiniciar centrado num assentamento fora
+    /// da janela carregada, recarregando o terreno dele.
+    op_reinicio: Opcoes3d,
+    sair_apos_reinicio: bool,
+    /// Minimapa superior esquerdo e bussola compacta
+    /// inferior, modulo proprio em alta densidade.
     minimapa_gpu: Option<crate::minimapa::MinimapaGpu>,
     minimapa_rgba: Vec<u8>,
+    bussola_rgba: Vec<u8>,
     minimapa_ultima: Option<Instant>,
     cursor: (f64, f64),
     semente: i64,
@@ -4002,7 +4101,23 @@ impl Jogo {
         let Some(a) = self.assentamentos.get(indice).cloned() else {
             return;
         };
-        self.cam = camera_assentamento(&a, &self.mundo);
+        let local = assentamento_local(&a, self.origem_m);
+        // Fora da janela de terreno carregada nao ha chao em
+        // baixo: reinicia o processo centrado no assentamento
+        // em vez de teleportar para ilha flutuando.
+        if self.op_reinicio.bin.is_some()
+            && !grupo_na_janela(
+                [local.centro_x as f32, 0.0, local.centro_z as f32],
+                0.0,
+                self.world_size,
+            )
+        {
+            if self.reiniciar_no_assentamento(indice, &a) {
+                self.sair_apos_reinicio = true;
+                return;
+            }
+        }
+        self.cam = camera_assentamento(&local, &self.mundo);
         self.assentamento_atual = Some(indice);
         self.vy = 0.0;
         self.grounded = false;
@@ -4023,6 +4138,66 @@ impl Jogo {
         );
         if let Some(win) = self.window.as_ref() {
             win.set_title(&self.titulo_assentamento(indice));
+        }
+    }
+
+    /// Reinicia o jogar3d centrado no assentamento global,
+    /// mesma cidade e mesmo mundo, para a regiao de terreno
+    /// dele entrar carregada. Devolve se o processo novo
+    /// subiu.
+    fn reiniciar_no_assentamento(
+        &self,
+        indice: usize,
+        a: &crate::marduk::Assentamento,
+    ) -> bool {
+        let (Some(bin), Some(cidade)) =
+            (self.op_reinicio.bin.as_ref(), self.op_reinicio.cidade.as_ref())
+        else {
+            return false;
+        };
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(_) => return false,
+        };
+        // Reusa os argumentos originais para nao perder
+        // tempo atmosferico, astronomia, nucleos nem sets:
+        // so centro, assentamento e hora sao trocados.
+        let _ = (bin, cidade);
+        let mut cmd = std::process::Command::new(exe);
+        let originais: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let mut i = 0;
+        while i < originais.len() {
+            let arg = originais[i].to_string_lossy();
+            if matches!(
+                arg.as_ref(),
+                "--centro-x-m" | "--centro-z-m" | "--assentamento" | "--hora"
+                    | "--centro-i" | "--centro-j"
+            ) {
+                i += 2;
+                continue;
+            }
+            cmd.arg(&originais[i]);
+            i += 1;
+        }
+        if originais.first().map(|a| a.to_string_lossy() != "jogar3d").unwrap_or(true) {
+            return false;
+        }
+        cmd.arg("--centro-x-m").arg(format!("{:.1}", a.centro_x))
+            .arg("--centro-z-m").arg(format!("{:.1}", a.centro_z))
+            .arg("--assentamento").arg(format!("{}", indice + 1))
+            .arg("--hora").arg(format!("{}", self.hora_simulada));
+        match cmd.spawn() {
+            Ok(_) => {
+                eprintln!(
+                    "[cidade Marduk] {} fora da janela carregada: recarregando regiao centrada em ({:.0}, {:.0})",
+                    a.nome, a.centro_x, a.centro_z
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!("[cidade Marduk] nao consegui recarregar regiao: {e}");
+                false
+            }
         }
     }
 
@@ -4203,6 +4378,9 @@ impl ApplicationHandler for Jogo {
             cidade: self.cidade.clone(),
             cidade_deslocamento: self.cidade_deslocamento,
             cidade_assentamentos: self.assentamentos.clone(),
+            origem_m: self.origem_m,
+            mundo_total_m: self.mundo_total_m,
+            minimapa_mundo: self.minimapa_mundo.clone(),
         };
         self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua, self.mesh, self.vento_dir, self.vento_forca, self.altura_onda));
         let mut ceu_gpu = CeuIshtar::novo(&renderer, config.format, &self.ceu_textura);
@@ -4366,7 +4544,7 @@ impl ApplicationHandler for Jogo {
                     crate::minimapa::assentamento_do_clique(
                         self.cursor,
                         self.win,
-                        self.world_size,
+                        self.mundo_total_m,
                         &self.assentamentos,
                     )
                 };
@@ -4599,16 +4777,29 @@ impl ApplicationHandler for Jogo {
                     if let Some(agua) = self.agua_gpu.as_ref() {
                         agua.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua, self.goticulas, densidade_nevoa);
                     }
-                    // Minimapa e bussola por cima de tudo, na
-                    // area inferior. Raster no maximo a cada
-                    // 100 ms, textura so sobe quando muda.
+                    // Minimapa superior esquerdo e bussola
+                    // compacta inferior, alta densidade.
+                    // Raster no maximo a cada 100 ms, textura
+                    // so sobe quando muda. Olho global para
+                    // casar com assentamentos globais.
                     let atualizar_minimapa = self.minimapa_rgba.is_empty()
                         || self.minimapa_ultima.map(|t| t.elapsed() >= Duration::from_millis(100)).unwrap_or(true);
                     if atualizar_minimapa {
-                        self.minimapa_rgba = crate::minimapa::gerar_rgba(
-                            &self.mundo,
+                        let olho_global = [
+                            self.cam.eye[0] + self.origem_m[0],
+                            self.cam.eye[1],
+                            self.cam.eye[2] + self.origem_m[1],
+                        ];
+                        self.minimapa_rgba = crate::minimapa::gerar_mapa_rgba(
+                            &self.minimapa_mundo,
                             &self.assentamentos,
-                            self.cam.eye,
+                            olho_global,
+                            self.cam.yaw.to_degrees() as f64,
+                            self.assentamento_atual,
+                        );
+                        self.bussola_rgba = crate::minimapa::gerar_bussola_rgba(
+                            &self.assentamentos,
+                            olho_global,
                             self.cam.yaw.to_degrees() as f64,
                             self.assentamento_atual,
                         );
@@ -4617,7 +4808,13 @@ impl ApplicationHandler for Jogo {
                     if let Some(minimapa) = self.minimapa_gpu.as_mut() {
                         let janela = (cfg.width, cfg.height);
                         self.win = janela;
-                        minimapa.desenhar(g, &view, janela, &self.minimapa_rgba);
+                        minimapa.desenhar(
+                            g,
+                            &view,
+                            janela,
+                            &self.minimapa_rgba,
+                            &self.bussola_rgba,
+                        );
                     }
                     g.queue.present(frame);
                 }
@@ -4626,7 +4823,11 @@ impl ApplicationHandler for Jogo {
         }
     }
 
-    fn about_to_wait(&mut self, _ev: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, ev: &ActiveEventLoop) {
+        if self.sair_apos_reinicio {
+            ev.exit();
+            return;
+        }
         if let Some(w) = self.window.as_ref() {
             w.request_redraw();
         }
@@ -4655,9 +4856,15 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
     // visao geral de mundo de 12 km onde a cidade some.
     // Sem cidade, andar e voar como antes.
     let assentamentos = prep.cidade_assentamentos.clone();
-    let cam = match assentamentos.first() {
+    let indice_inicial = if assentamentos.is_empty() {
+        None
+    } else {
+        Some(op.assentamento_inicial.min(assentamentos.len() - 1))
+    };
+    let cam = match indice_inicial.and_then(|i| assentamentos.get(i)) {
         Some(capital) => {
-            let cam = camera_assentamento(capital, &prep.mundo_ishtar);
+            let local = assentamento_local(capital, prep.origem_m);
+            let cam = camera_assentamento(&local, &prep.mundo_ishtar);
             eprintln!(
                 "[cidade Marduk] camera inicial perto de {} ({}) centro ({:.0}, {:.0}) cota {:.1} m, olho ({:.0}, {:.0}, {:.0}) olhando para o assentamento, tecla T cicla, teclas 1..9 vao direto",
                 capital.nome,
@@ -4674,11 +4881,7 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         None if op.walk => camera_andando(&prep.mundo_ishtar),
         None => camera_visao_geral(&prep.mundo_ishtar),
     };
-    let assentamento_atual = if assentamentos.is_empty() {
-        None
-    } else {
-        Some(0)
-    };
+    let assentamento_atual = indice_inicial;
     let walk_view = if op.view > 0.0 { op.view } else { 9_000.0 };
     let fly_view = if op.view > 0.0 {
         op.view
@@ -4730,8 +4933,14 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         cidade_gpu: None,
         assentamentos,
         assentamento_atual,
+        origem_m: prep.origem_m,
+        mundo_total_m: prep.mundo_total_m,
+        minimapa_mundo: prep.minimapa_mundo,
+        op_reinicio: op.clone(),
+        sair_apos_reinicio: false,
         minimapa_gpu: None,
         minimapa_rgba: Vec::new(),
+        bussola_rgba: Vec::new(),
         minimapa_ultima: None,
         cursor: (0.0, 0.0),
         semente: prep.semente,

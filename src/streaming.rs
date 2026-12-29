@@ -301,6 +301,10 @@ impl MundoStream {
         Ok(Mundo {
             n: lado,
             mundo_m: self.cab.mundo_m,
+            origem_x_m: 0.0,
+            origem_z_m: 0.0,
+            mundo_total_m: self.cab.mundo_m,
+            grade_total: self.cab.n,
             mar_m: self.cab.mar_m,
             chave: self.cab.chave,
             height,
@@ -320,6 +324,10 @@ impl MundoStream {
         Ok(Mundo {
             n: lado,
             mundo_m: self.cab.celula_m() * (lado as f32 - 1.0),
+            origem_x_m: r.i0 as f32 * self.cab.celula_m(),
+            origem_z_m: r.j0 as f32 * self.cab.celula_m(),
+            mundo_total_m: self.cab.mundo_m,
+            grade_total: self.cab.n,
             mar_m: self.cab.mar_m,
             chave: self.cab.chave,
             height: r.height,

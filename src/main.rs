@@ -67,6 +67,9 @@ struct Opcoes {
     passo_tempo_s: f64,
     nucleos: String,
     cidade: Option<PathBuf>,
+    centro_x_m: Option<f64>,
+    centro_z_m: Option<f64>,
+    assentamento: usize,
 }
 
 impl Default for Opcoes {
@@ -109,6 +112,9 @@ impl Default for Opcoes {
             passo_tempo_s: 1800.0,
             nucleos: "todos".to_string(),
             cidade: None,
+            centro_x_m: None,
+            centro_z_m: None,
+            assentamento: 1,
         }
     }
 }
@@ -224,6 +230,9 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
             "--endereco" => op.endereco = valor(&mut i)?,
             "--camada" => op.camada = valor(&mut i)?,
             "--centro-i" => op.centro_i = valor(&mut i)?.parse().map_err(|_| "centro-i invalido")?,
+            "--centro-x-m" => op.centro_x_m = Some(valor(&mut i)?.parse().map_err(|_| "centro-x-m invalido")?),
+            "--centro-z-m" => op.centro_z_m = Some(valor(&mut i)?.parse().map_err(|_| "centro-z-m invalido")?),
+            "--assentamento" => op.assentamento = valor(&mut i)?.parse::<usize>().map_err(|_| "assentamento invalido")?.max(1),
             "--centro-j" => op.centro_j = valor(&mut i)?.parse().map_err(|_| "centro-j invalido")?,
             "--lado" => op.lado = valor(&mut i)?.parse().map_err(|_| "lado invalido")?,
             "--chunk" => op.chunk = valor(&mut i)?.parse().map_err(|_| "chunk invalido")?,
@@ -538,7 +547,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
         }
         "shot3d" | "jogar3d" => {
             enki::terrain::tuning::init(&op.sets)?;
-            let op3d = eet::render3d::Opcoes3d {
+            let mut op3d = eet::render3d::Opcoes3d {
                 bin: op.bin.clone(),
                 semente: op.semente,
                 hora: op.hora,
@@ -564,13 +573,60 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 relogio_velocidade: op.relogio_velocidade,
                 relogio_pausado: op.relogio_pausado,
                 cidade: op.cidade.clone(),
+                assentamento_inicial: op.assentamento.saturating_sub(1),
+                minimapa_mundo: None,
             };
             if let Some(stream) = streaming_ativo(op)? {
                 // 3D sobre a regiao pedida, extraida por leitura
                 // posicionada: o Renderer dela nunca ve a grade inteira
                 let lado = if comando == "shot3d" { op.lado } else { op.lado.max(1536) };
-                let centro_i = if op.centro_i < 0 { stream.cab.n as i64 / 2 } else { op.centro_i };
-                let centro_j = if op.centro_j < 0 { stream.cab.n as i64 / 2 } else { op.centro_j };
+                // Com cidade e sem centro pedido, a regiao
+                // nasce centrada no assentamento inicial dela.
+                // Antes nascia no centro do mundo e a camera
+                // teleportava para fora do terreno carregado:
+                // cidade ilha flutuando no ceu cinza.
+                let centro_cidade = if op.centro_i < 0 && op.centro_x_m.is_none() {
+                    op.cidade.as_ref().and_then(|caminho| {
+                        let pacote = eet::marduk::carregar_pacote(caminho).ok()?;
+                        if !pacote.coordenadas_mundo_enki() {
+                            return None;
+                        }
+                        let lista = pacote.assentamentos_no_mundo([0.0; 3]);
+                        let a = lista
+                            .get(op.assentamento.saturating_sub(1))
+                            .or_else(|| lista.first())?;
+                        Some((a.centro_x, a.centro_z, a.nome.clone()))
+                    })
+                } else {
+                    None
+                };
+                let celula = stream.cab.celula_m() as f64;
+                let centro_i = if let Some(x) = op.centro_x_m {
+                    (x / celula).round() as i64
+                } else if op.centro_i >= 0 {
+                    op.centro_i
+                } else if let Some((x, _, nome)) = &centro_cidade {
+                    println!("streaming 3D: regiao centrada no assentamento {nome} em x {x:.0} m");
+                    (x / celula).round() as i64
+                } else {
+                    stream.cab.n as i64 / 2
+                };
+                let centro_j = if let Some(z) = op.centro_z_m {
+                    (z / celula).round() as i64
+                } else if op.centro_j >= 0 {
+                    op.centro_j
+                } else if let Some((_, z, _)) = &centro_cidade {
+                    (z / celula).round() as i64
+                } else {
+                    stream.cab.n as i64 / 2
+                };
+                // Minimapa enxerga o mundo inteiro amostrado,
+                // mesmo com o 3D sobre uma regiao so.
+                if comando == "jogar3d" {
+                    let amostra = stream.ler_amostra(512)?;
+                    op3d.minimapa_mundo =
+                        Some(std::sync::Arc::new(eet::mundo_enki(&amostra)));
+                }
                 progresso(0.05, "extraindo regiao do mundo grande", 0.0);
                 let mundo = stream.extrair_mundo(centro_i, centro_j, lado)?;
                 println!(
@@ -650,7 +706,7 @@ fn limitar_nucleos(args: &[String]) -> Result<Option<ExitCode>, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
-        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-dt dias] [--astro-dfase rad] [--walk] [--speed N] [--mesh N] [--cidade|--marduk pasta|cidade.obj|cidade.bin|manifesto.json] [--nucleos 1/8|1/4|1/2|todos|N]");
+        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-dt dias] [--astro-dfase rad] [--walk] [--speed N] [--mesh N] [--cidade|--marduk pasta|cidade.obj|cidade.bin|manifesto.json] [--assentamento N] [--centro-x-m M] [--centro-z-m M] [--nucleos 1/8|1/4|1/2|todos|N]");
         eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };

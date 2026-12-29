@@ -110,6 +110,18 @@ pub mod streaming;
 pub struct Mundo {
     pub n: usize,
     pub mundo_m: f32,
+    /// Origem desta janela nas coordenadas do mundo inteiro, em
+    /// metros. Zero no mundo completo. Na regiao extraida por
+    /// streaming e a posicao do canto noroeste dela: sem isso a
+    /// cidade do Marduk, gravada em coordenada global, nascia
+    /// fora do terreno local e virava ilha flutuando, foto de
+    /// Mateus em 2026-12-29.
+    pub origem_x_m: f32,
+    pub origem_z_m: f32,
+    /// Lado e grade do mundo inteiro, para conferencia da
+    /// cidade e minimapa mesmo com regiao local carregada.
+    pub mundo_total_m: f32,
+    pub grade_total: usize,
     pub mar_m: f32,
     pub chave: u64,
     pub height: Vec<f32>,
@@ -218,6 +230,10 @@ pub fn carregar_bin_bytes(dados: &[u8]) -> Result<Mundo, String> {
     Ok(Mundo {
         n,
         mundo_m,
+        origem_x_m: 0.0,
+        origem_z_m: 0.0,
+        mundo_total_m: mundo_m,
+        grade_total: n,
         mar_m,
         chave,
         height,
@@ -354,6 +370,10 @@ pub fn fixture(semente: i64, n: usize) -> Mundo {
     Mundo {
         n,
         mundo_m,
+        origem_x_m: 0.0,
+        origem_z_m: 0.0,
+        mundo_total_m: mundo_m,
+        grade_total: n,
         mar_m,
         chave: semente as u64,
         height,
@@ -2855,6 +2875,44 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 m.mar_m
             ),
         )?;
+        // Regiao extraida fora do centro: origem deslocada
+        // converte a cidade global para a janela local, sem
+        // ilha flutuando fora do terreno carregado.
+        let (desloc_regiao, linhas_regiao) = crate::render3d::assentamento_cidade(
+            &pacote,
+            12345678901234567890,
+            8100,
+            12000.0,
+            0.0,
+            [6000.0, 6000.0],
+            35.0,
+            [4000.0, 7000.0],
+        );
+        let local = crate::render3d::assentamento_local(
+            &crate::marduk::Assentamento {
+                nome: "Capital".to_string(),
+                tipo: "capital".to_string(),
+                terreno: Some("planicie".to_string()),
+                centro_x: 4321.0,
+                centro_z: 7654.0,
+                cota_base_m: 87.5,
+                raio_m: 160.0,
+                objetos: None,
+                casas: None,
+            },
+            [4000.0, 7000.0],
+        );
+        conferir(
+            desloc_regiao == [-4000.0, 0.0, -7000.0]
+                && (local.centro_x - 321.0).abs() < 0.01
+                && (local.centro_z - 654.0).abs() < 0.01
+                && crate::render3d::grupo_na_janela([321.0, 87.5, 654.0], 160.0, 2275.0)
+                && !crate::render3d::grupo_na_janela([10242.0, 80.0, 6100.0], 160.0, 2275.0)
+                && linhas_regiao.iter().any(|l| l.contains("origem (4000, 7000)")),
+            format!(
+                "cidade global convertida para janela local com origem deslocada, grupo fora da janela cortado sem flutuar: {linhas_regiao:?}"
+            ),
+        )?;
         // A chave chega do Marduk como texto hex de 16 digitos e
         // manifesto antigo pode trazer numero decimal: os dois
         // formatos leem o mesmo u64 acima do i64, sem float.
@@ -2883,6 +2941,7 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             0.0,
             [6000.0, 6000.0],
             35.0,
+            [0.0, 0.0],
         );
         let (vertices_gpu, _, _) = pacote.lod0.preparo_gpu(deslocamento);
         let min_x = vertices_gpu
@@ -2897,14 +2956,14 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             deslocamento == [0.0; 3]
                 && (min_x - 4311.0).abs() < 0.01
                 && (min_y - 87.5).abs() < 0.01
-                && linhas.iter().any(|l| l.contains("deslocamento zero")
+                && linhas.iter().any(|l| l.contains("deslocamento (0, 0, 0)")
                     && l.contains("centro (4321, 7654)")
                     && l.contains("cota base 87.5 m"))
                 && linhas.iter().any(|l| l.contains("assentada no terreno real")
                     && l.contains("compativeis com o mundo atual"))
                 && !linhas.iter().any(|l| l.contains("AVISO")),
             format!(
-                "cidade mundo_enki assentada com deslocamento zero, malha fica em x de {min_x:.0} e cota {min_y:.1} m: {linhas:?}"
+                "cidade mundo_enki assentada na janela de origem zero, malha fica em x de {min_x:.0} e cota {min_y:.1} m: {linhas:?}"
             ),
         )?;
         let (deslocamento_outro, linhas_outro) = crate::render3d::assentamento_cidade(
@@ -2915,6 +2974,7 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             3.0,
             [2000.0, 2000.0],
             10.0,
+            [0.0, 0.0],
         );
         conferir(
             deslocamento_outro == [0.0; 3]
@@ -2940,6 +3000,7 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             0.0,
             [5000.0, 5000.0],
             120.0,
+            [0.0, 0.0],
         );
         conferir(
             (deslocamento_local[0] - 5000.0).abs() < 0.01
@@ -3122,51 +3183,70 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                     .collect::<Vec<_>>()
             ),
         )?;
-        // Minimapa e bussola: rumo cardinal, ordem por
-        // distancia, clique no marcador e raster nao vazio,
-        // com screenshot headless gravada para olhar.
+        // Minimapa superior esquerdo e bussola compacta
+        // inferior em alta densidade: rumo cardinal, ordem
+        // por distancia, clique no marcador e rasters nao
+        // vazios, com screenshots headless gravadas para
+        // olhar.
         let olho = [assentamentos[0].centro_x as f32, 80.0, assentamentos[0].centro_z as f32 + 500.0];
         let ordenados = crate::minimapa::proximos(olho, &assentamentos);
-        let rgba = crate::minimapa::gerar_rgba(
+        let mapa_rgba = crate::minimapa::gerar_mapa_rgba(
             &servidor.mundo_enki,
             &assentamentos,
             olho,
             0.0,
             Some(0),
         );
-        let cores = rgba.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect::<std::collections::HashSet<_>>().len();
-        let (rx, ry, rw, rh) = crate::minimapa::retangulo_overlay((1600, 900));
+        let bussola_rgba = crate::minimapa::gerar_bussola_rgba(
+            &assentamentos,
+            olho,
+            0.0,
+            Some(0),
+        );
+        let cores = mapa_rgba.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect::<std::collections::HashSet<_>>().len()
+            + bussola_rgba.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect::<std::collections::HashSet<_>>().len();
+        let (rx, ry, rw, rh) = crate::minimapa::retangulo_minimapa((1600, 900));
+        let (bx, by, bw, bh) = crate::minimapa::retangulo_bussola((1600, 900));
         let (tx, ty) = crate::minimapa::ponto_minimapa(
             assentamentos[0].centro_x,
             assentamentos[0].centro_z,
             servidor.mundo_enki.world,
         );
         let clique = (
-            (rx + tx / crate::minimapa::LARGURA as f32 * rw) as f64,
-            (ry + ty / crate::minimapa::ALTURA as f32 * rh) as f64,
+            (rx + tx / crate::minimapa::MAPA_TEXTURA_LARGURA as f32 * rw) as f64,
+            (ry + ty / crate::minimapa::MAPA_TEXTURA_ALTURA as f32 * rh) as f64,
         );
-        let textura = ishtar::Textura {
-            pedido: ishtar::Pedido::novo(
-                ishtar::Tipo::Classificacao,
-                0,
-                crate::minimapa::LARGURA,
-                crate::minimapa::ALTURA,
-            ),
-            rgba: rgba.clone(),
-            tempo_geracao: std::time::Duration::ZERO,
-        };
-        let caminho_minimapa = Path::new("amostras/minimapa-bussola.png");
-        if let Some(pai) = caminho_minimapa.parent() {
-            let _ = std::fs::create_dir_all(pai);
+        for (nome, rgba, largura, altura) in [
+            ("amostras/minimapa.png", &mapa_rgba, crate::minimapa::MAPA_TEXTURA_LARGURA, crate::minimapa::MAPA_TEXTURA_ALTURA),
+            ("amostras/bussola.png", &bussola_rgba, crate::minimapa::BUSSOLA_TEXTURA_LARGURA, crate::minimapa::BUSSOLA_TEXTURA_ALTURA),
+        ] {
+            let textura = ishtar::Textura {
+                pedido: ishtar::Pedido::novo(
+                    ishtar::Tipo::Classificacao,
+                    0,
+                    largura,
+                    altura,
+                ),
+                rgba: rgba.clone(),
+                tempo_geracao: std::time::Duration::ZERO,
+            };
+            let caminho = Path::new(nome);
+            if let Some(pai) = caminho.parent() {
+                let _ = std::fs::create_dir_all(pai);
+            }
+            ishtar::escrever_png(&textura, caminho).map_err(|e| e.to_string())?;
         }
-        ishtar::escrever_png(&textura, caminho_minimapa).map_err(|e| e.to_string())?;
         conferir(
             (crate::minimapa::rumo_graus(0.0, -1.0)).abs() < 0.01
                 && (crate::minimapa::rumo_graus(1.0, 0.0) - 90.0).abs() < 0.01
                 && (crate::minimapa::diferenca_rumo(10.0, 350.0) - 20.0).abs() < 0.01
                 && ordenados.first().map(|v| v.0) == Some(0)
-                && rgba.len() == (crate::minimapa::LARGURA * crate::minimapa::ALTURA * 4) as usize
+                && mapa_rgba.len() == (crate::minimapa::MAPA_TEXTURA_LARGURA * crate::minimapa::MAPA_TEXTURA_ALTURA * 4) as usize
+                && bussola_rgba.len() == (crate::minimapa::BUSSOLA_TEXTURA_LARGURA * crate::minimapa::BUSSOLA_TEXTURA_ALTURA * 4) as usize
                 && cores > 40
+                && rx < 20.0 && ry < 20.0 && (rw - 240.0).abs() < 0.01
+                && (bw - 560.0).abs() < 0.01 && (bh - 72.0).abs() < 0.01
+                && bx > 400.0 && by > 800.0
                 && crate::minimapa::assentamento_do_clique(
                     clique,
                     (1600, 900),
@@ -3181,10 +3261,11 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 ).is_none()
                 && include_str!("minimapa.wgsl").contains("textureSample"),
             format!(
-                "minimapa e bussola: rumo norte e leste certos, mais perto primeiro, clique no marcador teleporta, raster {}x{} com {} cores em amostras/minimapa-bussola.png",
-                crate::minimapa::LARGURA,
-                crate::minimapa::ALTURA,
-                cores
+                "minimapa superior esquerdo {rw:.0}x{rh:.0} textura {}x{} e bussola compacta {bw:.0}x{bh:.0} textura {}x{} em alta densidade, rumo certo, clique teleporta, {cores} cores em amostras/minimapa.png e amostras/bussola.png",
+                crate::minimapa::MAPA_TEXTURA_LARGURA,
+                crate::minimapa::MAPA_TEXTURA_ALTURA,
+                crate::minimapa::BUSSOLA_TEXTURA_LARGURA,
+                crate::minimapa::BUSSOLA_TEXTURA_ALTURA
             ),
         )?;
     }

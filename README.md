@@ -129,12 +129,15 @@ janela do EET e so um recorte de custo baixo em cima dele.
   material para culling e LOD por assentamento. Cidade generica
   local transpoe para o spawn; cidade gerada com `--bin` para
   um mundo especifico ja vem nas coordenadas dele e entra
-  assentada, deslocamento zero. O passe e
+  assentada convertida pela origem da janela carregada. O passe e
   `src/cidade_marduk.wgsl`.
-- `src/minimapa.rs`: minimapa e bussola da area inferior do
-  `jogar3d`, raster CPU com terreno, assentamentos etiquetados,
-  jogador, norte, direcao e distancia das estruturas, clique
-  no marcador teleportando. Passe em `src/minimapa.wgsl`.
+- `src/minimapa.rs`: minimapa superior esquerdo e bussola
+  compacta inferior do `jogar3d`, dois overlays em alta
+  densidade com terreno do mundo inteiro amostrado,
+  assentamentos etiquetados, jogador, norte, direcao e
+  distancia das estruturas, clique no marcador teleportando
+  e recarregando a regiao quando ele esta fora da janela.
+  Passe em `src/minimapa.wgsl`.
 - `src/streaming.rs`: mundo grande sem OOM. Abertura so pelo
   cabecalho de 36 bytes, regiao por leitura posicionada linha a
   linha, textura da Ishtar por chunk, scatter real dela por area
@@ -1321,3 +1324,40 @@ teleporte e raster com screenshot headless olhada em
 Quadro 3D visual nao verificado nesta VM sem GPU: prova e a
 foto de Mateus com o overlay na area inferior e o clique
 teleportando.
+
+
+## Cidade assentada e HUD compacto 0.17.1
+
+Foto de Mateus em 2026-12-29 mostrou assentamentos como ilhas
+flutuando no ceu cinza, bussola gigante e minimapa embaixo.
+Causa medida no codigo: mundo grande entra em streaming sobre
+regiao extraida de 1536 celulas centrada no meio do mundo, em
+coordenada local, mas a cidade do Marduk entrava em coordenada
+global do mundo inteiro e a camera teleportava para a capital
+fora do terreno carregado. Sem terreno embaixo, plataforma da
+cidade virava ilha e o fundo era o horizonte cinza.
+
+Correcao: `Mundo` carrega origem da janela, lado total e grade
+total. Com cidade e sem centro pedido, a regiao nasce centrada
+no assentamento inicial. Cidade global converte pela origem
+para a cena local, camera converte igual, grupo fora da janela
+de terreno nao desenha flutuando e teleporte para assentamento
+fora dela reinicia o `jogar3d` centrado nele com
+`--centro-x-m`, `--centro-z-m` e `--assentamento`, recarregando
+o terreno dele. Minimapa usa amostra do mundo inteiro mesmo
+com 3D sobre regiao. Ceu ganha saturacao forte declarada e
+horizonte azul viva no passe, sem inventar fenomeno.
+
+HUD refeito em dois overlays separados: minimapa quadrado de
+240 px no canto superior esquerdo com textura interna 720x720,
+bussola compacta de 560x72 na parte inferior central com
+textura interna 1680x216, densidade tripla, etiquetas com
+fundo e texto nitido. Clique no minimapa segue teleportando.
+
+Smoke com 97 checagens passou, com cidade global convertida
+para janela de origem deslocada, grupo fora da janela cortado
+e screenshots headless do HUD olhadas em `amostras/minimapa.png`
+e `amostras/bussola.png`. Janela
+e quadro 3D visual nao verificados aqui, sem display nem GPU:
+prova e a foto de Mateus no mesmo mundo, cidade assentada no
+terreno, minimapa em cima e bussola pequena embaixo.

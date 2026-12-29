@@ -99,9 +99,14 @@ fn fs(i: VOut) -> FOut {
   let alfa = smoothstep(0.58, 0.92, forma) * 0.12 * acima * cam.extra.w;
   let veu = mix(vec3<f32>(0.42, 0.58, 0.94), vec3<f32>(0.88, 0.90, 0.92), forma);
   col = mix(col, veu, alfa);
-  // Nevoa de horizonte leve, cores fortes do panorama intactas.
+  // Cor forte declarada da apresentacao: saturacao sobe sem
+  // inventar fenomeno, para ceu nublado nao virar parede
+  // cinza uniforme, foto de Mateus em 2026-12-29.
+  let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+  col = clamp(mix(vec3<f32>(luma), col, 1.30), vec3<f32>(0.0), vec3<f32>(1.0));
+  // Nevoa de horizonte leve e azul viva, panorama intacto.
   let hz = 1.0 - smoothstep(-0.02, 0.22, dir.y);
-  col = mix(col, vec3<f32>(0.50, 0.62, 0.80), hz * cam.params.z);
+  col = mix(col, vec3<f32>(0.34, 0.57, 0.94), hz * cam.params.z);
   var o: FOut;
   o.cor = vec4<f32>(col, 1.0);
   o.profundidade = 1.0;

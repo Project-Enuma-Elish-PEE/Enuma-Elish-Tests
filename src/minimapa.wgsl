@@ -1,6 +1,8 @@
-// Overlay inferior do EET: minimapa e bussola rasterizados na CPU
-// em minimapa.rs e mostrados como quad na area inferior da janela.
-// Sem profundidade: HUD sempre por cima do 3D, alfa da textura manda.
+// Quad generico do HUD do EET: minimapa superior esquerdo e
+// bussola inferior central, rasterizados na CPU em minimapa.rs
+// com textura de densidade tripla e desenhados em dois quads
+// com este mesmo shader. Sem profundidade: HUD sempre por cima
+// do 3D, alfa da textura manda.
 
 struct Retangulo {
   // x0, y0, x1, y1 em NDC, y0 embaixo

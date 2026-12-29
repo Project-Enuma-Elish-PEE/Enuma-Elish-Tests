@@ -68,7 +68,7 @@ Do EET, que junta:
   culmina ao meio-dia, se poe as 18h.
 - Modulo 3D em `src/render3d.rs`: substitui `world.color` pela
   textura de iluminacao da Ishtar misturada com a agua dela, gera o
-  ceu dela em 512x256 PNG temporario e aponta `ENKI_SKY` antes de
+  ceu dela em 1024x512 PNG temporario e aponta `ENKI_SKY` antes de
   `Renderer::new`, desenha a superficie de agua da Ishtar em passe
   proprio depois do render dela, malha dos quads onde a superficie
   dela tem profundidade com textura e normal dela e shader
@@ -323,9 +323,10 @@ rodou com SwiftShader como Vulkan de software nesta maquina.
 
 Otimizacao de desempenho do EET e da Ishtar, 2026-12-28:
 
-- `src/render3d.rs`: o ceu do 3D caiu de 1024x512 para 512x256 (a
-  Ishtar ja calcula em meia resolucao acima disso) e o PNG temporario
-  e reaproveitado por seed/hora/genero, sem regravar quando ja existe.
+- `src/render3d.rs`: o ceu do 3D fica em 1024x512 (resolucao cheia:
+  a meia resolucao/atenuacao do ceu na Ishtar foi revertida a pedido
+  da Haruna, qualidade maxima) e o PNG temporario e reaproveitado por
+  seed/hora/genero, sem regravar quando ja existe (cache v3).
   `AguaIshtar` usa LOD por stride respeitando `--mesh` (um vertice a
   cada `stride` celulas, ultimo indice sempre incluido): no mundo
   1500 com `--mesh 1024` a malha caiu de 248.233 vertices/480.416
@@ -354,7 +355,10 @@ Otimizacao de desempenho do EET e da Ishtar, 2026-12-28:
   1500` agora gera 1024x1024 em 1.004,6 ms de camada (171 ms de
   geracao da textura + carregar/scatter) em vez de 1500x1500.
 - Smoke segue com 34 checagens em 686,4 ms, tudo passou; a fixture
-  384 do `shot3d` fecha em 483,0 ms.
+  384 do `shot3d` fecha em 483,0 ms. Os tempos de `shot3d` e de geracao
+  de ceu acima foram medidos com o ceu otimizado; depois da restauracao
+  da qualidade maxima do ceu (Ishtar em resolucao cheia, 16 a 32 passos
+  de nuvem e Simpson) o ceu volta ao custo anterior, sem mudar o resto.
 - Com o LOD de props/folhagem do Enki (tiles de 512 m, frustum culling,
   3 LODs de tufo) o mesmo mundo 1500 caiu para: visao geral 255,5 ms,
   andando 107,0 ms, moita 63,3 ms e `shot3d` inteiro 0,95 s; na

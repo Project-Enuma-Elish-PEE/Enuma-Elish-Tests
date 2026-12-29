@@ -227,17 +227,17 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     let textura_agua = ishtar::gerar(pedido_agua)?;
     let textura_normal = ishtar::mapa_normal_agua(op.semente, 512, 512, op.hora)?;
 
-    // ceu: panorama equiretangular 2:1 da Ishtar em 512x256 (a Ishtar
-    // calcula o ceu em meia resolucao acima de 512x256 de qualquer
-    // forma), PNG temporario reaproveitado por seed/hora/genero.
+    // ceu: panorama equiretangular 2:1 da Ishtar em 1024x512, resolucao
+    // cheia (sem meia resolucao), PNG temporario reaproveitado por
+    // seed/hora/genero. v3 invalida o cache antigo de 512x256.
     let ceu_png = std::env::temp_dir().join(format!(
-        "eet-ceu-ishtar-v2-seed{}-hora{}-{}.png",
+        "eet-ceu-ishtar-v3-seed{}-hora{}-{}.png",
         op.semente,
         op.hora.to_bits(),
         op.genero_nuvem.nome()
     ));
     if !ceu_png.is_file() {
-        let ceu = servidor.textura_ceu(512, 256)?;
+        let ceu = servidor.textura_ceu(1024, 512)?;
         ishtar::escrever_png(&ceu, &ceu_png).map_err(|e| e.to_string())?;
     }
     std::env::set_var("ENKI_SKY", &ceu_png);

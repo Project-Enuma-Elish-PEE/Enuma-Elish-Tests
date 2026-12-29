@@ -99,6 +99,9 @@ public final class Eet extends JFrame {
     private final JCheckBox animacaoAgua = new JCheckBox("Água se movendo (vazão visível)", true);
     private final JSpinner velocidadeTempo = spin(1.0, 0.1, 8.0, 0.1, "0.0");
     private final JCheckBox goticulas = new JCheckBox("Gotículas nas quedas dágua", true);
+    private final JSpinner ventoDir = spin(35.0, 0.0, 360.0, 5.0, "0");
+    private final JSpinner ventoForca = spin(6.0, 0.0, 30.0, 0.5, "0.0");
+    private final JSpinner alturaOnda = spin(0.35, 0.0, 3.0, 0.05, "0.00");
     private double tempoAgua = 0.0;
     private final Timer aguaTimer = new Timer(180, e -> {
         if (!animacaoAgua.isSelected()) return;
@@ -199,6 +202,9 @@ public final class Eet extends JFrame {
         animacaoAgua.setSelected(Boolean.parseBoolean(cfg.getProperty("animacaoAgua", "true")));
         velocidadeTempo.setValue(doubleCfg("velocidadeTempo", 1.0));
         goticulas.setSelected(Boolean.parseBoolean(cfg.getProperty("goticulas", "true")));
+        ventoDir.setValue(doubleCfg("ventoDir", 35.0));
+        ventoForca.setValue(doubleCfg("ventoForca", 6.0));
+        alturaOnda.setValue(doubleCfg("alturaOnda", 0.35));
         logFont = (int) longCfg("logFont", 12);
         for (String k : cfg.stringPropertyNames()) {
             if (k.startsWith("tune.")) tuning.put(k.substring(5), cfg.getProperty(k));
@@ -307,6 +313,9 @@ public final class Eet extends JFrame {
         cfg.setProperty("animacaoAgua", String.valueOf(animacaoAgua.isSelected()));
         cfg.setProperty("velocidadeTempo", String.valueOf(num(velocidadeTempo).doubleValue()));
         cfg.setProperty("goticulas", String.valueOf(goticulas.isSelected()));
+        cfg.setProperty("ventoDir", String.valueOf(num(ventoDir).doubleValue()));
+        cfg.setProperty("ventoForca", String.valueOf(num(ventoForca).doubleValue()));
+        cfg.setProperty("alturaOnda", String.valueOf(num(alturaOnda).doubleValue()));
         cfg.setProperty("logFont", String.valueOf(logFont));
         cfg.stringPropertyNames().stream().filter(k -> k.startsWith("tune.")).toList()
             .forEach(cfg::remove);
@@ -447,6 +456,9 @@ public final class Eet extends JFrame {
         y = row(p, "", animacaoAgua, y);
         y = row(p, "Velocidade do tempo da água", velocidadeTempo, y);
         y = row(p, "", goticulas, y);
+        y = row(p, "Direção do vento (graus)", ventoDir, y);
+        y = row(p, "Força do vento (m/s)", ventoForca, y);
+        y = row(p, "Altura da onda (m)", alturaOnda, y);
         y = section(p, "Visualização 3D", y);
         y = row(p, "Malha máxima (vértices)", mesh, y);
         y = row(p, "Distância de vista (m, 0 = auto)", view, y);
@@ -1025,6 +1037,12 @@ public final class Eet extends JFrame {
         comando.add("--velocidade-tempo");
         comando.add(String.format(Locale.ROOT, "%.2f", num(velocidadeTempo).doubleValue()));
         comando.add(goticulas.isSelected() ? "--goticulas" : "--sem-goticulas");
+        comando.add("--vento-dir");
+        comando.add(String.format(Locale.ROOT, "%.1f", num(ventoDir).doubleValue()));
+        comando.add("--vento-forca");
+        comando.add(String.format(Locale.ROOT, "%.2f", num(ventoForca).doubleValue()));
+        comando.add("--altura-onda");
+        comando.add(String.format(Locale.ROOT, "%.3f", num(alturaOnda).doubleValue()));
         tuning.forEach((k, v) -> {
             comando.add("--set");
             comando.add(k + "=" + v);

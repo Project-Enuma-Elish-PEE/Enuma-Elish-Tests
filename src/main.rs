@@ -50,6 +50,9 @@ struct Opcoes {
     animacao: bool,
     velocidade_tempo: f32,
     goticulas: bool,
+    vento_dir: f32,
+    vento_forca: f32,
+    altura_onda: f32,
     tempo: f32,
     sequencia: usize,
 }
@@ -82,6 +85,9 @@ impl Default for Opcoes {
             animacao: true,
             velocidade_tempo: 1.0,
             goticulas: true,
+            vento_dir: 35.0,
+            vento_forca: 6.0,
+            altura_onda: 0.35,
             tempo: 0.0,
             sequencia: 0,
         }
@@ -134,6 +140,9 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
             "--goticulas" => op.goticulas = true,
             "--sem-goticulas" => op.goticulas = false,
             "--velocidade-tempo" => op.velocidade_tempo = valor(&mut i)?.parse().map_err(|_| "velocidade-tempo invalida")?,
+            "--vento-dir" => op.vento_dir = valor(&mut i)?.parse().map_err(|_| "vento-dir invalido")?,
+            "--vento-forca" => op.vento_forca = valor(&mut i)?.parse().map_err(|_| "vento-forca invalida")?,
+            "--altura-onda" => op.altura_onda = valor(&mut i)?.parse().map_err(|_| "altura-onda invalida")?,
             "--tempo" => op.tempo = valor(&mut i)?.parse().map_err(|_| "tempo invalido")?,
             "--sequencia" => op.sequencia = valor(&mut i)?.parse().map_err(|_| "sequencia invalida")?,
             outro => return Err(format!("opcao desconhecida {outro}")),
@@ -175,6 +184,9 @@ fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
     };
     let mut servidor = Servidor::novo(mundo, op.semente, op.hora);
     servidor.genero_nuvem = op.genero;
+    servidor.vento_dir = op.vento_dir;
+    servidor.vento_forca = op.vento_forca;
+    servidor.altura_onda = op.altura_onda;
     println!(
         "props do scatter real do Enki: {} no total, {} arvores {:?}",
         servidor.props.len(),
@@ -403,6 +415,9 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 animacao: op.animacao,
                 velocidade_tempo: op.velocidade_tempo,
                 goticulas: op.goticulas,
+                vento_dir: op.vento_dir,
+                vento_forca: op.vento_forca,
+                altura_onda: op.altura_onda,
                 tempo_animacao: op.tempo,
                 sequencia: op.sequencia,
             };

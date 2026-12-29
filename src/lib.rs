@@ -488,6 +488,9 @@ pub struct Servidor {
     /// Tempo de animacao da agua em segundos, avanca na interface
     /// e no 3D sem recalcular superficie nem fluxo.
     pub tempo_animacao: f32,
+    pub vento_dir: f32,
+    pub vento_forca: f32,
+    pub altura_onda: f32,
     /// Cache de sombra por (lado, hora quantizada em 0,1 h).
     sombra_cache: HashMap<(usize, i32), Vec<f32>>,
     /// Campos amostrados por lado de preview, montados uma vez e
@@ -579,6 +582,9 @@ impl Servidor {
             fluxo,
             quedas,
             tempo_animacao: 0.0,
+            vento_dir: 35.0,
+            vento_forca: 6.0,
+            altura_onda: 0.35,
             sombra_cache: HashMap::new(),
             preview_cache: HashMap::new(),
             overlay_cache: HashMap::new(),
@@ -760,19 +766,37 @@ impl Servidor {
         Ok(tex)
     }
 
-    fn textura_fluxo(semente: i64, lado: usize, vx: &[f32], vy: &[f32], prof: &[f32], tempo: f32) -> Textura {
+    fn textura_fluxo(semente: i64, lado: usize, vx: &[f32], vy: &[f32], prof: &[f32], tempo: f32, vento_dir: f32, vento_forca: f32) -> Textura {
         let mut rgba = vec![0u8; lado * lado * 4];
         for k in 0..lado * lado {
             let (mut r, mut g, mut b) = (24u8, 28u8, 34u8);
             if prof.get(k).copied().unwrap_or(0.0) > 0.05 {
-                let (x, y) = (vx[k], vy[k]);
+                // Escoamento mais deriva de vento onde a vazao e
+                // fraca: lago e mar tambem se movem, rio manda.
+                let (wx, wy) = (vento_dir.to_radians().cos(), vento_dir.to_radians().sin());
+                let deriva = (0.15 + vento_forca * 0.08) * (1.0 - (vx[k]*vx[k]+vy[k]*vy[k]).sqrt().min(2.0)/2.0);
+                let (x, y) = (vx[k] + wx * deriva, vy[k] + wy * deriva);
                 let vel = (x * x + y * y).sqrt();
-                // Listra de espuma advectada: fase anda com a
-                // velocidade local, rio rapido corre, lago parado
-                // quase nao mexe. Posicao em celulas da camada.
+                // Espuma irregular advectada por ruido, sem listra
+                // de seno: amostra o ruido atras no tempo ao longo
+                // da velocidade local.
                 let (px, py) = ((k % lado) as f32, (k / lado) as f32);
-                let fase = (px * x + py * y) * 0.35 - tempo * vel * 2.2;
-                let listra = (fase.sin() * 0.5 + 0.5).powf(3.0);
+                let ruido = |qx: f32, qy: f32| -> f32 {
+                    let hash = |ix: i32, iy: i32| -> f32 {
+                        let mut h = (ix as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (iy as u64).wrapping_mul(0xC2B2AE3D27D4EB4F);
+                        h ^= h >> 29; h = h.wrapping_mul(0xBF58476D1CE4E5B9); h ^= h >> 32;
+                        (h % 10000) as f32 / 10000.0
+                    };
+                    let (ix, iy) = (qx.floor() as i32, qy.floor() as i32);
+                    let (fx, fy) = (qx - ix as f32, qy - iy as f32);
+                    let (ux, uy) = (fx*fx*(3.0-2.0*fx), fy*fy*(3.0-2.0*fy));
+                    let a = hash(ix, iy) + (hash(ix+1, iy)-hash(ix, iy))*ux;
+                    let b = hash(ix, iy+1) + (hash(ix+1, iy+1)-hash(ix, iy+1))*ux;
+                    a + (b-a)*uy
+                };
+                let qx = (px - x * tempo * 2.0) * 0.16;
+                let qy = (py - y * tempo * 2.0) * 0.16;
+                let listra = ((ruido(qx, qy)*0.65 + ruido(qx*2.3+7.0, qy*2.3+3.0)*0.35) - 0.45).max(0.0) * 1.8;
                 // direcao em cor, magnitude em brilho: leste vermelho,
                 // sul verde, velocidade satura em 3 m/s
                 let t = (vel / 3.0).clamp(0.0, 1.0);
@@ -782,7 +806,7 @@ impl Servidor {
                 if vel < 0.02 {
                     r = 30; g = 70; b = 110;
                 }
-                let espuma = (listra * (vel / 1.5).clamp(0.0, 1.0) * 150.0) as u8;
+                let espuma = (listra * (0.35 + (vel / 1.5).clamp(0.0, 1.0)) * 120.0).min(180.0) as u8;
                 r = r.saturating_add(espuma);
                 g = g.saturating_add(espuma);
                 b = b.saturating_add(espuma);
@@ -930,6 +954,8 @@ impl Servidor {
                 &cp.fluxo_vy.clone(),
                 &cp.profundidade.clone(),
                 tempo,
+                self.vento_dir,
+                self.vento_forca,
             )),
             Camada::Ceu => unreachable!(),
         }
@@ -1044,6 +1070,8 @@ impl Servidor {
                 &self.fluxo.vy.clone(),
                 &self.superficie.profundidade.clone(),
                 self.tempo_animacao,
+                self.vento_dir,
+                self.vento_forca,
             )),
         }
     }

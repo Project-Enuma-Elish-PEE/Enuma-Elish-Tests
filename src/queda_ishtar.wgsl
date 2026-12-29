@@ -45,25 +45,45 @@ fn vs_lamina(i: LaminaIn) -> LaminaOut {
   return o;
 }
 
+fn hash_q(p: vec2<f32>) -> f32 {
+  return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+fn ruido_q(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash_q(i), hash_q(i + vec2<f32>(1.0, 0.0)), u.x),
+             mix(hash_q(i + vec2<f32>(0.0, 1.0)), hash_q(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
+}
+fn fbm_q(p: vec2<f32>) -> f32 {
+  return ruido_q(p) * 0.5 + ruido_q(p * 2.17 + 5.3) * 0.32 + ruido_q(p * 4.73 + 9.1) * 0.18;
+}
+
 @fragment
 fn fs_lamina(i: LaminaOut) -> @location(0) vec4<f32> {
   let tempo = cam.eye.w;
   let altura = max(i.dados.y, 1.0);
-  // Velocidade da lamina ao pe por Torricelli, v = sqrt(2 g H):
-  // listra desce mais rapido em queda alta.
   let v_pe = sqrt(2.0 * 9.81 * altura);
-  let fase = i.uv.y * altura * 0.45 - tempo * (1.5 + v_pe * 0.45);
-  let listra = pow(sin(fase * 6.2831853) * 0.5 + 0.5, 2.0);
-  let filete = pow(sin((i.uv.x * 9.0 + sin(fase) * 0.35) * 6.2831853) * 0.5 + 0.5, 3.0);
-  let borda = smoothstep(0.0, 0.18, i.uv.x) * smoothstep(1.0, 0.82, i.uv.x);
-  let pe = smoothstep(0.72, 1.0, i.uv.y);
+  // Agua caindo de verdade: ruido irregular descendo e acelerando
+  // para o pe, filetes que nascem e morrem, nada de grade de seno.
+  let queda_uv = vec2<f32>(i.uv.x * 5.0, i.uv.y * altura * 0.22 - tempo * (0.9 + v_pe * 0.16));
+  let corpo = fbm_q(queda_uv);
+  let filete = fbm_q(vec2<f32>(i.uv.x * 13.0 + corpo * 2.4, queda_uv.y * 0.55));
+  let espuma = smoothstep(0.42, 0.92, corpo * 0.65 + filete * 0.55);
+  // Borda desfazendo com ruido, topo nasce do rio e pe vira espuma.
+  let erosao = fbm_q(vec2<f32>(i.uv.x * 7.0, i.uv.y * 3.0 - tempo * 0.7));
+  let borda = smoothstep(0.0, 0.34, i.uv.x + (erosao - 0.5) * 0.30)
+    * smoothstep(1.0, 0.66, i.uv.x + (erosao - 0.5) * 0.30);
+  let topo = smoothstep(0.0, 0.10, i.uv.y);
+  let pe = smoothstep(0.62, 1.0, i.uv.y);
   let dcam = distance(i.wp, cam.eye.xyz);
   let lod = 1.0 - smoothstep(2500.0, 4000.0, dcam);
-  var col = mix(vec3<f32>(0.35, 0.58, 0.78), vec3<f32>(0.92, 0.97, 1.0),
-                clamp(listra * 0.55 + filete * 0.35 + pe * 0.45, 0.0, 1.0));
+  var col = mix(vec3<f32>(0.30, 0.52, 0.74), vec3<f32>(0.94, 0.98, 1.0),
+                clamp(espuma * 0.85 + pe * 0.5, 0.0, 1.0));
   let fog = 1.0 - exp(-pow(dcam * cam.params.x, 1.7));
   col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.94));
-  let alpha = borda * lod * clamp(0.38 + i.dados.x * 0.4 + listra * 0.25 + pe * 0.3, 0.0, 0.92);
+  let alpha = borda * topo * lod
+    * clamp(0.16 + i.dados.x * 0.34 + espuma * 0.38 + pe * 0.28, 0.0, 0.88);
   return vec4<f32>(col, alpha);
 }
 
@@ -86,8 +106,16 @@ fn vs_goticula(@builtin(vertex_index) vi: u32, i: GoticulaIn) -> GoticulaOut {
   var o: GoticulaOut;
   let vida = max(i.misc.y, 0.05);
   let idade = fract(cam.eye.w / vida + i.misc.x) * vida;
-  var pos = i.origem + i.vel * idade;
-  pos.y -= 0.5 * 9.81 * idade * idade;
+  // Arrasto do ar: dv/dt = g - (v - v_ar)/tau, solucao fechada.
+  // Gota pequena tem tau curto e vira nevoa levada pelo ar, gota
+  // grande cai quase balistica. Tau cresce com o tamanho.
+  let tau = clamp(i.misc.z * 9.0, 0.22, 1.4);
+  let e = exp(-idade / tau);
+  let k = tau * (1.0 - e);
+  var pos = i.origem + i.vel * k;
+  pos.y += -9.81 * tau * idade + 9.81 * tau * k;
+  pos.x += 0.35 * (idade - k);
+  pos.z += 0.15 * (idade - k);
   let dcam = distance(pos, cam.eye.xyz);
   // Morte no impacto e LOD: fora da vida util ou longe demais, o
   // quad colapsa e nao custa fragmento.
@@ -101,19 +129,21 @@ fn vs_goticula(@builtin(vertex_index) vi: u32, i: GoticulaIn) -> GoticulaOut {
   let mundo = pos + (cam.right.xyz * canto.x + cam.up.xyz * canto.y) * escala;
   o.clip = cam.view_proj * vec4<f32>(mundo, 1.0);
   o.uv = canto;
+  // Espuma e nevoa somem com exp(-idade/tau_f), nascimento suave.
   o.alpha = viva * lod * smoothstep(0.0, 0.08, idade / vida)
-    * (1.0 - smoothstep(0.85, 1.0, idade / vida));
+    * exp(-idade / max(vida * 0.9, 0.2));
   o.dcam = dcam;
   return o;
 }
 
 @fragment
 fn fs_goticula(i: GoticulaOut) -> @location(0) vec4<f32> {
+  // Gotícula macia: queda gaussiana de alfa, sem disco duro, sem
+  // borda de SVG. Centro um pouco mais claro, como agua com luz.
   let r2 = dot(i.uv, i.uv);
-  if (r2 > 1.0) { discard; }
-  let brilho = 0.75 + 0.25 * (1.0 - r2);
-  var col = vec3<f32>(0.88, 0.95, 1.0) * brilho;
+  let macia = exp(-r2 * 3.2);
+  var col = mix(vec3<f32>(0.62, 0.78, 0.92), vec3<f32>(0.96, 0.99, 1.0), macia);
   let fog = 1.0 - exp(-pow(i.dcam * cam.params.x, 1.7));
   col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.94));
-  return vec4<f32>(col, i.alpha * 0.85 * (1.0 - r2 * 0.4));
+  return vec4<f32>(col, i.alpha * 0.42 * macia);
 }

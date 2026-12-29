@@ -486,6 +486,39 @@ janela, quadro 3D e custo de GPU por quadro nao verificados
 nesta maquina, WGSL validado com naga. `shot3d --sequencia N`
 grava a sequencia 3D com diferenca medida onde houver GPU.
 
+## Agua toda se movendo, sem cara de SVG 0.7.0
+
+Correcao de Mateus com print: goticula era bolinha dura e lamina
+era retangulo com grade de seno. Agora goticula e macia, alfa
+gaussiano sem borda, menor e com arrasto do ar por tamanho, gota
+pequena com tau curto virando nevoa. Lamina e malha irregular com
+jitter, ruido descendo e acelerando, borda desfazendo com erosao
+de ruido e espuma no pe integrada. Nada de listra periodica.
+
+Movimento em toda a agua pelo hibrido dos especialistas anonimos:
+rio e escoamento na grade de aguas rasas com Manning, normais
+arrastadas em duas fases f1 = frac(t/T), f2 = frac(t/T + 0,5),
+w1 = 1 - |2 f1 - 1|; lago e mar com soma de Gerstner de vento,
+dispersao omega^2 = g k tanh(k h), Hs = 0,0016 U sqrt(F/g) com
+pista de 500 m exagerado para leitura visual e limitado pela
+altura de onda da interface; queda em particulas com massa
+trocando com a grade, Np = rho q dz dt / mp, arrasto
+dv/dt = g - (v - v_ar)/tau e espuma decaindo exp(-t/tau_f).
+Quebra na margem rasa e espuma de crista por ruido advectado.
+Controles novos persistidos: direcao do vento, forca do vento e
+altura da onda, CLI `--vento-dir`, `--vento-forca` e
+`--altura-onda`. Simplificacao declarada: Gerstner e normais so
+desenham e nao empurram a agua; onda interagindo com margem ou
+objeto pediria modelo dispersivo tipo Boussinesq.
+
+Medido nesta VM sem GPU: sequencia de 0,5 s, camada `agua`
+diferenca media de 2,97 por canal, `composto` 2,59 e `fluxo`
+1,55 com ruido no lugar da listra; smoke com fluxo t0 para t1
+2,502 e agua 2,736 por canal; 133 bordas agrupadas, 19932
+goticulas, geometria em 0,6 ms. Amostras em `amostras/agua-toda/`.
+Janela e quadro 3D nao verificados aqui, sem display nem GPU,
+WGSL validado com naga e Java compilado com JDK 27.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

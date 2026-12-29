@@ -77,6 +77,10 @@ pub struct Opcoes3d {
     pub velocidade_tempo: f32,
     /// Goticulas das quedas dagua ligadas.
     pub goticulas: bool,
+    /// Direcao do vento em graus, forca em m/s e altura de onda em m.
+    pub vento_dir: f32,
+    pub vento_forca: f32,
+    pub altura_onda: f32,
     /// Tempo de animacao inicial do shot3d, em segundos.
     pub tempo_animacao: f32,
     /// Quadros extras da sequencia de movimento no shot3d.
@@ -101,6 +105,9 @@ impl Default for Opcoes3d {
             animacao: true,
             velocidade_tempo: 1.0,
             goticulas: true,
+            vento_dir: 35.0,
+            vento_forca: 6.0,
+            altura_onda: 0.35,
             tempo_animacao: 3.0,
             sequencia: 0,
         }
@@ -406,6 +413,7 @@ pub struct AguaIshtar {
     goticula_vb: wgpu::Buffer,
     goticula_count: u32,
     pub quedas_desenhadas: usize,
+    vento: [f32; 4],
 }
 
 /// Teto de goticulas por quadro, nascimento proporcional a vazao.
@@ -448,33 +456,45 @@ pub fn geometria_quedas(
     }
     let mut lamina: Vec<[f32; 7]> = Vec::new();
     let vazao_max = bordas.iter().map(|q| q.vazao).fold(0.0f32, f32::max).max(1e-6);
-    for q in &bordas {
+    for (qi, q) in bordas.iter().enumerate() {
         let (px, pz) = (-q.dir_z, q.dir_x);
-        let meia = q.largura * 0.55;
-        // tres faixas: labio, meio afastado e pe avancado, curva
-        // de projetil simplificada da lamina
-        let faixas = [
-            (0.0f32, q.topo, 0.0f32),
-            (0.45, q.topo - q.altura * 0.45, 0.35),
-            (1.0, q.fundo + 0.15, 0.8),
-        ];
+        let meia = q.largura * 0.62;
+        // Malha irregular, nada de retangulo: colunas e linhas com
+        // jitter deterministico, largura respirando ao longo da
+        // queda, pe avancado e espalhado. A borda desfaz no shader
+        // com ruido, nao com corte reto.
+        let cols = 9usize;
+        let linhas = 8usize;
         let mut pontos: Vec<[f32; 7]> = Vec::new();
-        for (v, y, avanco) in faixas {
-            for lado in [-1.0f32, 1.0] {
+        for li in 0..linhas {
+            let v = li as f32 / (linhas - 1) as f32;
+            let y = q.topo + (q.fundo + 0.12 - q.topo) * v.powf(1.25);
+            let avanco = v * v * q.largura * 0.55;
+            let respiro = 0.72 + 0.55 * v + 0.18 * (hash01(qi as u64 * 977 + li as u64 * 31) - 0.5);
+            for ci in 0..cols {
+                let u = ci as f32 / (cols - 1) as f32;
+                let lado = u * 2.0 - 1.0;
+                let jit = (hash01(qi as u64 * 131 + (li * cols + ci) as u64 * 17) - 0.5) * q.largura * 0.16;
+                let jit_y = (hash01(qi as u64 * 57 + (li * cols + ci) as u64 * 23) - 0.5) * q.altura * 0.03 * v;
                 pontos.push([
-                    q.x + px * meia * lado + q.dir_x * avanco * q.largura * 0.3,
-                    y,
-                    q.z + pz * meia * lado + q.dir_z * avanco * q.largura * 0.3,
-                    (lado + 1.0) / 2.0,
+                    q.x + px * (meia * respiro * lado + jit) + q.dir_x * avanco,
+                    y + jit_y,
+                    q.z + pz * (meia * respiro * lado + jit) + q.dir_z * avanco,
+                    u,
                     v,
                     (q.vazao / vazao_max).sqrt(),
                     q.altura,
                 ]);
             }
         }
-        for f in 0..2 {
-            let (a, b, c, d) = (pontos[f * 2], pontos[f * 2 + 1], pontos[f * 2 + 2], pontos[f * 2 + 3]);
-            lamina.extend_from_slice(&[a, c, b, b, c, d]);
+        for li in 0..linhas - 1 {
+            for ci in 0..cols - 1 {
+                let a = pontos[li * cols + ci];
+                let b = pontos[li * cols + ci + 1];
+                let c = pontos[(li + 1) * cols + ci];
+                let d = pontos[(li + 1) * cols + ci + 1];
+                lamina.extend_from_slice(&[a, c, b, b, c, d]);
+            }
         }
     }
     // Nascimento proporcional a raiz da vazao: queda grande ganha
@@ -506,7 +526,7 @@ pub fn geometria_quedas(
                     q.dir_z * (0.5 + semente) + pz * (semente - 0.5),
                     semente,
                     0.45 + 0.4 * hash01(k as u64 * 29 + 5),
-                    0.10 + 0.16 * hash01(k as u64 * 41 + 7),
+                    0.05 + 0.09 * hash01(k as u64 * 41 + 7),
                     q.fundo,
                 ]);
             } else {
@@ -520,7 +540,7 @@ pub fn geometria_quedas(
                     q.dir_z * vel + pz * (semente - 0.5) * 0.6,
                     semente,
                     vida_queda,
-                    0.07 + 0.13 * hash01(k as u64 * 67 + 13),
+                    0.035 + 0.075 * hash01(k as u64 * 67 + 13),
                     q.fundo,
                 ]);
             }
@@ -572,7 +592,7 @@ fn subir_textura(r: &Renderer, textura: &ishtar::Textura, rotulo: &str) -> wgpu:
 }
 
 impl AguaIshtar {
-    pub fn novo(r: &Renderer, format: wgpu::TextureFormat, prep: &Preparado, mesh: usize) -> AguaIshtar {
+    pub fn novo(r: &Renderer, format: wgpu::TextureFormat, prep: &Preparado, mesh: usize, vento_dir: f32, vento_forca: f32, altura_onda: f32) -> AguaIshtar {
         let w = &prep.mundo_ishtar;
         let n = w.n;
         let cs = w.cell_size();
@@ -659,7 +679,7 @@ impl AguaIshtar {
         r.queue.write_buffer(&ib, 0, &idx_bytes);
         let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("agua-ishtar-uniform"),
-            size: 112,
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -924,6 +944,7 @@ impl AguaIshtar {
             goticula_vb,
             goticula_count: goticulas.len() as u32,
             quedas_desenhadas: bordas,
+            vento: [vento_dir.to_radians().cos(), vento_dir.to_radians().sin(), vento_forca.clamp(0.0, 30.0), altura_onda.clamp(0.0, 3.0)],
         }
     }
 
@@ -945,13 +966,14 @@ impl AguaIshtar {
         let vp = cam.view_proj(aspect, far);
         let (elev, azim) = self.sol;
         let sun = [elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()];
-        let mut dados = [0f32; 28];
+        let mut dados = [0f32; 32];
         dados[..16].copy_from_slice(&vp);
         dados[16..19].copy_from_slice(&cam.eye);
         dados[20..23].copy_from_slice(&sun);
         dados[23] = tempo;
         dados[24] = 0.00016;
         dados[25] = 256.0;
+        dados[28..32].copy_from_slice(&self.vento);
         let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
         r.queue.write_buffer(&self.uniform, 0, &bytes);
         let mut enc = r.device.create_command_encoder(&Default::default());
@@ -1250,7 +1272,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     std::env::set_var("ENKI_SKY", &prep.ceu_png);
     let mut r = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
     r.set_world(prep.mundo_ishtar.clone(), op.mesh, view);
-    let agua = AguaIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep, op.mesh);
+    let agua = AguaIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep, op.mesh, op.vento_dir, op.vento_forca, op.altura_onda);
 
     let mut caminhos = Vec::new();
     for (nome, cam, props_quadro) in &cameras {
@@ -1333,6 +1355,9 @@ struct Jogo {
     animacao: bool,
     velocidade_tempo: f32,
     goticulas: bool,
+    vento_dir: f32,
+    vento_forca: f32,
+    altura_onda: f32,
     tempo_agua: f32,
     quedas: Vec<ishtar::Queda>,
     /// Scatter completo dela convertido; o quadro recebe a janela.
@@ -1584,7 +1609,7 @@ impl ApplicationHandler for Jogo {
             sol: self.sol,
             quedas: self.quedas.clone(),
         };
-        self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua, self.mesh));
+        self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua, self.mesh, self.vento_dir, self.vento_forca, self.altura_onda));
         self.gpu = Some(renderer);
         self.refresh_props();
         let renderer = self.gpu.take().unwrap();
@@ -1820,6 +1845,9 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado) -> Result<(), String> {
         animacao: op.animacao,
         velocidade_tempo: op.velocidade_tempo,
         goticulas: op.goticulas,
+        vento_dir: op.vento_dir,
+        vento_forca: op.vento_forca,
+        altura_onda: op.altura_onda,
         tempo_agua: op.tempo_animacao,
         agua_gpu: None,
         props: prep.props,

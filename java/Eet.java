@@ -78,6 +78,136 @@ public final class Eet extends JFrame {
         "dois-sois", "lua-cheia", "galaxia", "por-do-sol-lua"};
     private static final Path CONFIG = Path.of("eet.properties");
 
+    /**
+     * Estado da barra de progresso, puro e testavel sem janela.
+     *
+     * A causa do piscar relatado em 2026-12-29: o timer da agua
+     * pedia preview a cada 180 ms e cada pedido ligava a barra
+     * indeterminada com texto "preview...", cada DONE desligava,
+     * punha 100 e texto com ms, e o pedido pendente religava tudo
+     * no mesmo instante. A barra alternava varias vezes por segundo
+     * sem acompanhar fluxo nenhum.
+     *
+     * Aqui a tarefa tem identidade: pedido substituido na mesma
+     * tarefa nao reinicia valor nem texto, fracao so anda para
+     * frente, pintura sai em lote no maximo a cada 100 ms e a
+     * conclusao espera um periodo de graca. Se outro pedido da
+     * mesma tarefa chega na graca, a conclusao cancela e a barra
+     * segue como estava. So depois do silencio ela completa e
+     * limpa. Memoria e cache sao rotulo separado e nao entram
+     * neste estado, entao nao redesenham a barra.
+     */
+    static final class FluxoProgresso {
+        record Estado(boolean visivel, int valor, boolean indeterminado, String texto) {}
+
+        private String tarefa;
+        private String rotulo = "";
+        private String rotuloFinal = "";
+        private boolean indeterminado;
+        private int valor;
+        private long concluirEm = -1;
+        private long limparEm = -1;
+        private long ultimaPintura = -10_000;
+        private boolean sujo;
+        private Estado pintado = new Estado(false, 0, false, "");
+        int pinturas;
+
+        void iniciar(long agora, String novaTarefa, String novoRotulo, boolean indet) {
+            if (novaTarefa.equals(tarefa)) {
+                // mesma tarefa, pedido substituido ou novo quadro do
+                // preview continuo: cancela conclusao pendente e nao
+                // reinicia valor, modo nem texto a toa
+                concluirEm = -1;
+                limparEm = -1;
+                rotuloFinal = "";
+                if (!novoRotulo.equals(rotulo)) { rotulo = novoRotulo; sujo = true; }
+                return;
+            }
+            tarefa = novaTarefa;
+            rotulo = novoRotulo;
+            indeterminado = indet;
+            valor = 0;
+            concluirEm = -1;
+            limparEm = -1;
+            sujo = true;
+        }
+
+        void atualizar(long agora, String tarefaAlvo, double fracao, String novoRotulo) {
+            if (!tarefaAlvo.equals(tarefa)) iniciar(agora, tarefaAlvo, novoRotulo, false);
+            concluirEm = -1;
+            limparEm = -1;
+            int pct = (int) Math.round(Math.max(0.0, Math.min(1.0, fracao)) * 100);
+            if (pct > valor) { valor = pct; sujo = true; }
+            if (indeterminado) { indeterminado = false; sujo = true; }
+            if (!novoRotulo.equals(rotulo)) { rotulo = novoRotulo; sujo = true; }
+        }
+
+        void concluir(long agora, String tarefaAlvo, String rotuloFinal, long gracaMs) {
+            if (!tarefaAlvo.equals(tarefa)) return;
+            // rotulo final so entra na transicao: durante a graca
+            // o texto pintado nao alterna a cada quadro
+            this.rotuloFinal = rotuloFinal;
+            concluirEm = agora + gracaMs;
+            limparEm = concluirEm + 800;
+            sujo = true;
+        }
+
+        void falhar(long agora, String tarefaAlvo, String rotuloFinal) {
+            if (!tarefaAlvo.equals(tarefa)) return;
+            rotulo = rotuloFinal;
+            indeterminado = false;
+            concluirEm = agora;
+            limparEm = agora + 1200;
+            sujo = true;
+        }
+
+        void cancelar() {
+            tarefa = null;
+            rotulo = "";
+            indeterminado = false;
+            valor = 0;
+            concluirEm = -1;
+            limparEm = -1;
+            sujo = true;
+        }
+
+        /** Estado para pintar agora, ou null se nada mudou ou se a
+         *  taxa de pintura ainda nao liberou. Transicao final fura
+         *  a taxa para a barra nao ficar atrasada no fim. */
+        Estado tick(long agora) {
+            boolean transicao = false;
+            if (concluirEm >= 0 && agora >= concluirEm && valor < 100) {
+                valor = 100;
+                indeterminado = false;
+                if (!rotuloFinal.isEmpty()) rotulo = rotuloFinal;
+                transicao = true;
+                sujo = true;
+            }
+            if (limparEm >= 0 && agora >= limparEm && tarefa != null) {
+                tarefa = null;
+                rotulo = "";
+                valor = 0;
+                indeterminado = false;
+                concluirEm = -1;
+                limparEm = -1;
+                transicao = true;
+                sujo = true;
+            }
+            if (!sujo) return null;
+            if (!transicao && agora - ultimaPintura < 100) return null;
+            Estado novo = tarefa == null
+                ? new Estado(false, 0, false, "")
+                : new Estado(true, valor, indeterminado,
+                    indeterminado ? rotulo : valor + "% " + rotulo);
+            sujo = false;
+            if (novo.equals(pintado)) return null;
+            pintado = novo;
+            ultimaPintura = agora;
+            pinturas++;
+            return novo;
+        }
+    }
+
     // ---- configurações persistidas, como o Settings do Enki ----
     private final Properties cfg = new Properties();
     private int logFont = 12;
@@ -132,8 +262,9 @@ public final class Eet extends JFrame {
     private final JCheckBox relogioPausado = new JCheckBox("Relógio do simulador pausado", false);
     private final JSpinner passoTempo = spin(0.0, 0.0, 86400.0, 60.0, "0");
     private double tempoAgua = 0.0;
+    private volatile boolean rodando;
     private final Timer aguaTimer = new Timer(180, e -> {
-        if (!animacaoAgua.isSelected()) return;
+        if (!animacaoAgua.isSelected() || rodando) return;
         String c = String.valueOf(camada.getSelectedItem());
         if (!c.equals("agua") && !c.equals("composto") && !c.equals("fluxo")) return;
         tempoAgua += 0.18 * num(velocidadeTempo).doubleValue();
@@ -149,8 +280,14 @@ public final class Eet extends JFrame {
     private final JLabel status = new JLabel(" pronto");
     private final JLabel memoria = new JLabel(" memoria -");
     private final JProgressBar progressBar = new JProgressBar(0, 100);
+    private final FluxoProgresso fluxoProgresso = new FluxoProgresso();
+    private final Timer progressTimer = new Timer(100, e -> aplicarProgresso());
+    private final java.util.concurrent.atomic.AtomicReference<String> progressLinhaPendente =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicBoolean progressAgendado =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    private String layerSignature = "";
     private volatile Process processo;
-    private volatile boolean rodando;
     // servidor de preview persistente: mundo, scatter e superficie
     // carregam uma vez; pedido novo nao paga processo novo nem as
     // seis camadas. Pedido durante outro vira pendente e so o
@@ -277,6 +414,8 @@ public final class Eet extends JFrame {
         aguaTimer.setRepeats(true);
         aguaTimer.start();
         logTimer.setRepeats(true);
+        progressTimer.setRepeats(true);
+        progressTimer.start();
         validateTimer.setRepeats(false);
         refreshTimer.setRepeats(false);
 
@@ -439,19 +578,60 @@ public final class Eet extends JFrame {
         return p;
     }
 
-    /** linha "PROGRESS 0.42 etapa" do motor vira barra, como no Enki. */
-    private void showProgress(String line) {
+    private static long agoraMs() { return System.currentTimeMillis(); }
+
+    private void aplicarProgresso() {
+        FluxoProgresso.Estado e = fluxoProgresso.tick(agoraMs());
+        if (e == null) return;
+        if (progressBar.isIndeterminate() != e.indeterminado()) {
+            progressBar.setIndeterminate(e.indeterminado());
+        }
+        if (progressBar.getValue() != e.valor()) progressBar.setValue(e.valor());
+        if (!e.texto().equals(progressBar.getString())) progressBar.setString(e.texto());
+    }
+
+    private void setStatus(String texto) {
+        if (!texto.equals(status.getText())) status.setText(texto);
+    }
+
+    /** Linha de progresso vinda de thread leitora: guarda so a
+     *  ultima e agenda uma unica ida a EDT. Rajada de linhas nao
+     *  vira rajada de repaint nem de invokeLater. */
+    private void filaProgresso(String tarefa, String line) {
+        progressLinhaPendente.set(tarefa + "\n" + line);
+        if (progressAgendado.compareAndSet(false, true)) {
+            SwingUtilities.invokeLater(() -> {
+                progressAgendado.set(false);
+                String pendente = progressLinhaPendente.getAndSet(null);
+                if (pendente == null) return;
+                int corte = pendente.indexOf('\n');
+                showProgress(pendente.substring(0, corte), pendente.substring(corte + 1));
+            });
+        }
+    }
+
+    /** linha "PROGRESS 0.42 etapa" do motor vira barra, como no Enki.
+     *  Fracao monotonica por tarefa e pintura em lote pelo
+     *  FluxoProgresso; memoria e cache vao para o rotulo proprio,
+     *  sem redesenhar a barra, e saem do texto da etapa para o
+     *  texto ficar estavel entre atualizacoes. */
+    private void showProgress(String tarefa, String line) {
         String[] f = line.trim().split("\\s+", 3);
         try {
-            int pct = (int) Math.round(Double.parseDouble(f[1]) * 100);
+            double fracao = Double.parseDouble(f[1]);
             String stage = f.length > 2 ? f[2] : "";
-            progressBar.setIndeterminate(false);
-            progressBar.setValue(Math.max(0, Math.min(100, pct)));
-            progressBar.setString(pct + "% " + stage);
-            // etapa do streaming carrega "memoria X MiB pico Y MiB
-            // cache Z MiB": vira rotulo fixo na barra de status
             int m = stage.indexOf("memoria ");
-            if (m >= 0) memoria.setText(" " + stage.substring(m) + " ");
+            if (m >= 0) {
+                String rotuloMemoria = " " + stage.substring(m) + " ";
+                if (!rotuloMemoria.equals(memoria.getText())) memoria.setText(rotuloMemoria);
+                stage = stage.substring(0, m).trim();
+            }
+            if (stage.startsWith("preview pronto")) {
+                fluxoProgresso.concluir(agoraMs(), tarefa, "preview pronto", 450);
+            } else {
+                fluxoProgresso.atualizar(agoraMs(), tarefa, fracao, stage);
+            }
+            aplicarProgresso();
         } catch (RuntimeException ignored) {
             // linha malformada: ignora
         }
@@ -987,6 +1167,8 @@ public final class Eet extends JFrame {
             append("preview encerrado pelo botão Parar, reinicia no próximo render");
         }
         stop.setEnabled(false);
+        fluxoProgresso.cancelar();
+        aplicarProgresso();
     }
 
     /** Roda o motor sem travar a interface, como o ProcessEngine do Enki. */
@@ -998,8 +1180,8 @@ public final class Eet extends JFrame {
         collect();
         saveConfig();
         setRunning(true);
-        progressBar.setIndeterminate(true);
-        progressBar.setString("iniciando...");
+        fluxoProgresso.iniciar(agoraMs(), "motor", rotulo, true);
+        aplicarProgresso();
         append("$ " + String.join(" ", comando));
         Thread t = new Thread(() -> {
             int codigo = -1;
@@ -1011,10 +1193,8 @@ public final class Eet extends JFrame {
                     String linha;
                     while ((linha = r.readLine()) != null) {
                         String l = linha;
-                        SwingUtilities.invokeLater(() -> {
-                            if (l.startsWith("PROGRESS ")) showProgress(l);
-                            else append(l);
-                        });
+                        if (l.startsWith("PROGRESS ")) filaProgresso("motor", l);
+                        else SwingUtilities.invokeLater(() -> append(l));
                     }
                 }
                 codigo = p.waitFor();
@@ -1030,9 +1210,9 @@ public final class Eet extends JFrame {
             SwingUtilities.invokeLater(() -> {
                 processo = null;
                 setRunning(false);
-                progressBar.setIndeterminate(false);
-                progressBar.setValue(0);
-                progressBar.setString("");
+                if (cod == 0) fluxoProgresso.concluir(agoraMs(), "motor", rotulo + " pronto", 0);
+                else fluxoProgresso.falhar(agoraMs(), "motor", rotulo + " falhou");
+                aplicarProgresso();
                 append(rotulo + " terminou com código " + cod);
                 refreshWorlds();
                 if (cod == 0 && aoTerminar != null) aoTerminar.run();
@@ -1227,6 +1407,7 @@ public final class Eet extends JFrame {
     }
 
     private void renderizar() {
+        if (rodando) return;
         if (!validateBinary() || !validateWorld()) return;
         String camadaAtual = String.valueOf(camada.getSelectedItem());
         pedirPreview(camadaAtual);
@@ -1266,8 +1447,9 @@ public final class Eet extends JFrame {
                 relogioPausado.isSelected() ? 1 : 0,
                 num(passoTempo).doubleValue());
         if (previewBusy) {
+            // pedido substituido: so o ultimo vale, sem tocar em
+            // barra nem status, que era parte do piscar
             previewPending = pedido;
-            status.setText(" preview pendente, vale o ultimo pedido");
             return;
         }
         enviarPreview(pedido);
@@ -1276,13 +1458,19 @@ public final class Eet extends JFrame {
     private void enviarPreview(String pedido) {
         previewBusy = true;
         stop.setEnabled(true);
-        progressBar.setIndeterminate(true);
-        progressBar.setString("preview...");
+        String camadaPedido = pedido.split(" ")[2];
+        // mesma tarefa "preview" para o fluxo continuo de quadros:
+        // iniciar de novo nao reinicia a barra, so cancela a
+        // conclusao pendente do quadro anterior
+        fluxoProgresso.iniciar(agoraMs(), "preview", "preview " + camadaPedido, true);
+        aplicarProgresso();
         try {
             previewIn.write(pedido + "\n");
             previewIn.flush();
         } catch (IOException e) {
             previewBusy = false;
+            fluxoProgresso.falhar(agoraMs(), "preview", "preview falhou");
+            aplicarProgresso();
             append("erro no preview: " + e.getMessage());
         }
     }
@@ -1320,12 +1508,15 @@ public final class Eet extends JFrame {
                     } else if (l.startsWith("ERR ")) {
                         SwingUtilities.invokeLater(() -> {
                             previewBusy = false;
-                            progressBar.setIndeterminate(false);
-                            progressBar.setString("");
+                            fluxoProgresso.falhar(agoraMs(), "preview", "preview falhou");
+                            aplicarProgresso();
                             append("erro no preview: " + l);
+                            String pendente = previewPending;
+                            previewPending = null;
+                            if (pendente != null) enviarPreview(pendente);
                         });
                     } else if (l.startsWith("PROGRESS ")) {
-                        SwingUtilities.invokeLater(() -> showProgress(l));
+                        filaProgresso("preview", l);
                     } else {
                         append(l);
                     }
@@ -1340,33 +1531,50 @@ public final class Eet extends JFrame {
 
     private void previewDone(String[] f) {
         previewBusy = false;
-        progressBar.setIndeterminate(false);
-        progressBar.setValue(100);
-        progressBar.setString("preview " + f[2] + " em " + f[3] + " ms");
         camadasValidas.add(f[2]);
         refreshLayers();
         if (f[2].equals(String.valueOf(camada.getSelectedItem()))) mostrarCamada();
-        status.setText(" hora " + (hora.getValue() / 10.0) + "h, camada " + camada.getSelectedItem());
+        setStatus(" hora " + (hora.getValue() / 10.0) + "h, camada " + camada.getSelectedItem());
         String pendente = previewPending;
         previewPending = null;
-        if (pendente != null) enviarPreview(pendente);
-        else stop.setEnabled(rodando);
+        if (pendente != null) {
+            // fluxo continuo: a barra nao completa nem reinicia
+            // entre quadros, segue na mesma tarefa
+            enviarPreview(pendente);
+        } else {
+            // graca maior que o periodo do timer da agua: se o
+            // proximo quadro chega, a conclusao cancela e nada
+            // pisca; no silencio, completa e limpa
+            fluxoProgresso.concluir(agoraMs(), "preview", "preview " + f[2] + " pronto", 450);
+            aplicarProgresso();
+            stop.setEnabled(rodando);
+        }
     }
 
     private void refreshLayers() {
-        layerModel.setRowCount(0);
         if (pastaRender == null) return;
+        // assinatura antes de mexer na tabela: DONE de animacao a
+        // cada quadro nao reconstrói a tabela nem repinta a toa
+        StringBuilder assinatura = new StringBuilder();
+        java.util.List<Object[]> linhas = new ArrayList<>();
         for (String nome : CAMADAS) {
             Path f = pastaRender.resolve(nome + ".png");
             if (!Files.isRegularFile(f)) continue;
             try {
-                layerModel.addRow(new Object[] {nome, f.getFileName().toString(),
-                    String.format(Locale.ROOT, "%.2f", Files.size(f) / 1048576.0),
-                    Files.getLastModifiedTime(f).toString().replace('T', ' ').substring(0, 16)});
+                long tamanho = Files.size(f);
+                String data = Files.getLastModifiedTime(f).toString()
+                    .replace('T', ' ').substring(0, 16);
+                assinatura.append(nome).append(':').append(tamanho).append(':').append(data).append(';');
+                linhas.add(new Object[] {nome, f.getFileName().toString(),
+                    String.format(Locale.ROOT, "%.2f", tamanho / 1048576.0), data});
             } catch (IOException ignored) {
                 // camada some da lista, o log do render já contou
             }
         }
+        if (assinatura.toString().equals(layerSignature)) return;
+        layerSignature = assinatura.toString();
+        layerModel.setRowCount(0);
+        for (Object[] linha : linhas) layerModel.addRow(linha);
     }
 
     private void mostrarCamada() {
@@ -1896,7 +2104,64 @@ public final class Eet extends JFrame {
         }
     }
 
+    /** Sequencia simulada do bug: timer de 180 ms pedindo preview
+     *  composto, DONE em 20 a 80 ms, pedido substituido no meio.
+     *  No desenho antigo cada ciclo alternava indeterminada, 100 e
+     *  texto novo. Aqui a barra pinta uma vez, segue estavel no
+     *  fluxo continuo e so completa depois do silencio. */
+    private static int testeProgresso() {
+        FluxoProgresso fluxo = new FluxoProgresso();
+        java.util.List<String> log = new java.util.ArrayList<>();
+        java.util.function.LongConsumer tick = t -> {
+            FluxoProgresso.Estado e = fluxo.tick(t);
+            if (e != null) log.add("t=" + t + " visivel=" + e.visivel()
+                + " valor=" + e.valor() + " indet=" + e.indeterminado()
+                + " texto=\"" + e.texto() + "\"");
+        };
+        // fluxo continuo: 10 quadros, pedido a cada 180 ms
+        for (int i = 0; i < 10; i++) {
+            long t = i * 180L;
+            fluxo.iniciar(t, "preview", "preview composto", true);
+            tick.accept(t);
+            fluxo.concluir(t + 60, "preview", "preview composto pronto", 450);
+            tick.accept(t + 60);
+            tick.accept(t + 120);
+        }
+        int pinturasFluxo = fluxo.pinturas;
+        // silencio: completa apos a graca e limpa depois
+        for (long t = 1800; t <= 3400; t += 100) tick.accept(t);
+        // motor: fracoes fora de ordem e rajada de 1000 linhas
+        fluxo.iniciar(4000, "motor", "render", true);
+        tick.accept(4000);
+        for (int i = 0; i < 1000; i++) {
+            fluxo.atualizar(4000 + i / 12, "motor", (i % 97) / 100.0, "etapa");
+        }
+        fluxo.atualizar(4090, "motor", 0.42, "etapa");
+        tick.accept(4050);
+        tick.accept(4100);
+        fluxo.atualizar(4110, "motor", 0.30, "etapa");
+        tick.accept(4200);
+        fluxo.concluir(4300, "motor", "render pronto", 0);
+        tick.accept(4300);
+        tick.accept(5200);
+        log.forEach(System.out::println);
+        boolean ok = pinturasFluxo == 1
+            && log.stream().filter(l -> l.contains("valor=100")).count() == 2
+            && log.stream().noneMatch(l -> l.contains("valor=30"))
+            && fluxo.pinturas <= 8;
+        System.out.println("teste-progresso: pinturas no fluxo continuo=" + pinturasFluxo
+            + " pinturas totais=" + fluxo.pinturas
+            + " (desenho antigo: 2 alternancias por quadro, 20 em 10 quadros)");
+        System.out.println(ok ? "teste-progresso: tudo passou" : "teste-progresso: FALHOU");
+        return ok ? 0 : 1;
+    }
+
     public static void main(String[] args) throws Exception {
+        for (String arg : args) {
+            if (arg.equals("--teste-progresso")) {
+                System.exit(testeProgresso());
+            }
+        }
         boolean headless = GraphicsEnvironment.isHeadless();
         Path binario = Path.of("../target/release/eet");
         Path mundoBin = null;

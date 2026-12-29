@@ -707,6 +707,41 @@ do Enki; polo do panorama sem leque na Ishtar. Janela e
 quadro 3D nao verificados aqui, sem display nem adapter de
 GPU nesta VM.
 
+## Barra de progresso sem piscar 0.12.1
+
+Bug relatado por Mateus em 2026-12-29 com print da barra de
+status, hora 12,2h, camada composto, memoria 59 MiB: a barra
+piscava como se carregasse varias coisas muito rapido e nao
+acompanhava o fluxo real. Causa medida no codigo: o timer da
+agua pede preview a cada 180 ms, cada pedido ligava a barra
+indeterminada com texto "preview...", cada DONE desligava,
+punha 100 e texto novo com os ms, e o pedido pendente religava
+tudo no mesmo instante. Preview composto medido nesta VM em
+18 a 80 ms por quadro depois do primeiro, entao o ciclo
+alternava varias vezes por segundo. Status e tabela de camadas
+tambem eram reescritos a cada DONE.
+
+Correcao: maquina de estados FluxoProgresso na interface.
+Tarefa tem identidade, pedido substituido na mesma tarefa nao
+reinicia valor nem texto, fracao so anda para frente, pintura
+em lote no maximo a cada 100 ms, linhas PROGRESS de thread
+leitora coalescidas guardando so a ultima, e conclusao com
+periodo de graca de 450 ms, maior que o periodo do timer da
+agua. Quadro seguinte na graca cancela a conclusao e a barra
+segue estavel; no silencio ela completa em 100, mostra o texto
+final e limpa. Memoria e cache sao rotulo separado, so mudam
+quando o texto muda e nao redesenham a barra. Timer da agua
+nao pede preview durante processo do motor.
+
+Verificacao headless com sequencia simulada do bug, dez
+quadros a cada 180 ms com DONE em 60 ms: 1 pintura no fluxo
+continuo contra 20 alternancias do desenho antigo, conclusao
+so depois do silencio, rajada de 1000 linhas de progresso do
+motor coalescida e fracao fora de ordem sem andar para tras.
+Roda com `java -cp java/out Eet --teste-progresso`. Interface
+compilada com JDK 21 nesta VM; janela nao aberta aqui, sem
+display, prova visual e na maquina de Mateus.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

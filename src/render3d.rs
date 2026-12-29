@@ -365,24 +365,51 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     Ok((servidor, preparado))
 }
 
-/// Largura do panorama do 3D pela velocidade do relogio. Bug de
-/// Mateus em 2026-12-29: no preview 2D as nuvens mudavam e no 3D
-/// nao. Causa medida: panorama 1024x512 leva 4,7 a 5,6 s nesta
-/// VM, e a 86400 um segundo real e um dia simulado, entao cada
-/// troca voltava quase a mesma hora e a mesma nuvem, congelamento
-/// estroboscopico. No acelerado o panorama encolhe para trocar
-/// varias vezes por segundo real; lento ou pausado volta a
-/// 1024x512 cheio da Haruna, declarado.
-pub fn largura_ceu_3d(velocidade: f64, forcar_cheio: bool) -> u32 {
-    if forcar_cheio || velocidade <= 600.0 {
-        1024
-    } else if velocidade <= 3600.0 {
-        512
-    } else if velocidade <= 21600.0 {
-        384
-    } else {
-        256
+/// Largura minima do panorama do 3D, em qualquer velocidade.
+/// Mateus testou a versao adaptativa em 2026-12-29: a agua
+/// mexia, o ceu mudava do nada e a qualidade baixa matava.
+/// Qualidade nao encolhe mais: panorama sempre 1024x512, HD
+/// declarado, pausado ou a 86400. O custo de geracao, medido
+/// em 4566 ms nesta VM contra 294 ms do 256x128 antigo, fica
+/// no trabalhador em segundo plano e e amortizado pela
+/// mistura suave entre panorama velho e novo no shader, com
+/// veu de nuvem animado por quadro entre geracoes. Sem salto
+/// seco e sem bizarrice de resolucao.
+pub const LARGURA_CEU_HD: u32 = 1024;
+/// Duracao real da mistura entre panoramas, em segundos.
+pub const TRANSICAO_CEU_S: f32 = 2.5;
+
+pub fn largura_ceu_3d(_velocidade: f64, _forcar_cheio: bool) -> u32 {
+    LARGURA_CEU_HD
+}
+
+/// Mistura suave da transicao de panorama, smoothstep classico:
+/// derivada zero nas pontas, sem tranco no comeco nem no fim.
+pub fn mistura_suave(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Mistura dois RGBA do mesmo tamanho, para o smoke medir a
+/// diferenca por passo da transicao contra a troca seca.
+pub fn misturar_rgba(a: &[u8], b: &[u8], t: f32) -> Vec<u8> {
+    let t = mistura_suave(t);
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8)
+        .collect()
+}
+
+/// Diferenca media absoluta por canal entre dois RGBA.
+pub fn diferenca_media_rgba(a: &[u8], b: &[u8]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return f64::INFINITY;
     }
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x as i32 - y as i32).unsigned_abs() as u64)
+        .sum::<u64>() as f64
+        / a.len() as f64
 }
 
 /// Lado da textura de terreno e sombra que acompanha o relogio
@@ -487,6 +514,11 @@ fn trabalhador_relogio_3d(
     let mut pausado = servidor.relogio_pausado;
     let mut tempo_ultimo_ceu_s = servidor.tempo_simulado_s;
     let mut tempo_ultimo_terreno_s = servidor.tempo_simulado_s;
+    // Geracao HD amortizada: no maximo uma comecando a cada
+    // transicao, para o trabalhador nao comer a maquina gerando
+    // panorama atras de panorama no acelerado. O quadro mostra
+    // a mistura suave e o veu animado nesse intervalo.
+    let mut proxima_geracao = Instant::now();
     loop {
         let mut dt_lote = 0.0;
         let mut forcar = false;
@@ -530,7 +562,9 @@ fn trabalhador_relogio_3d(
         }
         let balde_ceu = 600.0f64.max(velocidade * 0.2);
         let vence_ceu = forcar
-            || (!pausado && servidor.tempo_simulado_s - tempo_ultimo_ceu_s >= balde_ceu);
+            || (!pausado
+                && servidor.tempo_simulado_s - tempo_ultimo_ceu_s >= balde_ceu
+                && Instant::now() >= proxima_geracao);
         if !vence_ceu {
             continue;
         }
@@ -557,6 +591,8 @@ fn trabalhador_relogio_3d(
         // Mesmo com erro, o balde anda: sem isso o trabalhador
         // tentaria gerar em laco apertado comendo CPU.
         tempo_ultimo_ceu_s = tempo_snapshot;
+        proxima_geracao =
+            Instant::now() + Duration::from_secs_f32(TRANSICAO_CEU_S * 0.8);
         if vence_terreno {
             tempo_ultimo_terreno_s = tempo_snapshot;
         }
@@ -921,7 +957,27 @@ pub fn geometria_quedas(
 }
 
 fn subir_textura(r: &Renderer, textura: &ishtar::Textura, rotulo: &str) -> wgpu::TextureView {
+    subir_textura_mips(r, textura, rotulo, false)
+}
+
+/// Sobe textura com cadeia de mipmaps gerada por caixa 2x2 com
+/// volta no eixo u, panorama equiretangular sem costura. Sem
+/// mipmap o panorama HD cintilava e parecia baixa qualidade
+/// mesmo em 1024x512; com mipmap e anisotropia o ceu longe
+/// fica limpo. Custo unico por geracao, cerca de um terco a
+/// mais de bytes subidos, amortizado na transicao.
+fn subir_textura_mips(
+    r: &Renderer,
+    textura: &ishtar::Textura,
+    rotulo: &str,
+    mipmaps: bool,
+) -> wgpu::TextureView {
     let (w, h) = (textura.pedido.largura, textura.pedido.altura);
+    let niveis = if mipmaps {
+        (32 - w.max(h).leading_zeros()).max(1)
+    } else {
+        1
+    };
     let tex = r.device.create_texture(&wgpu::TextureDescriptor {
         label: Some(rotulo),
         size: wgpu::Extent3d {
@@ -929,7 +985,7 @@ fn subir_textura(r: &Renderer, textura: &ishtar::Textura, rotulo: &str) -> wgpu:
             height: h,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count: niveis,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -956,6 +1012,51 @@ fn subir_textura(r: &Renderer, textura: &ishtar::Textura, rotulo: &str) -> wgpu:
             depth_or_array_layers: 1,
         },
     );
+    if mipmaps {
+        let mut atual = textura.rgba.clone();
+        let (mut mw, mut mh) = (w, h);
+        for nivel in 1..niveis {
+            let (nw, nh) = ((mw / 2).max(1), (mh / 2).max(1));
+            let mut prox = vec![0u8; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    for c in 0..4 {
+                        let mut soma = 0u32;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let sx = (x * 2 + dx) % mw;
+                                let sy = (y * 2 + dy).min(mh - 1);
+                                soma += atual[((sy * mw + sx) * 4 + c) as usize] as u32;
+                            }
+                        }
+                        prox[((y * nw + x) * 4 + c) as usize] = (soma / 4) as u8;
+                    }
+                }
+            }
+            r.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: nivel,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &prox,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(nw * 4),
+                    rows_per_image: Some(nh),
+                },
+                wgpu::Extent3d {
+                    width: nw,
+                    height: nh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            atual = prox;
+            mw = nw;
+            mh = nh;
+        }
+    }
     tex.create_view(&Default::default())
 }
 
@@ -968,13 +1069,21 @@ pub struct CeuIshtar {
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    /// Panorama atual e o proximo, mistura suave entre os dois
+    /// no shader: ceu dinamico sem salto seco entre geracoes.
+    vista_atual: wgpu::TextureView,
+    vista_nova: Option<wgpu::TextureView>,
+    transicao_inicio: Option<Instant>,
+    /// Relogio real do veu de nuvem animado e vento dele.
+    inicio: Instant,
+    vento: [f32; 2],
 }
 
 impl CeuIshtar {
     pub fn novo(r: &Renderer, format: wgpu::TextureFormat, textura: &ishtar::Textura) -> CeuIshtar {
         let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ceu-ishtar-uniform"),
-            size: 64,
+            size: 80,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -984,6 +1093,8 @@ impl CeuIshtar {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
             ..Default::default()
         });
         let bgl = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1015,10 +1126,20 @@ impl CeuIshtar {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
-        let vista = subir_textura(r, textura, "ceu-ishtar-panorama");
-        let bind = Self::montar_bind(r, &bgl, &uniform, &vista, &sampler);
+        let vista = subir_textura_mips(r, textura, "ceu-ishtar-panorama", true);
+        let bind = Self::montar_bind(r, &bgl, &uniform, &vista, &vista, &sampler);
         let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ceu-ishtar-layout"),
             bind_group_layouts: &[Some(&bgl)],
@@ -1062,14 +1183,26 @@ impl CeuIshtar {
             multiview_mask: None,
             cache: None,
         });
-        CeuIshtar { pipe, bgl, bind, uniform, sampler }
+        CeuIshtar {
+            pipe,
+            bgl,
+            bind,
+            uniform,
+            sampler,
+            vista_atual: vista,
+            vista_nova: None,
+            transicao_inicio: None,
+            inicio: Instant::now(),
+            vento: [0.8, 0.6],
+        }
     }
 
     fn montar_bind(
         r: &Renderer,
         bgl: &wgpu::BindGroupLayout,
         uniform: &wgpu::Buffer,
-        vista: &wgpu::TextureView,
+        atual: &wgpu::TextureView,
+        nova: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         r.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1077,21 +1210,44 @@ impl CeuIshtar {
             layout: bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(vista) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(atual) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(nova) },
             ],
         })
     }
 
-    /// Troca o panorama, tempo acelerado regenerando em segundo
-    /// plano e trocando quando pronto.
+    /// Vento do veu de nuvem animado, direcao em graus e forca.
+    pub fn definir_vento(&mut self, direcao_graus: f32, forca: f32) {
+        let rad = direcao_graus.to_radians();
+        let escala = (forca / 6.0).clamp(0.0, 3.0);
+        self.vento = [rad.cos() * escala, rad.sin() * escala];
+    }
+
+    /// Panorama novo entra como proximo e mistura suave com o
+    /// atual ao longo de TRANSICAO_CEU_S, sem salto seco. Se
+    /// outra geracao chegar no meio, a anterior e promovida e
+    /// a mistura recomeca dela, salto no maximo do resto que
+    /// faltava, declarado.
     pub fn atualizar(&mut self, r: &Renderer, textura: &ishtar::Textura) {
-        let vista = subir_textura(r, textura, "ceu-ishtar-panorama");
-        self.bind = Self::montar_bind(r, &self.bgl, &self.uniform, &vista, &self.sampler);
+        if let Some(nova) = self.vista_nova.take() {
+            self.vista_atual = nova;
+        }
+        let vista = subir_textura_mips(r, textura, "ceu-ishtar-panorama", true);
+        self.bind = Self::montar_bind(
+            r,
+            &self.bgl,
+            &self.uniform,
+            &self.vista_atual,
+            &vista,
+            &self.sampler,
+        );
+        self.vista_nova = Some(vista);
+        self.transicao_inicio = Some(Instant::now());
     }
 
     pub fn desenhar(
-        &self,
+        &mut self,
         r: &Renderer,
         view: &wgpu::TextureView,
         depth: &wgpu::TextureView,
@@ -1108,13 +1264,43 @@ impl CeuIshtar {
             right[2] * fwd[0] - right[0] * fwd[2],
             right[0] * fwd[1] - right[1] * fwd[0],
         ];
-        let mut dados = [0f32; 16];
+        // Mistura da transicao, smoothstep no tempo real. Fim
+        // da transicao promove o panorama novo a atual.
+        let mistura = match self.transicao_inicio {
+            Some(inicio) => {
+                let t = inicio.elapsed().as_secs_f32() / TRANSICAO_CEU_S;
+                if t >= 1.0 {
+                    if let Some(nova) = self.vista_nova.take() {
+                        self.vista_atual = nova;
+                        self.bind = Self::montar_bind(
+                            r,
+                            &self.bgl,
+                            &self.uniform,
+                            &self.vista_atual,
+                            &self.vista_atual,
+                            &self.sampler,
+                        );
+                    }
+                    self.transicao_inicio = None;
+                    0.0
+                } else {
+                    mistura_suave(t)
+                }
+            }
+            None => 0.0,
+        };
+        let mut dados = [0f32; 20];
         dados[0..3].copy_from_slice(&fwd);
         dados[4..7].copy_from_slice(&right);
         dados[8..11].copy_from_slice(&up);
         dados[12] = (cam.fov * 0.5).tan();
         dados[13] = aspect;
         dados[14] = 0.18;
+        dados[15] = mistura;
+        dados[16] = self.inicio.elapsed().as_secs_f32();
+        dados[17] = self.vento[0];
+        dados[18] = self.vento[1];
+        dados[19] = 1.0;
         let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
         r.queue.write_buffer(&self.uniform, 0, &bytes);
         let mut enc = r.device.create_command_encoder(&Default::default());
@@ -1656,7 +1842,7 @@ fn quadro_ceu(
     altura: u32,
     far: f32,
     agua: Option<&AguaIshtar>,
-    ceu: Option<&CeuIshtar>,
+    ceu: Option<&mut CeuIshtar>,
     tempo: f32,
     goticulas: bool,
 ) -> Result<(Vec<u8>, usize, usize), String> {
@@ -1876,13 +2062,13 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     let mut r = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
     r.set_world(prep.mundo_ishtar.clone(), op.mesh, view);
     let agua = AguaIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep, op.mesh, op.vento_dir, op.vento_forca, op.altura_onda);
-    let ceu_pass = CeuIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep.ceu_textura);
+    let mut ceu_pass = CeuIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep.ceu_textura);
 
     let mut caminhos = Vec::new();
     for (nome, cam, props_quadro) in &cameras {
         r.set_props(props_quadro);
         let t = Instant::now();
-        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, cam, largura, altura, far, Some(&agua), Some(&ceu_pass), op.tempo_animacao, op.goticulas)?;
+        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, cam, largura, altura, far, Some(&agua), Some(&mut ceu_pass), op.tempo_animacao, op.goticulas)?;
         let caminho = op.saida.join(format!("{nome}.png"));
         if *nome == "3d-ishtar-visao-geral" {
             println!(
@@ -1913,7 +2099,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         cam_cima.pitch = 1.30;
         r.set_props(&cameras[1].2);
         let t = Instant::now();
-        let (rgba, _, _) = quadro_ceu(&mut r, &cam_cima, largura, altura, far, Some(&agua), Some(&ceu_pass), op.tempo_animacao, op.goticulas)?;
+        let (rgba, _, _) = quadro_ceu(&mut r, &cam_cima, largura, altura, far, Some(&agua), Some(&mut ceu_pass), op.tempo_animacao, op.goticulas)?;
         let caminho = op.saida.join("3d-ishtar-olhando-cima.png");
         gravar_png(rgba, largura, altura, &caminho)?;
         println!(
@@ -2274,7 +2460,9 @@ impl ApplicationHandler for Jogo {
             quedas: self.quedas.clone(),
         };
         self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua, self.mesh, self.vento_dir, self.vento_forca, self.altura_onda));
-        self.ceu_gpu = Some(CeuIshtar::novo(&renderer, config.format, &self.ceu_textura));
+        let mut ceu_gpu = CeuIshtar::novo(&renderer, config.format, &self.ceu_textura);
+        ceu_gpu.definir_vento(self.vento_dir, self.vento_forca);
+        self.ceu_gpu = Some(ceu_gpu);
         self.gpu = Some(renderer);
         self.refresh_props();
         let renderer = self.gpu.take().unwrap();
@@ -2572,7 +2760,7 @@ impl ApplicationHandler for Jogo {
                     let aspect = cfg.width as f32 / cfg.height as f32;
                     let far = self.world_size * 1.8;
                     g.render(&view, depth, &self.cam, aspect, far);
-                    if let Some(ceu_gpu) = self.ceu_gpu.as_ref() {
+                    if let Some(ceu_gpu) = self.ceu_gpu.as_mut() {
                         ceu_gpu.desenhar(g, &view, depth, &self.cam, aspect);
                     }
                     if let Some(agua) = self.agua_gpu.as_ref() {

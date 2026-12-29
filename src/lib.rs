@@ -2239,19 +2239,20 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         servidor.relogio_velocidade = 60.0;
     }
 
-    // Relogio no 3D, bug de Mateus em 2026-12-29: preview 2D
-    // mudava e o 3D nao. Panorama 1024 leva segundos e a 86400
-    // cada troca voltava a mesma hora. Simulacao headless do
-    // caminho do jogar3d, trabalhador permanente e panorama
-    // adaptativo: trocas frequentes, hashes e horas distintos,
-    // terreno com sombra junto.
+    // Relogio no 3D, bugs de Mateus em 2026-12-29: preview 2D
+    // mudava e o 3D nao, depois ceu mudando do nada em qualidade
+    // baixa. Panorama sempre HD 1024x512, mistura suave entre
+    // geracoes e veu animado no shader. Simulacao headless do
+    // caminho do jogar3d a 86400: trocas em HD, hashes e horas
+    // distintos, terreno com sombra junto e diferenca por passo
+    // da transicao bem menor que a troca seca.
     {
         let mundo3d = fixture(semente, 128);
         let mut servidor3d = Servidor::novo(mundo3d, semente, 12.0);
         servidor3d.genero_nuvem = GeneroNuvem::Tempo;
         servidor3d.tempo_atm = TempoAtmosferico::preset("convectivo");
         servidor3d.relogio_velocidade = 86400.0;
-        let atualizacoes = crate::render3d::simular_relogio_3d(servidor3d, 86400.0, 3.0);
+        let atualizacoes = crate::render3d::simular_relogio_3d(servidor3d, 86400.0, 16.0);
         let mut hashes: Vec<u64> = atualizacoes
             .iter()
             .map(|a| ishtar::fnv1a64(&a.ceu.rgba))
@@ -2268,15 +2269,44 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             horas.len()
         };
         let com_terreno = atualizacoes.iter().filter(|a| a.terreno.is_some()).count();
+        // Transicao suave: quadros interpolados em passos de
+        // 0,25 s reais ao longo de TRANSICAO_CEU_S entre os dois
+        // primeiros panoramas HD. Diferenca maxima por passo
+        // tem que ficar bem abaixo da troca seca inteira.
+        let (dif_seca, dif_passo) = if atualizacoes.len() >= 2 {
+            let a = &atualizacoes[0].ceu.rgba;
+            let b = &atualizacoes[1].ceu.rgba;
+            let seca = crate::render3d::diferenca_media_rgba(a, b);
+            let passos = (crate::render3d::TRANSICAO_CEU_S / 0.25) as usize;
+            let mut anterior = a.clone();
+            let mut maior = 0.0f64;
+            for k in 1..=passos {
+                let quadro = crate::render3d::misturar_rgba(
+                    a,
+                    b,
+                    k as f32 / passos as f32,
+                );
+                maior = maior.max(crate::render3d::diferenca_media_rgba(
+                    &anterior, &quadro,
+                ));
+                anterior = quadro;
+            }
+            (seca, maior)
+        } else {
+            (0.0, f64::INFINITY)
+        };
         conferir(
-            atualizacoes.len() >= 3
-                && hashes.len() >= 3
-                && horas_distintas >= 3
-                && atualizacoes.iter().all(|a| a.largura_ceu <= 256)
+            atualizacoes.len() >= 2
+                && hashes.len() >= 2
+                && horas_distintas >= 2
+                && atualizacoes
+                    .iter()
+                    .all(|a| a.largura_ceu == crate::render3d::LARGURA_CEU_HD)
                 && com_terreno >= 1
-                && atualizacoes.iter().all(|a| !a.sois.is_empty()),
+                && atualizacoes.iter().all(|a| !a.sois.is_empty())
+                && dif_passo < dif_seca * 0.35,
             format!(
-                "relogio 3d 86400 sem congelar: {} trocas, {} hashes, {} horas, panorama {}x{}, terreno {}x, geracao {:.0} a {:.0} ms",
+                "relogio 3d 86400 ceu HD dinamico: {} trocas, {} hashes, {} horas, panorama {}x{}, terreno {}x, geracao {:.0} a {:.0} ms, troca seca {:.2} por canal, passo transicao {:.2}",
                 atualizacoes.len(),
                 hashes.len(),
                 horas_distintas,
@@ -2285,6 +2315,8 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 com_terreno,
                 atualizacoes.iter().map(|a| a.geracao_ms).fold(f64::MAX, f64::min),
                 atualizacoes.iter().map(|a| a.geracao_ms).fold(0.0, f64::max),
+                dif_seca,
+                dif_passo,
             ),
         )?;
     }

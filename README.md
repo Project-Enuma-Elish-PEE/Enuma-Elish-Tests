@@ -837,6 +837,37 @@ panorama 256x128 e terreno junto, numeros na linha do smoke.
 Janela e quadro 3D visual nao verificados aqui, sem display
 nem GPU nesta VM, prova visual e na maquina de Mateus.
 
+## Ceu dinamico em HD 0.12.4
+
+Mateus testou a 0.12.3 e relatou em 2026-12-29: a agua se
+mexe rapido, o ceu da umas mudadas do nada, nao e dinamico e
+a qualidade baixa mata. Panorama adaptativo saiu. Qualidade
+minima declarada em qualquer velocidade, pausado ou a 86400:
+panorama sempre 1024x512, HD, com cadeia de mipmaps e
+anisotropia 8, sem cintilar ao longe.
+
+Dinamico de verdade: dois panoramas HD na GPU misturados
+suave no shader ao longo de 2,5 s reais, smoothstep com
+derivada zero nas pontas, sem salto seco entre geracoes.
+Entre uma geracao e outra, veu de nuvem animado por quadro
+no shader, fbm derivando pelo vento, alfa baixo e cor forte
+branca e azul viva por cima das cores fortes do panorama.
+Geracao continua no trabalhador em segundo plano, no maximo
+uma comecando a cada 2 s reais, custo amortizado fora do
+quadro. Por quadro o passe de ceu amostra duas texturas em
+vez de uma e avalia o veu, custo so de GPU.
+
+Medido nesta VM: panorama 256x128 antigo gerava em 294 ms e
+trocava seco, panorama HD 1024x512 gera em 4566 ms no
+trabalhador. Smoke headless a 86400 por 16 s reais, tempo
+convectivo: 3 trocas HD, 3 hashes, 3 horas, geracao de 862
+a 4923 ms com cache, troca seca de 19,53 por canal contra
+passo maximo de transicao de 2,93 por canal em passos de
+0,25 s. Smoke inteiro com 67 checagens passou, WGSL validado
+com naga. Quadro visual nao verificado aqui, sem display nem
+GPU nesta VM: prova e na maquina de Mateus, acelerar e ver
+o ceu morfar continuo em HD, pausado sempre HD cheio.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

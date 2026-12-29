@@ -1,25 +1,27 @@
-// Passe de ceu proprio do EET, correcao da deformacao ao olhar
-// para cima relatada por Mateus em 2026-12-29. O sky.wgsl do
-// Enki recebe up mundial no uniform e monta right a partir dele,
-// entao com pitch alto a base do ceu desencontra da camera e o
-// panorama estica, pior perto do zenite. Aqui a direcao sai da
-// base verdadeira da camera: right horizontal, up da camera
-// perpendicular ao fwd, campo de visao e aspecto do quadro.
-// Desenha so onde a profundidade ainda e 1, fundo sem terreno,
-// por cima do ceu dela sem alterar o repo do Enki. Panorama
-// equiretangular na mesma convencao: u = atan2(z, x)/2pi + 0,5,
-// v = acos(y)/pi. Polo ja misturado na geracao da Ishtar.
+// Passe de ceu proprio do EET com a base verdadeira da camera,
+// correcao da deformacao ao olhar para cima relatada por Mateus
+// em 2026-12-29. Desenha so onde a profundidade ainda e 1.
+//
+// Ceu dinamico em HD, correcao seguinte de Mateus: panorama
+// sempre 1024x512 com mipmaps, dois panoramas misturados suave
+// no shader ao longo da transicao, sem salto seco entre
+// geracoes, e veu de nuvem animado por quadro com vento entre
+// uma geracao e outra. Cores fortes do panorama intactas, veu
+// branco e azul vivo por cima, apresentacao declarada.
 
 struct Cam {
   fwd: vec4<f32>,
   right: vec4<f32>,
   up: vec4<f32>,
-  // tan(fov/2), aspecto, nevoa horizonte, reservado
+  // tan(fov/2), aspecto, nevoa horizonte, mistura transicao
   params: vec4<f32>,
+  // tempo real, vento x, vento z, forca do veu
+  extra: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> cam: Cam;
-@group(0) @binding(1) var ceu_tex: texture_2d<f32>;
+@group(0) @binding(1) var ceu_atual: texture_2d<f32>;
 @group(0) @binding(2) var ceu_smp: sampler;
+@group(0) @binding(3) var ceu_novo: texture_2d<f32>;
 
 struct VOut {
   @builtin(position) clip: vec4<f32>,
@@ -39,6 +41,35 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
   return o;
 }
 
+fn hash(p: vec2<f32>) -> f32 {
+  let q = fract(p * vec2<f32>(123.34, 456.21));
+  let r = q + dot(q, q + 45.32);
+  return fract(r.x * r.y);
+}
+
+fn ruido(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash(i), hash(i + vec2<f32>(1.0, 0.0)), u.x),
+    mix(hash(i + vec2<f32>(0.0, 1.0)), hash(i + vec2<f32>(1.0, 1.0)), u.x),
+    u.y,
+  );
+}
+
+fn fbm(p: vec2<f32>) -> f32 {
+  var soma = 0.0;
+  var amp = 0.55;
+  var q = p;
+  for (var k = 0; k < 4; k++) {
+    soma += amp * ruido(q);
+    q = q * 2.13 + vec2<f32>(17.3, 9.1);
+    amp *= 0.5;
+  }
+  return soma;
+}
+
 struct FOut {
   @location(0) cor: vec4<f32>,
   @builtin(frag_depth) profundidade: f32,
@@ -54,7 +85,20 @@ fn fs(i: VOut) -> FOut {
     + up * (i.ndc.y * cam.params.x));
   let u = atan2(dir.z, dir.x) / (2.0 * 3.14159265) + 0.5;
   let v = acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265;
-  var col = textureSample(ceu_tex, ceu_smp, vec2<f32>(u, v)).rgb;
+  let uv = vec2<f32>(u, v);
+  let velho = textureSample(ceu_atual, ceu_smp, uv).rgb;
+  let novo = textureSample(ceu_novo, ceu_smp, uv).rgb;
+  var col = mix(velho, novo, clamp(cam.params.w, 0.0, 1.0));
+  // Veu de nuvem andando continuo entre geracoes: projecao no
+  // plano da camada, deriva pelo vento e tempo real, forma
+  // mudando com fbm em duas escalas. Alfa baixo, cor forte.
+  let plano = dir.xz / (abs(dir.y) + 0.38);
+  let deriva = cam.extra.yz * cam.extra.x * 0.016;
+  let forma = fbm(plano * 1.35 - deriva + fbm(plano * 0.7 - deriva * 0.6) * 1.4);
+  let acima = smoothstep(-0.03, 0.20, dir.y);
+  let alfa = smoothstep(0.58, 0.92, forma) * 0.20 * acima * cam.extra.w;
+  let veu = mix(vec3<f32>(0.48, 0.64, 0.98), vec3<f32>(1.02, 1.0, 0.98), forma);
+  col = mix(col, veu, alfa);
   // Nevoa de horizonte leve, cores fortes do panorama intactas.
   let hz = 1.0 - smoothstep(-0.02, 0.22, dir.y);
   col = mix(col, vec3<f32>(0.62, 0.70, 0.82), hz * cam.params.z);

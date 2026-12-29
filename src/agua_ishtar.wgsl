@@ -353,7 +353,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     * 0.42 * (0.25 + 0.75 * espuma_longe);
   col = mix(col, vec3<f32>(0.90, 0.96, 1.0), espuma);
 
-  // Nevoa um pouco mais densa, Henyey-Greenstein g = 0,55:
+  // Nevoa do terreno dela, Henyey-Greenstein g = 0,55:
   // olhando para o sol ela acende forte, de costas fica azul.
   let fog = 1.0 - exp(-pow(dcam * cam.params.x, 1.7));
   var fase_hg = 0.0;
@@ -364,8 +364,8 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     fase_hg += cam.sois[k].w * (1.0 - g * g)
       / pow(max(1.0 + g * g - 2.0 * g * mu, 0.05), 1.5) * 0.055;
   }
-  let cor_nevoa = clamp(vec3<f32>(0.46, 0.60, 0.80)
-    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(0.85));
+  let cor_nevoa = clamp(vec3<f32>(0.58, 0.65, 0.74)
+    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg * 0.55, vec3<f32>(0.0), vec3<f32>(0.85));
   // Ombro de exposicao da agua: primeiro plano nao estoura
   // branco, correcao da foto de Mateus em 2026-12-29.
   col = col / (vec3<f32>(1.0) + col * 0.45) * 1.22;

@@ -1,7 +1,7 @@
 // Cidade do Marduk no passe proprio do EET, sobre o mundo do
 // Enki: textura procedural da Ishtar por material do MTL, tinta
 // Kd do MTL por cima, luz somada por sol, sombra do terreno,
-// especular pelo brilho do material e nevoa 0,01863 com fase
+// especular pelo brilho do material e nevoa do terreno com fase
 // Henyey-Greenstein, igual as arvores. Geometria e do Marduk,
 // sem copia e sem mexer no render dela.
 
@@ -12,6 +12,7 @@ struct Cam {
   params: vec4<f32>,
   sois: array<vec4<f32>, 4>,
   sois_cor: array<vec4<f32>, 4>,
+  // densidade da nevoa do terreno dela em x
   extra: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> cam: Cam;
@@ -97,7 +98,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     luz += cam.sois_cor[k].rgb * peso * (difusa * 1.12 + especular * 1.4);
   }
   var col = albedo * luz;
-  let fog = 1.0 - exp(-pow(dcam * 0.01863, 1.7));
+  let fog = 1.0 - exp(-pow(dcam * cam.extra.x, 1.7));
   var fase_hg = 0.0;
   let vista_fog = normalize(i.wp - cam.eye.xyz);
   for (var k = 0; k < 4; k++) {
@@ -107,8 +108,8 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     fase_hg += cam.sois[k].w * (1.0 - g * g)
       / pow(max(1.0 + g * g - 2.0 * g * mu, 0.05), 1.5) * 0.055;
   }
-  let cor_nevoa = clamp(vec3<f32>(0.46, 0.60, 0.80)
-    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(0.85));
+  let cor_nevoa = clamp(vec3<f32>(0.58, 0.65, 0.74)
+    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg * 0.55, vec3<f32>(0.0), vec3<f32>(0.85));
   col = mix(col, cor_nevoa, clamp(fog, 0.0, 0.92));
   return vec4<f32>(col, 1.0);
 }

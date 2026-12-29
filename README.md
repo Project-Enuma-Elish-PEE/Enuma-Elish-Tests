@@ -1100,3 +1100,29 @@ anisotropia 2 e um passe por modo. Janela tipica de voo no
 smoke: 382 arvores e 4465508 triangulos sem LOD, 168 arvores
 e 995490 triangulos com LOD, corte de 78 por cento. FPS real
 so na maquina dele.
+
+## Nevoa unica e arvore sem branco 0.16.3
+
+Foto de Mateus em 2026-12-29, FPS liso e arvore branca
+lavada com grama saturada ao lado. Causa medida: terreno da
+Haruna usa densidade de nevoa 1,6 dividido pela distancia de
+vista, 0,000178 por metro andando com vista de 9000 m, cor
+0,58, 0,65, 0,74. Os passes do EET usavam 0,01863 por metro,
+cerca de cem vezes mais: 59 por cento de nevoa a 50 m e 94
+por cento a 100 m na arvore, cidade, agua e queda, enquanto
+terreno quase nao tinha nevoa na mesma distancia.
+
+Correcao: uma nevoa so na cena. Arvore, cidade, agua e queda
+recebem por uniform a densidade do terreno dela para a vista
+atual, andando ou voando, e a mesma cor base, com fase
+Henyey-Greenstein contida por cima. Com vista de 9000 m vale
+0,03 por cento a 50 m, 1,6 por cento a 500 m e 89 por cento
+a 9000 m. Tinta da especie mais presente no albedo, ambiente
+azul e translucidez da folha contidos, sombra interna mais
+funda: cor forte sem branco lavado. Amostra da curva em
+`amostras/nevoa-arvore-antes-depois.png`.
+
+Smoke com 83 checagens passou, incluindo densidade, cor e
+uniform nos quatro passes. Quadro visual nao verificado
+aqui, sem GPU nesta VM: prova e a foto de Mateus no mesmo
+lugar.

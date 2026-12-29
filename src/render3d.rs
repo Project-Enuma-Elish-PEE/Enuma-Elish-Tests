@@ -52,12 +52,23 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::{carregar_bin, fixture, Servidor, SolAtual};
 
 const EYE_H: f32 = 1.75;
-/// Densidade de nevoa pedida por Mateus em 2026-12-29, exata:
-/// 0,01863 por metro na formula 1 menos exp de menos (d vezes
-/// densidade) elevado a 1,7, com d em metros. Vale 5,6 por
-/// cento a 10 m, 58 por cento a 50 m e 94 por cento a 100 m,
-/// teto de mistura 0,92 e cor com teto para nao lavar.
-pub const DENSIDADE_NEVOA: f32 = 0.01863;
+/// Nevoa unica da cena, a mesma do terreno da Haruna: o
+/// `Renderer` dela usa densidade 1,6 dividido pela distancia
+/// de vista em metros, na formula 1 menos exp de menos (d
+/// vezes densidade) elevado a 1,7, cor 0,58, 0,65, 0,74.
+/// Foto de Mateus em 2026-12-29 mostrou arvore branca lavada
+/// porque os passes do EET usavam 0,01863 por metro, cerca de
+/// cem vezes a densidade do terreno andando, 0,000178 com
+/// vista de 9000 m: a 50 m a arvore ja estava 59 por cento
+/// nevoa e a 100 m, 94 por cento, enquanto grama e montanha
+/// ao lado quase nao tinham nevoa. Agora arvore, cidade, agua
+/// e queda recebem esta densidade por uniform, igual ao
+/// terreno, e a cor forte da especie volta.
+pub fn densidade_nevoa_vista(vista_m: f32, mundo_m: f32) -> f32 {
+    let vista = if vista_m > 0.0 { vista_m } else { mundo_m * 1.5 };
+    1.6 / vista.max(1.0)
+}
+pub const COR_NEVOA: [f32; 3] = [0.58, 0.65, 0.74];
 /// Tamanhos minimos que o WGSL exige mesmo quando a lista vem
 /// vazia. Array runtime em storage precisa caber um elemento:
 /// instancia de arvore tem quatro vec4 e matriz de tufo e uma
@@ -1464,7 +1475,7 @@ impl ArvoresIshtar {
         self.sois = sois;
     }
 
-    fn escrever_uniform(&self, r: &Renderer, cam: &Camera, aspect: f32, far: f32, tempo: f32, modo: f32, tufos: u32) {
+    fn escrever_uniform(&self, r: &Renderer, cam: &Camera, aspect: f32, far: f32, tempo: f32, modo: f32, densidade_nevoa: f32) {
         let vp = cam.view_proj(aspect, far);
         let mut dados = [0f32; 60];
         dados[..16].copy_from_slice(&vp);
@@ -1473,7 +1484,7 @@ impl ArvoresIshtar {
         dados[21] = self.mundo_lado;
         dados[22] = self.sois.len().min(4) as f32;
         dados[23] = modo;
-        dados[56] = tufos as f32;
+        dados[56] = densidade_nevoa;
         if self.sois.is_empty() {
             let (elev, azim) = self.sol;
             dados[24] = elev.cos() * azim.cos();
@@ -1504,6 +1515,7 @@ impl ArvoresIshtar {
         aspect: f32,
         far: f32,
         tempo: f32,
+        densidade_nevoa: f32,
     ) {
         if self.desenhos.is_empty() {
             return;
@@ -1513,7 +1525,7 @@ impl ArvoresIshtar {
         // tufos sai de arrayLength no shader, uniform so muda
         // entre malha e tufo.
         for modo in [0.0f32, 1.0] {
-            self.escrever_uniform(r, cam, aspect, far, tempo, modo, 0);
+            self.escrever_uniform(r, cam, aspect, far, tempo, modo, densidade_nevoa);
             let mut enc = r.device.create_command_encoder(&Default::default());
             {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1571,7 +1583,7 @@ impl ArvoresIshtar {
 /// render dela e das arvores, antes do ceu e da agua: malha do
 /// gerador transposta para o centro do mundo, textura procedural
 /// da Ishtar por material do MTL em array de texturas, tinta Kd,
-/// luz somada por sol, sombra do terreno e nevoa 0,01863 no
+/// luz somada por sol, sombra do terreno e nevoa do terreno dela no
 /// `cidade_marduk.wgsl`. LOD simples por distancia ao centro:
 /// perto LOD0, alem de 700 m LOD1 quando o pacote traz. Sem
 /// cidade pedida o passe nem nasce e o voo nao paga nada.
@@ -1934,6 +1946,7 @@ impl CidadeMarduk {
         aspect: f32,
         far: f32,
         tempo: f32,
+        densidade_nevoa: f32,
     ) {
         let dx = cam.eye[0] - self.centro[0];
         let dy = cam.eye[1] - self.centro[1];
@@ -1963,6 +1976,7 @@ impl CidadeMarduk {
         dados[21] = self.mundo_lado;
         dados[22] = self.sois.len().min(4) as f32;
         dados[23] = lod as f32;
+        dados[56] = densidade_nevoa;
         if self.sois.is_empty() {
             let (elev, azim) = self.sol;
             dados[24] = elev.cos() * azim.cos();
@@ -2983,6 +2997,7 @@ impl AguaIshtar {
         far: f32,
         tempo: f32,
         goticulas: bool,
+        densidade_nevoa: f32,
     ) {
         if self.icount == 0 && self.lamina_count == 0 {
             return;
@@ -2995,7 +3010,7 @@ impl AguaIshtar {
         dados[16..19].copy_from_slice(&cam.eye);
         dados[20..23].copy_from_slice(&sun);
         dados[23] = tempo;
-        dados[24] = DENSIDADE_NEVOA;
+        dados[24] = densidade_nevoa;
         dados[25] = 256.0;
         dados[26] = self.sois.len().min(4) as f32;
         dados[28..32].copy_from_slice(&self.vento);
@@ -3063,7 +3078,7 @@ impl AguaIshtar {
             qdados[19] = tempo;
             qdados[20..23].copy_from_slice(&sun);
             qdados[23] = if goticulas { 1.0 } else { 0.0 };
-            qdados[24] = DENSIDADE_NEVOA;
+            qdados[24] = densidade_nevoa;
             qdados[28..31].copy_from_slice(&right);
             qdados[32..35].copy_from_slice(&up);
             let qbytes: Vec<u8> = qdados.iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -3095,8 +3110,9 @@ fn quadro(
     agua: Option<&AguaIshtar>,
     tempo: f32,
     goticulas: bool,
+    densidade_nevoa: f32,
 ) -> Result<(Vec<u8>, usize, usize), String> {
-    quadro_ceu(r, cam, largura, altura, far, agua, None, None, None, tempo, goticulas)
+    quadro_ceu(r, cam, largura, altura, far, agua, None, None, None, tempo, goticulas, densidade_nevoa)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3112,6 +3128,7 @@ fn quadro_ceu(
     cidade: Option<&CidadeMarduk>,
     tempo: f32,
     goticulas: bool,
+    densidade_nevoa: f32,
 ) -> Result<(Vec<u8>, usize, usize), String> {
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
     let alvo = r.device.create_texture(&wgpu::TextureDescriptor {
@@ -3135,16 +3152,16 @@ fn quadro_ceu(
     r.prefetch(cam, aspect, far);
     r.render(&tview, &dview, cam, aspect, far);
     if let Some(arvores) = arvores {
-        arvores.desenhar(r, &tview, &dview, cam, aspect, far, tempo);
+        arvores.desenhar(r, &tview, &dview, cam, aspect, far, tempo, densidade_nevoa);
     }
     if let Some(cidade) = cidade {
-        cidade.desenhar(r, &tview, &dview, cam, aspect, far, tempo);
+        cidade.desenhar(r, &tview, &dview, cam, aspect, far, tempo, densidade_nevoa);
     }
     if let Some(ceu) = ceu {
         ceu.desenhar(r, &tview, &dview, cam, aspect);
     }
     if let Some(agua) = agua {
-        agua.desenhar(r, &tview, &dview, cam, aspect, far, tempo, goticulas);
+        agua.desenhar(r, &tview, &dview, cam, aspect, far, tempo, goticulas, densidade_nevoa);
     }
     let (desenhados, residentes) = r.stats();
 
@@ -3307,6 +3324,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     let (largura, altura) = (960u32, 540u32);
     let far = prep.mundo_ishtar.world * 1.8;
     let view = if op.view > 0.0 { op.view } else { 0.0 };
+    let densidade_nevoa = densidade_nevoa_vista(view, prep.mundo_ishtar.world);
 
     let (cam_arvores, na_moita, centro_moita) = camera_arvores(&servidor);
     println!(
@@ -3336,7 +3354,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     let mut sem = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
     sem.set_world(prep.mundo_original.clone(), op.mesh, view);
     sem.set_props(&cameras[0].2);
-    let (rgba_sem, chunks_sem, _) = quadro(&mut sem, &cameras[0].1, largura, altura, far, None, op.tempo_animacao, false)?;
+    let (rgba_sem, chunks_sem, _) = quadro(&mut sem, &cameras[0].1, largura, altura, far, None, op.tempo_animacao, false, densidade_nevoa)?;
     println!("sem Ishtar, visao geral: {chunks_sem} chunks desenhados");
     drop(sem);
 
@@ -3358,7 +3376,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
             nome, arvores_pass.arvores_janela, arvores_pass.troncos, arvores_pass.copas, t_arv
         );
         let t = Instant::now();
-        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, cam, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), op.tempo_animacao, op.goticulas)?;
+        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, cam, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), op.tempo_animacao, op.goticulas, densidade_nevoa)?;
         let caminho = op.saida.join(format!("{nome}.png"));
         if *nome == "3d-ishtar-visao-geral" {
             println!(
@@ -3397,7 +3415,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         r.set_props(&props_sem_arvores(&props_cidade));
         arvores_pass.definir_janela(&r, &props_cidade, cam_cidade.eye);
         let t = Instant::now();
-        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, &cam_cidade, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), Some(cidade), op.tempo_animacao, op.goticulas)?;
+        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, &cam_cidade, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), Some(cidade), op.tempo_animacao, op.goticulas, densidade_nevoa)?;
         let caminho = op.saida.join("3d-marduk-cidade.png");
         gravar_png(rgba, largura, altura, &caminho)?;
         println!(
@@ -3416,7 +3434,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         r.set_props(&props_sem_arvores(&cameras[1].2));
         arvores_pass.definir_janela(&r, &cameras[1].2, cam_cima.eye);
         let t = Instant::now();
-        let (rgba, _, _) = quadro_ceu(&mut r, &cam_cima, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), op.tempo_animacao, op.goticulas)?;
+        let (rgba, _, _) = quadro_ceu(&mut r, &cam_cima, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), op.tempo_animacao, op.goticulas, densidade_nevoa)?;
         let caminho = op.saida.join("3d-ishtar-olhando-cima.png");
         gravar_png(rgba, largura, altura, &caminho)?;
         println!(
@@ -3433,7 +3451,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         for passo in 0..=op.sequencia {
             let tempo = op.tempo_animacao + passo as f32 * 0.5;
             let t = Instant::now();
-            let (rgba, _, _) = quadro(&mut r, &cameras[2].1, largura, altura, far, Some(&agua), tempo, op.goticulas)?;
+            let (rgba, _, _) = quadro(&mut r, &cameras[2].1, largura, altura, far, Some(&agua), tempo, op.goticulas, densidade_nevoa)?;
             let dif = anterior.as_ref().map(|a| diferenca_media(&rgba, a)).unwrap_or(0.0);
             let caminho = op.saida.join(format!("agua-tempo-{passo}.png"));
             gravar_png(rgba.clone(), largura, altura, &caminho)?;
@@ -4105,17 +4123,20 @@ impl ApplicationHandler for Jogo {
                     let aspect = cfg.width as f32 / cfg.height as f32;
                     let far = self.world_size * 1.8;
                     g.render(&view, depth, &self.cam, aspect, far);
+                    let vista_atual = if self.walking { self.walk_view } else { self.fly_view };
+                    let densidade_nevoa =
+                        densidade_nevoa_vista(vista_atual, self.world_size);
                     if let Some(arvores) = self.arvores_gpu.as_ref() {
-                        arvores.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua);
+                        arvores.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua, densidade_nevoa);
                     }
                     if let Some(cidade) = self.cidade_gpu.as_ref() {
-                        cidade.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua);
+                        cidade.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua, densidade_nevoa);
                     }
                     if let Some(ceu_gpu) = self.ceu_gpu.as_mut() {
                         ceu_gpu.desenhar(g, &view, depth, &self.cam, aspect);
                     }
                     if let Some(agua) = self.agua_gpu.as_ref() {
-                        agua.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua, self.goticulas);
+                        agua.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua, self.goticulas, densidade_nevoa);
                     }
                     g.queue.present(frame);
                 }

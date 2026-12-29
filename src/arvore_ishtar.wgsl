@@ -13,7 +13,7 @@ struct Cam {
   params: vec4<f32>,
   sois: array<vec4<f32>, 4>,
   sois_cor: array<vec4<f32>, 4>,
-  // tufos por arvore do modelo deste desenho
+  // densidade da nevoa do terreno dela em x
   extra: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> cam: Cam;
@@ -118,7 +118,7 @@ fn uv_local(p: vec3<f32>, n: vec3<f32>, frequencia: f32, desloc: vec2<f32>) -> v
 fn luz(n: vec3<f32>, wp: vec3<f32>, translucidez: f32) -> vec3<f32> {
   let uv_sombra = clamp(wp.xz / max(cam.params.y, 1.0), vec2<f32>(0.0), vec2<f32>(1.0));
   let sombra = textureSampleLevel(tex_sombra, amost, uv_sombra, 0.0).r;
-  var total = mix(vec3<f32>(0.16, 0.22, 0.12), vec3<f32>(0.42, 0.52, 0.66),
+  var total = mix(vec3<f32>(0.13, 0.20, 0.10), vec3<f32>(0.30, 0.40, 0.48),
                   n.y * 0.5 + 0.5);
   let v = normalize(cam.eye.xyz - wp);
   let n_sois = i32(cam.params.z + 0.5);
@@ -128,7 +128,7 @@ fn luz(n: vec3<f32>, wp: vec3<f32>, translucidez: f32) -> vec3<f32> {
     let peso = cam.sois[k].w * sombra;
     let difusa = max(dot(n, l), 0.0);
     let atras = pow(max(dot(-l, v), 0.0), 3.0) * translucidez;
-    total += cam.sois_cor[k].rgb * peso * (difusa * 1.15 + atras * 0.55);
+    total += cam.sois_cor[k].rgb * peso * (difusa * 1.02 + atras * 0.34);
   }
   return total;
 }
@@ -162,15 +162,15 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
       tex = mix(copa, folha.rgb, 0.62);
     }
     let lum = dot(tex, vec3<f32>(0.299, 0.587, 0.114));
-    albedo = mix(tex, i.tinta_copa * (0.38 + 1.45 * lum), 0.58);
+    albedo = mix(tex, i.tinta_copa * (0.34 + 1.38 * lum), 0.74);
     albedo *= 0.82 + 0.36 * i.variacao;
     if (dcam < 240.0) {
       let ntex = textureSampleLevel(tex_copa_normal, amost, uv_copa, lod_tex).rgb * 2.0 - vec3<f32>(1.0);
       n = normalize(n + (ntex - vec3<f32>(0.0, 0.0, 1.0)) * 0.38 * perto);
     }
     // Sombra interna: folhagem baixa da copa mais escura.
-    albedo *= 0.66 + 0.50 * clamp(i.altura_rel, 0.0, 1.0);
-    translucidez = 0.7;
+    albedo *= 0.58 + 0.58 * clamp(i.altura_rel, 0.0, 1.0);
+    translucidez = 0.45;
   } else {
     // Madeira dela: casca em escala de tronco, listra ao longo
     // do eixo pela projecao local, normal da casca de perto.
@@ -178,14 +178,14 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let uv = uv_local(i.local_m, i.nrm_local, 0.55, desloc);
     let casca = textureSampleLevel(tex_tronco, amost, uv, lod_tex).rgb;
     let lum = dot(casca, vec3<f32>(0.299, 0.587, 0.114));
-    albedo = mix(casca, i.tinta_tronco * (0.30 + 1.55 * lum), 0.62);
+    albedo = mix(casca, i.tinta_tronco * (0.28 + 1.48 * lum), 0.70);
     if (dcam < 240.0) {
       let ntex = textureSampleLevel(tex_tronco_normal, amost, uv, lod_tex).rgb * 2.0 - vec3<f32>(1.0);
       n = normalize(n + (ntex - vec3<f32>(0.0, 0.0, 1.0)) * 0.50 * perto);
     }
   }
   var col = albedo * luz(n, i.wp, translucidez);
-  let fog = 1.0 - exp(-pow(dcam * 0.01863, 1.7));
+  let fog = 1.0 - exp(-pow(dcam * cam.extra.x, 1.7));
   var fase_hg = 0.0;
   let vista = normalize(i.wp - cam.eye.xyz);
   let n_sois_f = i32(cam.params.z + 0.5);
@@ -196,8 +196,8 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     fase_hg += cam.sois[k].w * (1.0 - g * g)
       / pow(max(1.0 + g * g - 2.0 * g * mu, 0.05), 1.5) * 0.055;
   }
-  let cor_nevoa = clamp(vec3<f32>(0.46, 0.60, 0.80)
-    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(0.85));
+  let cor_nevoa = clamp(vec3<f32>(0.58, 0.65, 0.74)
+    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg * 0.55, vec3<f32>(0.0), vec3<f32>(0.85));
   col = mix(col, cor_nevoa, clamp(fog, 0.0, 0.92));
   return vec4<f32>(col, 1.0);
 }

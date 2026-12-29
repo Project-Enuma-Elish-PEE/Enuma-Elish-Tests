@@ -2521,7 +2521,7 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
     {
         use crate::render3d::{
             agrupar_arvores_enki, chave_modelo_arvore, modelo_arvore_enki,
-            parametros_especie, props_sem_arvores, tamanho_buffer, DENSIDADE_NEVOA,
+            densidade_nevoa_vista, parametros_especie, props_sem_arvores, tamanho_buffer, COR_NEVOA,
             INSTANCIA_ARVORE_BYTES, MATRIZ_TUFO_BYTES, UNIFORM_AGUA_BYTES,
             UNIFORM_ARVORE_BYTES, UNIFORM_CEU_BYTES, UNIFORM_CIDADE_BYTES,
             UNIFORM_QUEDA_BYTES,
@@ -2539,21 +2539,35 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 alfas.len()
             ),
         )?;
-        // Nevoa exata pedida: 0,01863 por metro, distancia em
-        // metros, teto de mistura e cor com teto nos shaders.
-        let nevoa = |d: f32| 1.0 - (-(d * DENSIDADE_NEVOA).powf(1.7)).exp();
+        // Nevoa unica da cena, foto de Mateus em 2026-12-29
+        // com arvore branca lavada: passe do EET a 0,01863 por
+        // metro saturava a 100 m enquanto terreno dela, com
+        // 1,6 dividido pela vista, quase nao tinha nevoa.
+        // Agora densidade e cor sao as do terreno em arvore,
+        // cidade, agua e queda, por uniform.
+        let densidade = densidade_nevoa_vista(9_000.0, 12_000.0);
+        let nevoa = |d: f32| 1.0 - (-(d * densidade).powf(1.7)).exp();
+        let nevoa_velha = |d: f32| 1.0 - (-(d * 0.01863f32).powf(1.7)).exp();
         conferir(
-            DENSIDADE_NEVOA == 0.01863
-                && (nevoa(10.0) - 0.056).abs() < 0.004
-                && (nevoa(50.0) - 0.58).abs() < 0.02
-                && (nevoa(100.0) - 0.94).abs() < 0.02
-                && include_str!("arvore_ishtar.wgsl").contains("0.01863")
+            (densidade - 1.6 / 9_000.0).abs() < 1e-9
+                && COR_NEVOA == [0.58, 0.65, 0.74]
+                && nevoa(50.0) < 0.001
+                && nevoa(500.0) < 0.03
+                && nevoa(9_000.0) > 0.85
+                && nevoa_velha(100.0) > 0.90
+                && include_str!("arvore_ishtar.wgsl").contains("dcam * cam.extra.x")
+                && include_str!("cidade_marduk.wgsl").contains("dcam * cam.extra.x")
+                && include_str!("agua_ishtar.wgsl").contains("dcam * cam.params.x")
+                && include_str!("queda_ishtar.wgsl").contains("dcam * cam.params.x")
+                && !include_str!("arvore_ishtar.wgsl").contains("0.01863")
                 && include_str!("queda_ishtar.wgsl").contains("janela"),
             format!(
-                "nevoa 0,01863 por metro: {:.1} por cento a 10 m, {:.1} a 50 m, {:.1} a 100 m, teto 0,92",
-                nevoa(10.0) * 100.0,
+                "nevoa unica do terreno: densidade {:.6} com vista 9000 m, {:.2} por cento a 50 m, {:.1} a 500 m, {:.1} a 9000 m, velha 0,01863 dava {:.1} a 100 m",
+                densidade,
                 nevoa(50.0) * 100.0,
-                nevoa(100.0) * 100.0
+                nevoa(500.0) * 100.0,
+                nevoa(9_000.0) * 100.0,
+                nevoa_velha(100.0) * 100.0
             ),
         )?;
         let comum = (0..enki::terrain::scatter::SPECIES.len() as u16)
@@ -2789,9 +2803,9 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 && pacote.lod1.as_ref().map(|l| l.triangulos.len()) == Some(1)
                 && pacote.lod_para_distancia(100.0) == 0
                 && pacote.lod_para_distancia(2000.0) == 1
-                && include_str!("cidade_marduk.wgsl").contains("0.01863"),
+                && include_str!("cidade_marduk.wgsl").contains("dcam * cam.extra.x"),
             format!(
-                "manifesto da cidade confere com a malha, LOD1 longe e nevoa 0,01863 no passe: {:?}",
+                "manifesto da cidade confere com a malha, LOD1 longe e nevoa do terreno no passe: {:?}",
                 pacote.conferencia
             ),
         )?;

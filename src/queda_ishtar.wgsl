@@ -88,8 +88,8 @@ fn fs_lamina(i: LaminaOut) -> @location(0) vec4<f32> {
   let mu = dot(normalize(cam.sun.xyz), normalize(i.wp - cam.eye.xyz));
   let g = 0.55;
   let fase_hg = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * mu, 0.05), 1.5) * 0.055;
-  let cor_nevoa = clamp(vec3<f32>(0.46, 0.60, 0.80)
-    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(0.85));
+  let cor_nevoa = clamp(vec3<f32>(0.58, 0.65, 0.74)
+    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg * 0.55, vec3<f32>(0.0), vec3<f32>(0.85));
   col = mix(col, cor_nevoa, clamp(fog, 0.0, 0.92));
   // Lamina integrada, nao PNG solto: alfa baixo, borda comida
   // pelo ruido e pe dissolvendo na nuvem do impacto.

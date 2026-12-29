@@ -814,6 +814,32 @@ fn props_amostra(props: &[PropInst], passo: usize) -> Vec<PropInst> {
     props.iter().copied().step_by(passo.max(1)).collect()
 }
 
+/// Janela de props do modo voo: tudo ate `VOO_PERTO` metros e amostra
+/// esparsa ate o raio de `longe_voo`. A distancia e medida no plano XZ.
+const VOO_PERTO: f32 = 600.0;
+const VOO_LONGE: f32 = 2500.0;
+/// Alvo de instancias no anel distante do voo: o passo sai da densidade
+/// do scatter e da area coberta, entao o custo nao depende da altura
+/// nem do tamanho do mundo.
+const VOO_ALVO: f32 = 10_000.0;
+
+/// Raio da janela de voo conforme a altura do olho acima do chao: no
+/// chao e o mesmo do walking; alto o bastante para enxergar o mundo da
+/// visao geral, mas nao mais que `world_size * 1.5`.
+fn longe_voo(altura: f32, world_size: f32) -> f32 {
+    (altura.max(0.0) * 14.0).clamp(VOO_LONGE, world_size * 1.5)
+}
+
+/// Passo deterministico do anel distante do voo: estima quantos props
+/// caem no disco de raio `longe` pela densidade media do scatter e
+/// amostra 1 em cada `passo` para ficar perto de `VOO_ALVO`.
+fn passo_voo(longe: f32, world_size: f32, total: usize) -> usize {
+    let area = (world_size * world_size).max(1.0);
+    let fracao = (std::f32::consts::PI * longe * longe / area).min(1.0);
+    let no_disco = total as f32 * fracao;
+    ((no_disco / VOO_ALVO).round() as usize).clamp(4, 1024)
+}
+
 /// `eet shot3d`: tres quadros 960x540 com Ishtar dentro do render dela
 /// e arvores do scatter dela, mais a diferenca media de cor contra o
 /// mesmo quadro sem Ishtar, cor original do `.bin` e ceu procedural
@@ -934,6 +960,7 @@ struct Jogo {
     /// Scatter completo dela convertido; o quadro recebe a janela.
     props: Vec<PropInst>,
     props_centro: Option<(f32, f32)>,
+    props_passo: usize,
     mesh: usize,
     gpu: Option<Renderer>,
     window: Option<Arc<Window>>,
@@ -956,6 +983,14 @@ struct Jogo {
 }
 
 impl Jogo {
+    /// Raio e passo da janela de voo para a posicao atual do olho.
+    fn voo_passo(&self) -> (f32, usize) {
+        let chao = self.mundo.ground_at(self.cam.eye[0], self.cam.eye[2]);
+        let altura = (self.cam.eye[1] - chao).max(0.0);
+        let longe = longe_voo(altura, self.mundo.world);
+        (longe, passo_voo(longe, self.mundo.world, self.props.len()))
+    }
+
     /// Nivel da agua da Ishtar em coordenada de mundo, bilinear.
     fn nivel_agua_at(&self, x: f32, z: f32) -> f32 {
         let n = self.mundo.n;
@@ -981,19 +1016,30 @@ impl Jogo {
         }
     }
 
-    /// Janela de props do quadro: andando, raio ao redor do olho,
-    /// atualizada ao afastar do centro; voando, amostra do mundo.
+    /// Janela de props do quadro: sempre um raio ao redor do olho,
+    /// atualizada quando a camera se afasta ou muda de altura. Voando,
+    /// o anel distante e amostrado conforme a altura acima do chao.
     fn refresh_props(&mut self) {
-        let lista = if self.walking {
+        let (lista, passo) = if self.walking {
             self.props_centro = Some((self.cam.eye[0], self.cam.eye[2]));
-            props_janela(&self.props, self.cam.eye, 700.0, 2500.0, 3)
+            (props_janela(&self.props, self.cam.eye, 700.0, 2500.0, 3), 3)
         } else {
-            self.props_centro = None;
-            props_amostra(&self.props, 24)
+            let (longe, passo) = self.voo_passo();
+            self.props_centro = Some((self.cam.eye[0], self.cam.eye[2]));
+            (
+                props_janela(&self.props, self.cam.eye, VOO_PERTO, longe, passo),
+                passo,
+            )
         };
+        self.props_passo = passo;
         if let Some(g) = self.gpu.as_mut() {
             g.set_props(&lista);
-            eprintln!("[props] {} instancias no quadro, de {} no scatter dela", lista.len(), self.props.len());
+            eprintln!(
+                "[props] {} instancias no quadro (passo {}), de {} no scatter dela",
+                lista.len(),
+                passo,
+                self.props.len()
+            );
         }
     }
 
@@ -1255,18 +1301,22 @@ impl ApplicationHandler for Jogo {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if self.walking {
-                    let longe = match self.props_centro {
-                        Some((cx, cz)) => {
-                            let dx = self.cam.eye[0] - cx;
-                            let dz = self.cam.eye[2] - cz;
-                            dx * dx + dz * dz > 600.0 * 600.0
-                        }
-                        None => true,
-                    };
-                    if longe {
-                        self.refresh_props();
+                let (raio, passo_atual) = if self.walking {
+                    (600.0, 3)
+                } else {
+                    let (longe, passo) = self.voo_passo();
+                    (((longe - VOO_PERTO) * 0.7).clamp(1500.0, 6000.0), passo)
+                };
+                let longe = match self.props_centro {
+                    Some((cx, cz)) => {
+                        let dx = self.cam.eye[0] - cx;
+                        let dz = self.cam.eye[2] - cz;
+                        dx * dx + dz * dz > raio * raio || passo_atual != self.props_passo
                     }
+                    None => true,
+                };
+                if longe {
+                    self.refresh_props();
                 }
                 let now = Instant::now();
                 let dt = (now - self.last).as_secs_f32().min(0.1);
@@ -1381,6 +1431,7 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado) -> Result<(), String> {
         agua_gpu: None,
         props: prep.props,
         props_centro: None,
+        props_passo: 0,
         mesh: op.mesh,
         gpu: None,
         window: None,

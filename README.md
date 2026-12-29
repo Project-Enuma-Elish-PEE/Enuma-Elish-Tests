@@ -68,7 +68,7 @@ Do EET, que junta:
   culmina ao meio-dia, se poe as 18h.
 - Modulo 3D em `src/render3d.rs`: substitui `world.color` pela
   textura de iluminacao da Ishtar misturada com a agua dela, gera o
-  ceu dela em 1024x512 PNG temporario e aponta `ENKI_SKY` antes de
+  ceu dela em 512x256 PNG temporario e aponta `ENKI_SKY` antes de
   `Renderer::new`, desenha a superficie de agua da Ishtar em passe
   proprio depois do render dela, malha dos quads onde a superficie
   dela tem profundidade com textura e normal dela e shader
@@ -84,11 +84,20 @@ Do EET, que junta:
   mouse, Esc libera ou sai, com gravidade, pulo, colisao com subida
   limitada e agua que freia e nada, contas iguais as dela.
 - Props por quadro: o scatter do mundo inteiro fica guardado, mas o
-  `set_props` dela desenha toda instancia recebida, sem recorte por
-  distancia, e no app dela props ja vem por regiao do servidor.
-  Entao o EET passa ao render a janela de props ao redor da camera,
-  e na visao geral uma amostra deterministica do mundo inteiro,
-  contando as duas coisas no console.
+  EET passa ao render so uma janela ao redor da camera, contando as
+  instancias no console. Andando: tudo ate 700 m e 1 em cada 3 ate
+  2500 m, atualizada ao afastar 600 m. Voando: tudo ate 600 m e o
+  anel distante vai ate `altura*14` (limitado a 1,5 vez o mundo,
+  minimo 2500 m) com passo calculado pela densidade do scatter para
+  mirar ~10 mil instancias, entao subir nao manda o mundo inteiro de
+  uma vez (antes o voo mandava 1/24 fixo de todo o scatter, 45 mil
+  instancias no mundo 1500). A janela e refeita ao mudar o passo ou
+  afastar mais que `0,7*(raio-600)` m (1500 a 6000 m). Na visao geral
+  do `shot3d`, fora do laco interativo, continua a amostra 1/48.
+- Céu do `jogar3d`: o panorama da Ishtar so tem ceu acima do
+  horizonte (a metade de baixo e chao preto); o `sky.wgsl` do Enki
+  agora usa a mesma nevoa do gradiente procedural abaixo de y=0, em
+  vez de mostrar preto quando se voa alto.
 - Protocolo local servidor para cliente, uma linha com o nome da
   camada e resposta com tamanho u32 little-endian mais o pacote
   comprimido da Ishtar, ensaio para o Temenanki-Server, e fixture

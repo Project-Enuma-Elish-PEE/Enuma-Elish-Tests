@@ -946,6 +946,73 @@ pub fn props_sem_arvores(props: &[PropInst]) -> Vec<PropInst> {
         .collect()
 }
 
+/// LOD de arvore por distancia ao olho, medido em 2026-12-29:
+/// modelo comum dela tem 6942 triangulos de malha e 108 tufos
+/// de 86, total 16230 por arvore. Janela sem teto submetia
+/// dezenas de milhoes de triangulos com descarte por alfa.
+/// Perto modelo inteiro com tufo, meio so malha dela com
+/// folhinha assada, longe amostra deterministica da malha e
+/// alem da nevoa saturada nada, salvo vista alta amostrada.
+pub const ARVORE_TUFO_ATE_M: f32 = 260.0;
+pub const ARVORE_MALHA_ATE_M: f32 = 800.0;
+pub const ARVORE_LONGE_ATE_M: f32 = 1800.0;
+
+pub fn nivel_arvore(dist_m: f32, semente: f32, altura_olho_m: f32) -> u8 {
+    if dist_m <= ARVORE_TUFO_ATE_M {
+        0
+    } else if dist_m <= ARVORE_MALHA_ATE_M {
+        1
+    } else if dist_m <= ARVORE_LONGE_ATE_M {
+        if semente < 0.34 { 1 } else { 2 }
+    } else if altura_olho_m > 500.0 && semente < 0.125 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Contadores antes e depois do LOD para uma janela: arvores e
+/// triangulos submetidos sem LOD contra com LOD, tufos depois.
+/// Estatistica por modelo: triangulos de malha e de todos os
+/// tufos de uma arvore.
+pub fn custo_janela_arvores(
+    props: &[PropInst],
+    centro: [f32; 3],
+    estatisticas: &HashMap<u32, (u64, u64)>,
+) -> (usize, u64, usize, u64, u64) {
+    let (mut antes_n, mut antes_tri, mut depois_n, mut depois_tri, mut tufos) =
+        (0usize, 0u64, 0usize, 0u64, 0u64);
+    for q in props {
+        if enki::terrain::scatter::species_kind(q.species)
+            != enki::terrain::scatter::Kind::Tree
+        {
+            continue;
+        }
+        let Some(&(malha, tufo)) = estatisticas.get(&chave_modelo_arvore(q)) else {
+            continue;
+        };
+        antes_n += 1;
+        antes_tri += malha + tufo;
+        let dx = q.pos[0] - centro[0];
+        let dy = q.pos[1] - centro[1];
+        let dz = q.pos[2] - centro[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        match nivel_arvore(dist, semente_instancia(q), centro[1] - q.pos[1]) {
+            0 => {
+                depois_n += 1;
+                depois_tri += malha + tufo;
+                tufos += tufo;
+            }
+            1 => {
+                depois_n += 1;
+                depois_tri += malha;
+            }
+            _ => {}
+        }
+    }
+    (antes_n, antes_tri, depois_n, depois_tri, tufos)
+}
+
 struct ModeloArvoreGpu {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
@@ -956,12 +1023,15 @@ struct ModeloArvoreGpu {
     icount_tufo: u32,
     mats_tufo: wgpu::Buffer,
     tufos: u32,
+    triangulos_malha: u64,
+    triangulos_tufos: u64,
 }
 
 struct DesenhoArvore {
     chave: u32,
     bind: wgpu::BindGroup,
     instancias: u32,
+    instancias_tufo: u32,
 }
 
 /// Textura da Ishtar no modelo de arvore da Haruna. Escopo
@@ -982,6 +1052,8 @@ pub struct ArvoresIshtar {
     pub arvores_janela: usize,
     pub troncos: u32,
     pub copas: u32,
+    pub triangulos_quadro: u64,
+    pub triangulos_sem_lod: u64,
     sol: (f32, f32),
     sois: Vec<SolAtual>,
     mundo_lado: f32,
@@ -1017,7 +1089,7 @@ impl ArvoresIshtar {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 4,
+            anisotropy_clamp: 2,
             ..Default::default()
         });
         let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1166,6 +1238,8 @@ impl ArvoresIshtar {
             arvores_janela: 0,
             troncos: 0,
             copas: 0,
+            triangulos_quadro: 0,
+            triangulos_sem_lod: 0,
             sol: prep.sol,
             sois: prep.sois.clone(),
             mundo_lado: prep.mundo_ishtar.world,
@@ -1260,6 +1334,8 @@ impl ArvoresIshtar {
                 icount_tufo: tufo.idx.len() as u32,
                 mats_tufo,
                 tufos: crescida.tufts.len() as u32,
+                triangulos_malha: (crescida.mesh.idx.len() / 3) as u64,
+                triangulos_tufos: (crescida.tufts.len() * tufo.idx.len() / 3) as u64,
             },
         );
     }
@@ -1268,7 +1344,7 @@ impl ArvoresIshtar {
     /// faltam, uma vez por especie e variante, agrupa as
     /// instancias e sobe uma vez. Nada por quadro. Devolve
     /// milissegundos da geracao de instancias.
-    pub fn definir_janela(&mut self, r: &Renderer, props: &[PropInst], _centro: [f32; 3]) -> f64 {
+    pub fn definir_janela(&mut self, r: &Renderer, props: &[PropInst], centro: [f32; 3]) -> f64 {
         let chaves: Vec<u32> = props
             .iter()
             .filter(|q| {
@@ -1288,16 +1364,65 @@ impl ArvoresIshtar {
             .iter()
             .map(|(k, m)| (*k, m.altura))
             .collect();
-        let grupos = agrupar_arvores_enki(props, &alturas);
+        let estatisticas: HashMap<u32, (u64, u64)> = self
+            .modelos
+            .iter()
+            .map(|(k, m)| (*k, (m.triangulos_malha, m.triangulos_tufos)))
+            .collect();
+        let (_, sem_lod, _, com_lod, _) =
+            custo_janela_arvores(props, centro, &estatisticas);
+        self.triangulos_sem_lod = sem_lod;
+        self.triangulos_quadro = com_lod;
+        // LOD por distancia: perto primeiro dentro de cada
+        // modelo, instancias de tufo sao as primeiras da lista.
+        let mut grupos = agrupar_arvores_enki(props, &alturas);
+        for instancias in grupos.values_mut() {
+            instancias.retain(|i| {
+                let dx = i[0] - centro[0];
+                let dy = i[1] - centro[1];
+                let dz = i[2] - centro[2];
+                nivel_arvore(
+                    (dx * dx + dy * dy + dz * dz).sqrt(),
+                    i[5],
+                    centro[1] - i[1],
+                ) < 2
+            });
+            instancias.sort_by(|a, b| {
+                let da = (a[0] - centro[0]).powi(2) + (a[2] - centro[2]).powi(2);
+                let db = (b[0] - centro[0]).powi(2) + (b[2] - centro[2]).powi(2);
+                da.total_cmp(&db)
+            });
+        }
+        grupos.retain(|_, g| !g.is_empty());
         self.arvores_janela = grupos.values().map(|g| g.len()).sum();
         self.troncos = self.arvores_janela as u32;
         self.copas = grupos
             .iter()
-            .map(|(k, g)| g.len() as u32 * self.modelos[k].tufos)
+            .map(|(k, g)| {
+                let perto = g
+                    .iter()
+                    .filter(|i| {
+                        let dx = i[0] - centro[0];
+                        let dy = i[1] - centro[1];
+                        let dz = i[2] - centro[2];
+                        (dx * dx + dy * dy + dz * dz).sqrt() <= ARVORE_TUFO_ATE_M
+                    })
+                    .count() as u32;
+                perto * self.modelos[k].tufos
+            })
             .sum();
         self.desenhos = grupos
             .into_iter()
             .map(|(chave, instancias)| {
+                let instancias_tufo = instancias
+                    .iter()
+                    .filter(|i| {
+                        let dx = i[0] - centro[0];
+                        let dy = i[1] - centro[1];
+                        let dz = i[2] - centro[2];
+                        (dx * dx + dy * dy + dz * dz).sqrt() <= ARVORE_TUFO_ATE_M
+                    })
+                    .count() as u32;
                 let bytes: Vec<u8> = instancias
                     .iter()
                     .flat_map(|i| i.iter().flat_map(|f| f.to_le_bytes()))
@@ -1327,6 +1452,7 @@ impl ArvoresIshtar {
                     chave,
                     bind,
                     instancias: instancias.len() as u32,
+                    instancias_tufo,
                 }
             })
             .collect();
@@ -1382,57 +1508,61 @@ impl ArvoresIshtar {
         if self.desenhos.is_empty() {
             return;
         }
+        // Um passe e uma submissao por modo, nao um por modelo:
+        // antes eram ate 32 submissoes por quadro. O numero de
+        // tufos sai de arrayLength no shader, uniform so muda
+        // entre malha e tufo.
         for modo in [0.0f32, 1.0] {
-            for desenho in &self.desenhos {
-                let modelo = &self.modelos[&desenho.chave];
-                if modo > 0.5 && (modelo.tufos == 0 || modelo.icount_tufo == 0) {
-                    continue;
-                }
-                self.escrever_uniform(r, cam, aspect, far, tempo, modo, modelo.tufos);
-                let mut enc = r.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("arvore-ishtar"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: depth,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
+            self.escrever_uniform(r, cam, aspect, far, tempo, modo, 0);
+            let mut enc = r.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("arvore-ishtar"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
                         }),
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.pipe);
-                    pass.set_bind_group(0, &self.bind, &[]);
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.pipe);
+                pass.set_bind_group(0, &self.bind, &[]);
+                for desenho in &self.desenhos {
+                    let modelo = &self.modelos[&desenho.chave];
                     pass.set_bind_group(1, &desenho.bind, &[]);
                     if modo < 0.5 {
                         pass.set_vertex_buffer(0, modelo.vb.slice(..));
                         pass.set_index_buffer(modelo.ib.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..modelo.icount, 0, 0..desenho.instancias);
-                    } else {
+                    } else if modelo.tufos > 0
+                        && modelo.icount_tufo > 0
+                        && desenho.instancias_tufo > 0
+                    {
                         pass.set_vertex_buffer(0, modelo.vb_tufo.slice(..));
                         pass.set_index_buffer(modelo.ib_tufo.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(
                             0..modelo.icount_tufo,
                             0,
-                            0..desenho.instancias * modelo.tufos,
+                            0..desenho.instancias_tufo * modelo.tufos,
                         );
                     }
                 }
-                r.queue.submit([enc.finish()]);
             }
+            r.queue.submit([enc.finish()]);
         }
     }
 }
@@ -3089,6 +3219,16 @@ fn diferenca_media(a: &[u8], b: &[u8]) -> f64 {
 /// `perto..longe` so uma em cada `passo` (deterministico pelo indice
 /// global) para cortar props e tufos distantes sem mexer no primeiro
 /// plano.
+pub fn props_janela_pub(
+    props: &[PropInst],
+    centro: [f32; 3],
+    perto: f32,
+    longe: f32,
+    passo: usize,
+) -> Vec<PropInst> {
+    props_janela(props, centro, perto, longe, passo)
+}
+
 fn props_janela(
     props: &[PropInst],
     centro: [f32; 3],
@@ -3452,8 +3592,9 @@ impl Jogo {
             if let Some(arvores) = self.arvores_gpu.as_mut() {
                 let t = arvores.definir_janela(g, &lista, olho);
                 arvores_log = format!(
-                    ", arvores Ishtar {} arvores do modelo dela {} tufos em {:.1} ms",
-                    arvores.troncos, arvores.copas, t
+                    ", arvores Ishtar {} arvores do modelo dela {} tufos, triangulos {} de {} sem LOD, em {:.1} ms",
+                    arvores.troncos, arvores.copas, arvores.triangulos_quadro,
+                    arvores.triangulos_sem_lod, t
                 );
             }
             eprintln!(

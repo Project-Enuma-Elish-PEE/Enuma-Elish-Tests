@@ -1082,3 +1082,21 @@ verificado nesta VM sem GPU, prova e o jogar3d de Mateus.
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.
+
+
+## Desempenho de arvore 0.16.2
+
+Relato de Mateus em 2026-12-29: FPS caindo, suspeita nas
+arvores, movimento de folha dispensavel. Medido: modelo comum
+dela tem 6942 triangulos de malha e 108 tufos de 86, total
+16230 por arvore, com descarte por alfa e ate 32 submissoes
+por quadro, uma por modelo e modo.
+
+Correcao: movimento de folha removido, LOD por distancia com
+tufo so ate 260 m, malha dela com folhinha assada ate 800 m,
+amostra deterministica ate 1800 m e vista alta amostrada,
+textura de folha e normal so ate 240 m sem descarte longe,
+anisotropia 2 e um passe por modo. Janela tipica de voo no
+smoke: 382 arvores e 4465508 triangulos sem LOD, 168 arvores
+e 995490 triangulos com LOD, corte de 78 por cento. FPS real
+so na maquina dele.

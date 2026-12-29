@@ -64,7 +64,7 @@ fn vs(i: VIn, @builtin(instance_index) ii: u32) -> VOut {
   var local = i.pos;
   var nrm = i.nrm;
   if (cam.params.w > 0.5) {
-    let nt = max(u32(cam.extra.x + 0.5), 1u);
+    let nt = max(arrayLength(&mats_tufo), 1u);
     indice = ii / nt;
     let m = mats_tufo[ii % nt];
     local = (m * vec4<f32>(i.pos, 1.0)).xyz;
@@ -72,15 +72,6 @@ fn vs(i: VIn, @builtin(instance_index) ii: u32) -> VOut {
   }
   let inst = instancias[indice];
   let escala = inst.dados.x;
-  // Vento leve so na folhagem dela, deslocamento pequeno no
-  // topo, sem mexer na forma do modelo.
-  if (i.parte > 0.5) {
-    let tempo = cam.params.x;
-    let balanco = sin(tempo * 1.3 + inst.dados.y * 39.0 + inst.pos_rot.x * 0.05) * 0.012
-      + sin(tempo * 2.7 + inst.dados.y * 71.0) * 0.006;
-    local.x += balanco * max(local.y, 0.0) * 0.12;
-    local.z += balanco * 0.6 * max(local.y, 0.0) * 0.12;
-  }
   // Rotacao e escala iguais as do props dela.
   let a = inst.pos_rot.w;
   let ca = cos(a);
@@ -126,7 +117,7 @@ fn uv_local(p: vec3<f32>, n: vec3<f32>, frequencia: f32, desloc: vec2<f32>) -> v
 
 fn luz(n: vec3<f32>, wp: vec3<f32>, translucidez: f32) -> vec3<f32> {
   let uv_sombra = clamp(wp.xz / max(cam.params.y, 1.0), vec2<f32>(0.0), vec2<f32>(1.0));
-  let sombra = textureSample(tex_sombra, amost, uv_sombra).r;
+  let sombra = textureSampleLevel(tex_sombra, amost, uv_sombra, 0.0).r;
   var total = mix(vec3<f32>(0.16, 0.22, 0.12), vec3<f32>(0.42, 0.52, 0.66),
                   n.y * 0.5 + 0.5);
   let v = normalize(cam.eye.xyz - wp);
@@ -146,6 +137,9 @@ fn luz(n: vec3<f32>, wp: vec3<f32>, translucidez: f32) -> vec3<f32> {
 fn fs(i: VOut) -> @location(0) vec4<f32> {
   let dcam = distance(i.wp, cam.eye.xyz);
   let perto = exp(-dcam / 260.0);
+  // LOD de textura por distancia: mip explicito permite pular
+  // amostras caras longe sem derivada em fluxo nao uniforme.
+  let lod_tex = clamp(log2(max(dcam, 1.0) / 45.0), 0.0, 8.0);
   var albedo: vec3<f32>;
   var n = normalize(i.nrm);
   var translucidez = 0.0;
@@ -156,19 +150,24 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let desloc = vec2<f32>(i.semente * 7.0, i.semente * 3.0);
     let uv_folha = uv_local(i.local_m, i.nrm_local, 0.85, desloc);
     let uv_copa = uv_local(i.local_m, i.nrm_local, 0.32, desloc * 1.7);
-    let folha = textureSample(tex_folha, amost, uv_folha);
-    // Recorte pelo alfa da folha de perto; de longe o mip do
-    // alfa sobe e a copa fecha sem cintilar.
-    if (dcam < 420.0 && folha.a < 0.35) {
-      discard;
+    let copa = textureSampleLevel(tex_copa, amost, uv_copa, lod_tex).rgb;
+    var tex = copa;
+    if (dcam < 240.0) {
+      let folha = textureSampleLevel(tex_folha, amost, uv_folha, lod_tex);
+      // Recorte pelo alfa so de perto, onde a folha dela le.
+      // Longe sem discard: early-z volta e a copa fecha.
+      if (folha.a < 0.35) {
+        discard;
+      }
+      tex = mix(copa, folha.rgb, 0.62);
     }
-    let copa = textureSample(tex_copa, amost, uv_copa).rgb;
-    var tex = mix(copa, folha.rgb, 0.62);
     let lum = dot(tex, vec3<f32>(0.299, 0.587, 0.114));
     albedo = mix(tex, i.tinta_copa * (0.38 + 1.45 * lum), 0.58);
     albedo *= 0.82 + 0.36 * i.variacao;
-    let ntex = textureSample(tex_copa_normal, amost, uv_copa).rgb * 2.0 - vec3<f32>(1.0);
-    n = normalize(n + (ntex - vec3<f32>(0.0, 0.0, 1.0)) * 0.38 * perto);
+    if (dcam < 240.0) {
+      let ntex = textureSampleLevel(tex_copa_normal, amost, uv_copa, lod_tex).rgb * 2.0 - vec3<f32>(1.0);
+      n = normalize(n + (ntex - vec3<f32>(0.0, 0.0, 1.0)) * 0.38 * perto);
+    }
     // Sombra interna: folhagem baixa da copa mais escura.
     albedo *= 0.66 + 0.50 * clamp(i.altura_rel, 0.0, 1.0);
     translucidez = 0.7;
@@ -177,11 +176,13 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     // do eixo pela projecao local, normal da casca de perto.
     let desloc = vec2<f32>(i.semente * 5.0, 0.0);
     let uv = uv_local(i.local_m, i.nrm_local, 0.55, desloc);
-    let casca = textureSample(tex_tronco, amost, uv).rgb;
+    let casca = textureSampleLevel(tex_tronco, amost, uv, lod_tex).rgb;
     let lum = dot(casca, vec3<f32>(0.299, 0.587, 0.114));
     albedo = mix(casca, i.tinta_tronco * (0.30 + 1.55 * lum), 0.62);
-    let ntex = textureSample(tex_tronco_normal, amost, uv).rgb * 2.0 - vec3<f32>(1.0);
-    n = normalize(n + (ntex - vec3<f32>(0.0, 0.0, 1.0)) * 0.50 * perto);
+    if (dcam < 240.0) {
+      let ntex = textureSampleLevel(tex_tronco_normal, amost, uv, lod_tex).rgb * 2.0 - vec3<f32>(1.0);
+      n = normalize(n + (ntex - vec3<f32>(0.0, 0.0, 1.0)) * 0.50 * perto);
+    }
   }
   var col = albedo * luz(n, i.wp, translucidez);
   let fog = 1.0 - exp(-pow(dcam * 0.01863, 1.7));

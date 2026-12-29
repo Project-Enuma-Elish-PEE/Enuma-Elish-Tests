@@ -2673,6 +2673,67 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         )?;
     }
 
+    // Custo do passe de arvore, relato de Mateus em
+    // 2026-12-29 de FPS caindo: sem movimento de folha, LOD
+    // por distancia e contadores antes e depois numa janela
+    // tipica de voo ao redor da primeira arvore.
+    {
+        use crate::render3d::{
+            chave_modelo_arvore, custo_janela_arvores, modelo_arvore_enki,
+            nivel_arvore, props_janela_pub,
+        };
+        let props: Vec<enki::render::PropInst> = servidor
+            .props
+            .iter()
+            .map(|q| enki::render::PropInst {
+                species: q.species,
+                pos: [q.x, q.y, q.z],
+                height: enki::terrain::scatter::species_height(q.species) * q.scale,
+                rot: q.rot,
+            })
+            .collect();
+        let centro = props
+            .iter()
+            .find(|q| {
+                enki::terrain::scatter::species_kind(q.species)
+                    == enki::terrain::scatter::Kind::Tree
+            })
+            .map(|q| q.pos)
+            .unwrap_or([0.0; 3]);
+        let janela = props_janela_pub(&props, centro, 600.0, 2500.0, 4);
+        let mut estatisticas: std::collections::HashMap<u32, (u64, u64)> =
+            std::collections::HashMap::new();
+        for q in &janela {
+            if enki::terrain::scatter::species_kind(q.species)
+                == enki::terrain::scatter::Kind::Tree
+            {
+                let chave = chave_modelo_arvore(q);
+                estatisticas.entry(chave).or_insert_with(|| {
+                    let (crescida, tufo) = modelo_arvore_enki(q.species, chave >> 16);
+                    (
+                        (crescida.mesh.idx.len() / 3) as u64,
+                        (crescida.tufts.len() * tufo.idx.len() / 3) as u64,
+                    )
+                });
+            }
+        }
+        let (antes_n, antes_tri, depois_n, depois_tri, tufos_tri) =
+            custo_janela_arvores(&janela, centro, &estatisticas);
+        let shader = include_str!("arvore_ishtar.wgsl");
+        conferir(
+            nivel_arvore(100.0, 0.9, 0.0) == 0
+                && nivel_arvore(500.0, 0.9, 0.0) == 1
+                && nivel_arvore(3000.0, 0.9, 0.0) == 2
+                && depois_tri < antes_tri / 2
+                && !shader.contains("balanco")
+                && shader.contains("dcam < 240.0"),
+            format!(
+                "LOD de arvore sem movimento de folha: janela de voo {antes_n} arvores e {antes_tri} triangulos sem LOD, {depois_n} arvores e {depois_tri} triangulos com LOD, tufos {tufos_tri} triangulos, corte {:.0} por cento",
+                100.0 * (1.0 - depois_tri as f64 / antes_tri.max(1) as f64)
+            ),
+        )?;
+    }
+
     // Cidade do Marduk: leitor OBJ e MTL validado sobre fixture
     // sintetica declarada, materiais mapeados para textura da
     // Ishtar por nome, transposicao para o centro do mundo,

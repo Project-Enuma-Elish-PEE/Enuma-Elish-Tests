@@ -570,6 +570,28 @@ pub struct Servidor {
     pub relogio_velocidade: f64,
     pub relogio_pausado: bool,
     pub tempo_simulado_s: f64,
+    /// Ultimo valor do slider de hora visto num pedido. A hora
+    /// simulada anda sozinha pelo relogio; o slider so manda
+    /// quando o valor muda, salto manual declarado. Sem isso
+    /// cada pedido do preview resetava a hora para o slider e
+    /// o relogio nunca andava, bug de Mateus em 2026-12-29.
+    pub hora_slider: f32,
+    /// Instante do pedido anterior do preview, para o relogio
+    /// avancar pelo tempo real decorrido entre pedidos, em lote.
+    relogio_ultimo: Option<Instant>,
+    /// Velocidade e pausa vigentes durante o intervalo decorrido:
+    /// mudar a velocidade ou despausar nao aplica a regra nova
+    /// retroativamente ao tempo em que ela nao valia.
+    relogio_velocidade_anterior: f64,
+    relogio_pausado_anterior: bool,
+    /// Ultimo passo manual e ultimo dt atmosferico vistos: passo
+    /// vale uma vez por mudanca de valor, nao a cada pedido
+    /// repetido do timer.
+    passo_anterior_s: f64,
+    dt_atm_anterior_s: f64,
+    /// Ultimo tempo de animacao mandado pela interface: entra
+    /// pelo delta, para nao apagar o tempo que o relogio somou.
+    tempo_animacao_interface: Option<f32>,
     /// dt do tempo atmosferico acumulado e ainda nao aplicado no
     /// nucleo: aplica uma vez por geracao de ceu, nao por quadro.
     tempo_atm_pendente_s: f64,
@@ -676,6 +698,13 @@ impl Servidor {
             relogio_velocidade: 60.0,
             relogio_pausado: false,
             tempo_simulado_s: 0.0,
+            hora_slider: hora,
+            relogio_ultimo: None,
+            relogio_velocidade_anterior: 60.0,
+            relogio_pausado_anterior: false,
+            passo_anterior_s: 0.0,
+            dt_atm_anterior_s: 0.0,
+            tempo_animacao_interface: None,
             tempo_atm_pendente_s: 0.0,
             sombra_cache: HashMap::new(),
             preview_cache: HashMap::new(),
@@ -683,11 +712,13 @@ impl Servidor {
         }
     }
 
-    /// Troca seed, hora e genero sem recarregar o mundo. Seed nova
-    /// refaz so o scatter dela, que e a parte cara medida; hora e
-    /// genero sao so campos. Devolve o tempo do scatter, se houve.
+    /// Troca seed, hora do slider e genero sem recarregar o
+    /// mundo. Seed nova refaz so o scatter dela, que e a parte
+    /// cara medida. A hora recebida e a do slider: so vira salto
+    /// manual quando muda, ver definir_hora_slider. Devolve o
+    /// tempo do scatter, se houve.
     pub fn atualizar(&mut self, semente: i64, hora: f32, genero: GeneroNuvem) -> f64 {
-        self.hora = hora;
+        self.definir_hora_slider(hora);
         self.genero_nuvem = genero;
         if semente == self.semente {
             return 0.0;
@@ -790,6 +821,118 @@ impl Servidor {
         if dt_simulado_s > 0.0 {
             self.aplicar_tempo_simulado(dt_simulado_s);
         }
+    }
+
+    /// Slider de hora num pedido do preview: valor igual ao
+    /// anterior nao mexe na hora simulada, que anda pelo
+    /// relogio. Valor novo e salto manual: hora vai para o
+    /// slider, a fase de rotacao e o t da astronomia acompanham
+    /// o delta e o tempo atmosferico avanca o delta para a
+    /// frente, sem rebobinar cobertura nem vento acumulado em
+    /// salto para tras, declarado.
+    pub fn definir_hora_slider(&mut self, hora_slider: f32) {
+        if (hora_slider - self.hora_slider).abs() <= 1e-4 {
+            return;
+        }
+        let delta_h = (hora_slider - self.hora_slider) as f64;
+        self.hora_slider = hora_slider;
+        self.hora = hora_slider.rem_euclid(24.0);
+        if let Some(astro) = &mut self.astronomia {
+            astro.t_dias += delta_h / 24.0;
+            astro.fase_rotacao_rad = (astro.fase_rotacao_rad
+                + std::f64::consts::TAU * delta_h / astro.dia_horas)
+                .rem_euclid(std::f64::consts::TAU);
+        }
+        if delta_h > 0.0 {
+            self.tempo_simulado_s += delta_h * 3600.0;
+            self.tempo_atm_pendente_s += delta_h * 3600.0;
+        }
+    }
+
+    /// Um pedido do preview com o relogio da interface:
+    /// velocidade, pausa e passo. Avanca pelo tempo real
+    /// decorrido desde o pedido anterior, em lote, com a
+    /// velocidade e a pausa que valiam durante o intervalo.
+    /// Primeiro pedido nao avanca, despausar nao salta o tempo
+    /// pausado e passo so aplica quando o valor muda, uma vez
+    /// por mudanca, nao a cada pedido do timer. Devolve os
+    /// segundos simulados aplicados neste pedido.
+    pub fn relogio_pedido(&mut self, velocidade: f64, pausado: bool, passo_s: f64) -> f64 {
+        let agora = Instant::now();
+        let dt_real = self
+            .relogio_ultimo
+            .map(|u| agora.duration_since(u).as_secs_f64())
+            .unwrap_or(0.0);
+        self.relogio_ultimo = Some(agora);
+        let mut aplicado = 0.0;
+        if !self.relogio_pausado_anterior && dt_real > 0.0 {
+            aplicado = dt_real * self.relogio_velocidade_anterior.max(0.0);
+            self.aplicar_tempo_simulado(aplicado);
+        }
+        self.relogio_velocidade = velocidade;
+        self.relogio_pausado = pausado;
+        self.relogio_velocidade_anterior = velocidade;
+        self.relogio_pausado_anterior = pausado;
+        if (passo_s - self.passo_anterior_s).abs() > 1e-9 {
+            self.passo_anterior_s = passo_s;
+            if passo_s > 0.0 {
+                self.passo_relogio(passo_s);
+                aplicado += passo_s;
+            }
+        }
+        aplicado
+    }
+
+    /// Dt atmosferico manual da interface, uma vez por mudanca
+    /// de valor: acumula para a proxima geracao de ceu aplicar
+    /// em lote, sem repetir a cada pedido do timer.
+    pub fn dt_atm_pedido(&mut self, dt_s: f64) {
+        if (dt_s - self.dt_atm_anterior_s).abs() <= 1e-9 {
+            return;
+        }
+        self.dt_atm_anterior_s = dt_s;
+        if dt_s > 0.0 && self.tempo_atm.is_some() {
+            self.tempo_atm_pendente_s += dt_s;
+        }
+    }
+
+    /// Tempo de animacao da agua vindo da interface: entra pelo
+    /// delta entre pedidos, somando ao que o relogio ja avancou
+    /// em vez de sobrescrever.
+    pub fn tempo_animacao_pedido(&mut self, tempo: f32) {
+        match self.tempo_animacao_interface {
+            None => self.tempo_animacao = tempo,
+            Some(anterior) => {
+                let delta = (tempo - anterior).max(0.0);
+                self.tempo_animacao =
+                    (self.tempo_animacao as f64 + delta as f64).rem_euclid(3600.0) as f32;
+            }
+        }
+        self.tempo_animacao_interface = Some(tempo);
+    }
+
+    /// Aplica o tempo atmosferico pendente ao estado do nucleo
+    /// uma unica vez, em lote, e deixa o pedido de ceu com dt
+    /// zero e sem reiniciar: a chave do cache da Ishtar carrega
+    /// o estado acumulado em balde de 60 s, entao acerto de
+    /// cache nao congela a nuvem nem reaplica o dt. Reinicio
+    /// declarado so quando o preset troca, quem chama marca.
+    fn aplicar_tempo_atm_pendente(&mut self, elev: f32) {
+        let Some(atm) = &mut self.tempo_atm else {
+            self.tempo_atm_pendente_s = 0.0;
+            return;
+        };
+        if !atm.reiniciar && self.tempo_atm_pendente_s <= 0.0 {
+            return;
+        }
+        let pendente = self.tempo_atm_pendente_s;
+        let mut aplicar = *atm;
+        aplicar.dt_sim = pendente;
+        ishtar::definir_tempo_atm(&aplicar, elev as f64);
+        atm.estado_s = if atm.reiniciar { pendente } else { atm.estado_s + pendente };
+        atm.dt_sim = 0.0;
+        atm.reiniciar = false;
+        self.tempo_atm_pendente_s = 0.0;
     }
 
     fn aplicar_tempo_simulado(&mut self, dt_s: f64) {
@@ -1381,13 +1524,7 @@ impl Servidor {
         // Tempo simulado acumulado aplica uma vez aqui: vento
         // acumulado por camada e transicao de cobertura andam o
         // dt inteiro, sem recalcular ceu a cada quadro.
-        if self.tempo_atm_pendente_s > 0.0 {
-            if let Some(atm) = &mut self.tempo_atm {
-                atm.dt_sim = self.tempo_atm_pendente_s;
-                atm.reiniciar = false;
-            }
-            self.tempo_atm_pendente_s = 0.0;
-        }
+        self.aplicar_tempo_atm_pendente(elev);
         pedido.tempo_atm = self.tempo_atm;
         // Vk do observador por sol no centro do mundo, declarado:
         // o feixe crepuscular de cada sol respeita o morro entre
@@ -1430,13 +1567,7 @@ impl Servidor {
         pedido.sol_elev = elev;
         pedido.sol_azim = azim;
         pedido.genero_nuvem = self.genero_nuvem;
-        if self.tempo_atm_pendente_s > 0.0 {
-            if let Some(atm) = &mut self.tempo_atm {
-                atm.dt_sim = self.tempo_atm_pendente_s;
-                atm.reiniciar = false;
-            }
-            self.tempo_atm_pendente_s = 0.0;
-        }
+        self.aplicar_tempo_atm_pendente(elev);
         pedido.tempo_atm = self.tempo_atm;
         pedido.astronomia = self.astronomia;
         pedido.vis_feixe = vis_feixe;
@@ -2030,6 +2161,75 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         servidor.tempo_atm = None;
         servidor.astronomia = None;
         servidor.hora = 10.5;
+    }
+
+    // Relogio no preview, bug de Mateus em 2026-12-29: slider
+    // fixo nao reseta a hora, pedido avanca pelo tempo real,
+    // pausa nao salta, passo repetido nao repete e slider novo
+    // e salto manual. Sequencia igual a do preview-server.
+    {
+        servidor.astronomia = Astronomia::preset("dois-sois");
+        servidor.genero_nuvem = GeneroNuvem::Tempo;
+        servidor.tempo_atm = TempoAtmosferico::preset("convectivo");
+        servidor.hora = 12.0;
+        servidor.hora_slider = 12.0;
+        let ceu0 = servidor.textura_ceu(192, 96)?;
+        let estado0 = servidor.tempo_atm.unwrap().estado_s;
+        let primeiro = servidor.relogio_pedido(86400.0, false, 0.0);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let aplicado = servidor.relogio_pedido(86400.0, false, 0.0);
+        let hora_andando = servidor.hora;
+        servidor.atualizar(semente, 12.0, GeneroNuvem::Tempo);
+        let ceu1 = servidor.textura_ceu(192, 96)?;
+        let estado1 = servidor.tempo_atm.unwrap().estado_s;
+        conferir(
+            primeiro == 0.0 && aplicado > 3600.0
+                && (hora_andando - 12.0).abs() > 0.5
+                && (servidor.hora - hora_andando).abs() < 0.01
+                && ceu1.rgba != ceu0.rgba
+                && estado1 - estado0 > 3600.0,
+            format!(
+                "relogio preview 86400 slider fixo: aplicado {aplicado:.0} s hora {hora_andando:.2} estado atm {estado0:.0} para {estado1:.0} s ceu mudou"
+            ),
+        )?;
+        // Pausa: intervalo pausado nao entra ao despausar e passo
+        // com o mesmo valor nao repete a cada pedido.
+        servidor.relogio_pedido(86400.0, true, 600.0);
+        let hora_passo = servidor.hora;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let repetido = servidor.relogio_pedido(86400.0, true, 600.0);
+        let despausou = servidor.relogio_pedido(86400.0, false, 600.0);
+        conferir(
+            repetido == 0.0 && despausou == 0.0
+                && (servidor.hora - hora_passo).abs() < 0.01,
+            format!(
+                "relogio preview pausa e passo unico: repetido {repetido:.0} s despausar {despausou:.0} s hora {hora_passo:.2}"
+            ),
+        )?;
+        // Slider novo e salto manual e o dt atmosferico manual
+        // vale uma vez por mudanca de valor.
+        servidor.atualizar(semente, 18.0, GeneroNuvem::Tempo);
+        let _ = servidor.textura_ceu(192, 96)?;
+        let estado2 = servidor.tempo_atm.unwrap().estado_s;
+        servidor.dt_atm_pedido(3600.0);
+        servidor.dt_atm_pedido(3600.0);
+        let _ = servidor.textura_ceu(192, 96)?;
+        let estado3 = servidor.tempo_atm.unwrap().estado_s;
+        conferir(
+            (servidor.hora - 18.0).abs() < 0.01
+                && (estado3 - estado2 - 3600.0).abs() < 0.01,
+            format!(
+                "relogio preview salto manual e dt atm unico: hora {:.2} estado {estado2:.0} para {estado3:.0} s",
+                servidor.hora
+            ),
+        )?;
+        servidor.genero_nuvem = GeneroNuvem::Cumulus;
+        servidor.tempo_atm = None;
+        servidor.astronomia = None;
+        servidor.hora = 10.5;
+        servidor.hora_slider = 10.5;
+        servidor.relogio_pausado = false;
+        servidor.relogio_velocidade = 60.0;
     }
 
     // TCP em loopback, servidor e cliente juntos de verdade

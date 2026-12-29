@@ -263,13 +263,27 @@ public final class Eet extends JFrame {
     private final JSpinner passoTempo = spin(0.0, 0.0, 86400.0, 60.0, "0");
     private double tempoAgua = 0.0;
     private volatile boolean rodando;
-    private final Timer aguaTimer = new Timer(180, e -> {
-        if (!animacaoAgua.isSelected() || rodando) return;
+    // Tick do preview: agua animada nas camadas de agua e relogio
+    // do simulador em qualquer camada. O servidor avanca o tempo
+    // simulado pelo tempo real entre pedidos, em lote, entao o
+    // tick so precisa pedir de novo; pedido durante outro vira
+    // pendente e so o ultimo vale, sem travar a janela. Sem isso
+    // a camada ceu nunca pedia de novo e a velocidade 86400 nao
+    // mexia nuvem nem hora, bug de 2026-12-29.
+    private final Timer aguaTimer = new Timer(180, e -> tickPreview());
+
+    private void tickPreview() {
+        if (rodando) return;
         String c = String.valueOf(camada.getSelectedItem());
-        if (!c.equals("agua") && !c.equals("composto") && !c.equals("fluxo")) return;
-        tempoAgua += 0.18 * num(velocidadeTempo).doubleValue();
+        boolean agua = animacaoAgua.isSelected()
+            && (c.equals("agua") || c.equals("composto") || c.equals("fluxo"));
+        boolean relogio = previewProcess != null && previewProcess.isAlive()
+            && !relogioPausado.isSelected()
+            && num(relogioVelocidade).doubleValue() > 0;
+        if (!agua && !relogio) return;
+        if (agua) tempoAgua += 0.18 * num(velocidadeTempo).doubleValue();
         renderizar();
-    });
+    }
 
     // ---- ações e saída ----
     private final JButton play = new JButton("Jogar 3D");
@@ -736,7 +750,7 @@ public final class Eet extends JFrame {
         y = row(p, "", relogioPausado, y);
         y = row(p, "Passo de tempo simulado (s)", passoTempo, y);
         JLabel astroNota = new JLabel("<html>Com preset ativo, a efeméride manda<br>"
-            + "no céu e todos os sóis somam sombra,<br>terreno, água e feixe. Desligada volta<br>a hora do sol. No 3D: P pausa o relógio,<br>colchetes mudam a velocidade, ponto<br>avança 10 min simulados.</html>");
+            + "no céu e todos os sóis somam sombra,<br>terreno, água e feixe. Desligada volta<br>a hora do sol. O relógio anda no preview<br>e a barra de status mostra a hora<br>simulada; o slider de hora é salto manual<br>quando muda. Passo e avançar tempo<br>valem uma vez por mudança de valor.<br>No 3D: P pausa o relógio, colchetes<br>mudam a velocidade, ponto avança<br>10 min simulados.</html>");
         astroNota.setForeground(Color.GRAY);
         y = row(p, "", astroNota, y);
         y = section(p, "Visualização 3D", y);
@@ -1503,7 +1517,8 @@ public final class Eet extends JFrame {
                 while ((linha = r.readLine()) != null) {
                     String l = linha;
                     if (l.startsWith("DONE ")) {
-                        String[] f = l.split(" ", 5);
+                        // DONE id camada ms hora_simulada tempo_simulado_s arquivo
+                        String[] f = l.split(" ", 7);
                         SwingUtilities.invokeLater(() -> previewDone(f));
                     } else if (l.startsWith("ERR ")) {
                         SwingUtilities.invokeLater(() -> {
@@ -1534,7 +1549,22 @@ public final class Eet extends JFrame {
         camadasValidas.add(f[2]);
         refreshLayers();
         if (f[2].equals(String.valueOf(camada.getSelectedItem()))) mostrarCamada();
-        setStatus(" hora " + (hora.getValue() / 10.0) + "h, camada " + camada.getSelectedItem());
+        // Hora simulada vem do servidor no DONE e anda pelo
+        // relogio; o slider e so o salto manual. Servidor antigo
+        // sem os campos cai na hora do slider.
+        String horaSimulada = (hora.getValue() / 10.0) + "h";
+        if (f.length > 5) {
+            try {
+                double h = Double.parseDouble(f[4]);
+                int hh = (int) Math.floor(h);
+                int mm = (int) Math.floor((h - hh) * 60);
+                horaSimulada = String.format(Locale.ROOT, "%02d:%02d", hh, mm)
+                    + " simulada, tempo simulado "
+                    + String.format(Locale.ROOT, "%.0f", Double.parseDouble(f[5])) + " s";
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        setStatus(" hora " + horaSimulada + ", camada " + camada.getSelectedItem());
         String pendente = previewPending;
         previewPending = null;
         if (pendente != null) {
@@ -1788,6 +1818,21 @@ public final class Eet extends JFrame {
         astroDfase.addChangeListener(e -> {
             camadasValidas.removeAll(List.of("iluminacao", "sombra", "agua", "ceu", "composto"));
             liveTimer.restart();
+        });
+        // Relogio: mudar velocidade, pausa ou passo pede um quadro
+        // ja, para o servidor aplicar a regra nova e o passo uma
+        // unica vez por mudanca de valor.
+        relogioVelocidade.addChangeListener(e -> {
+            if (previewProcess != null && previewProcess.isAlive()) renderizar();
+        });
+        relogioPausado.addActionListener(e -> {
+            if (previewProcess != null && previewProcess.isAlive()) renderizar();
+        });
+        passoTempo.addChangeListener(e -> {
+            if (previewProcess != null && previewProcess.isAlive()) renderizar();
+        });
+        dtSim.addChangeListener(e -> {
+            if (previewProcess != null && previewProcess.isAlive()) renderizar();
         });
         worldFile.getDocument().addDocumentListener(new DocumentListener() {
             private void apply() { camadasValidas.clear(); validateTimer.restart(); }

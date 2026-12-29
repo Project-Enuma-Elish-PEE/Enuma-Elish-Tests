@@ -1707,6 +1707,16 @@ struct Jogo {
     servidor: Option<Servidor>,
     ceu_pendente: Option<std::sync::mpsc::Receiver<(Servidor, ishtar::Textura, Vec<SolAtual>)>>,
     tempo_ultimo_ceu_s: f64,
+    /// Tempo real decorrido enquanto o servidor esta na thread
+    /// do ceu: acumula e avanca em lote quando ele volta, para
+    /// o relogio nao congelar durante a regeneracao.
+    dt_real_pendente_s: f64,
+    /// Teclas do relogio apertadas com o servidor na thread do
+    /// ceu: pausa alternada, fator de velocidade e passo em
+    /// segundos simulados, aplicados quando ele volta.
+    relogio_pausa_pendente: bool,
+    relogio_fator_pendente: f64,
+    relogio_passo_pendente_s: f64,
     agua_gpu: Option<AguaIshtar>,
     animacao: bool,
     velocidade_tempo: f32,
@@ -2020,26 +2030,36 @@ impl ApplicationHandler for Jogo {
                                 self.toggle_walk();
                             }
                             if !event.repeat {
-                                if let Some(servidor) = self.servidor.as_mut() {
-                                    match code {
-                                        KeyCode::KeyP => {
+                                // Servidor na thread do ceu nao some
+                                // com a tecla: vira acao pendente e
+                                // aplica quando ele volta.
+                                match code {
+                                    KeyCode::KeyP => {
+                                        if let Some(servidor) = self.servidor.as_mut() {
                                             servidor.relogio_pausado = !servidor.relogio_pausado;
                                             eprintln!("[simulador] relogio {}", if servidor.relogio_pausado { "pausado" } else { "andando" });
+                                        } else {
+                                            self.relogio_pausa_pendente = !self.relogio_pausa_pendente;
                                         }
-                                        KeyCode::BracketRight => {
-                                            servidor.relogio_velocidade = (servidor.relogio_velocidade * 2.0).clamp(1.0, 86400.0);
+                                    }
+                                    KeyCode::BracketRight | KeyCode::BracketLeft => {
+                                        let fator = if code == KeyCode::BracketRight { 2.0 } else { 0.5 };
+                                        if let Some(servidor) = self.servidor.as_mut() {
+                                            servidor.relogio_velocidade = (servidor.relogio_velocidade * fator).clamp(1.0, 86400.0);
                                             eprintln!("[simulador] velocidade do tempo x{:.0}", servidor.relogio_velocidade);
+                                        } else {
+                                            self.relogio_fator_pendente *= fator;
                                         }
-                                        KeyCode::BracketLeft => {
-                                            servidor.relogio_velocidade = (servidor.relogio_velocidade / 2.0).clamp(1.0, 86400.0);
-                                            eprintln!("[simulador] velocidade do tempo x{:.0}", servidor.relogio_velocidade);
-                                        }
-                                        KeyCode::Period => {
+                                    }
+                                    KeyCode::Period => {
+                                        if let Some(servidor) = self.servidor.as_mut() {
                                             servidor.passo_relogio(600.0);
                                             eprintln!("[simulador] passo de 10 min, hora {:.2}", servidor.hora);
+                                        } else {
+                                            self.relogio_passo_pendente_s += 600.0;
                                         }
-                                        _ => {}
                                     }
+                                    _ => {}
                                 }
                             }
                             self.keys.insert(code);
@@ -2170,17 +2190,37 @@ impl ApplicationHandler for Jogo {
                     };
                     // Relogio do simulador: tempo simulado alimenta
                     // hora, astronomia, clima e agua. Ceu regenera
-                    // em segundo plano a cada 600 s simulados e
-                    // troca quando pronto, sem travar o quadro.
+                    // em segundo plano por balde de tempo simulado
+                    // e troca quando pronto, sem travar o quadro.
+                    // Enquanto o servidor esta na thread do ceu, o
+                    // tempo real acumula e avanca em lote na volta.
+                    self.dt_real_pendente_s += dt as f64;
                     if let Some(servidor) = self.servidor.as_mut() {
-                        servidor.avancar_relogio(dt as f64);
+                        servidor.avancar_relogio(self.dt_real_pendente_s);
+                        self.dt_real_pendente_s = 0.0;
                         self.tempo_agua = servidor.tempo_animacao;
-                    } else if self.animacao {
+                    } else if self.ceu_pendente.is_none() && self.animacao {
                         self.tempo_agua += dt * self.velocidade_tempo;
                     }
                     if let Some(rx) = self.ceu_pendente.as_ref() {
-                        if let Ok((servidor, ceu, sois)) = rx.try_recv() {
+                        if let Ok((mut servidor, ceu, sois)) = rx.try_recv() {
                             self.tempo_ultimo_ceu_s = servidor.tempo_simulado_s;
+                            if self.relogio_pausa_pendente {
+                                servidor.relogio_pausado = !servidor.relogio_pausado;
+                                self.relogio_pausa_pendente = false;
+                                eprintln!("[simulador] relogio {}", if servidor.relogio_pausado { "pausado" } else { "andando" });
+                            }
+                            if self.relogio_fator_pendente != 1.0 {
+                                servidor.relogio_velocidade = (servidor.relogio_velocidade
+                                    * self.relogio_fator_pendente).clamp(1.0, 86400.0);
+                                self.relogio_fator_pendente = 1.0;
+                                eprintln!("[simulador] velocidade do tempo x{:.0}", servidor.relogio_velocidade);
+                            }
+                            if self.relogio_passo_pendente_s > 0.0 {
+                                servidor.passo_relogio(self.relogio_passo_pendente_s);
+                                self.relogio_passo_pendente_s = 0.0;
+                                eprintln!("[simulador] passo pendente aplicado, hora {:.2}", servidor.hora);
+                            }
                             self.servidor = Some(servidor);
                             self.sois = sois;
                             if let Some(ceu_gpu) = self.ceu_gpu.as_mut() {
@@ -2191,10 +2231,16 @@ impl ApplicationHandler for Jogo {
                             eprintln!("[simulador] ceu novo trocado, hora {:.2}", self.servidor.as_ref().map(|s| s.hora).unwrap_or(0.0));
                         }
                     }
+                    // Balde do ceu em lote: 600 s simulados no
+                    // minimo, ou meio segundo real de relogio na
+                    // velocidade atual, o maior. A 86400 o ceu
+                    // regenera no maximo a cada meio segundo real
+                    // em segundo plano, nao a cada quadro.
                     let precisa_ceu = self.ceu_pendente.is_none()
                         && self.servidor.as_ref().map(|s| {
                             !s.relogio_pausado
-                                && s.tempo_simulado_s - self.tempo_ultimo_ceu_s >= 600.0
+                                && s.tempo_simulado_s - self.tempo_ultimo_ceu_s
+                                    >= 600.0f64.max(s.relogio_velocidade * 0.5)
                         }).unwrap_or(false);
                     if precisa_ceu {
                         if let Some(mut servidor) = self.servidor.take() {
@@ -2280,6 +2326,10 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         servidor,
         ceu_pendente: None,
         tempo_ultimo_ceu_s: 0.0,
+        dt_real_pendente_s: 0.0,
+        relogio_pausa_pendente: false,
+        relogio_fator_pendente: 1.0,
+        relogio_passo_pendente_s: 0.0,
         quedas: prep.quedas,
         animacao: op.animacao,
         velocidade_tempo: op.velocidade_tempo,

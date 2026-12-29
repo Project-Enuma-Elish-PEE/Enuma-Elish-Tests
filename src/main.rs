@@ -606,9 +606,24 @@ fn main() -> ExitCode {
 /// o scatter e a superficie uma vez e atende pedidos de camada em
 /// resolucao adaptativa pela entrada padrao, um por linha:
 /// `render <id> <camada> <seed> <hora> <genero> <lado> <pasta>`
-/// Responde `DONE <id> <camada> <ms> <arquivo>` ou `ERR <id> <msg>`.
-/// `sair` encerra. E o que tira o preview ao vivo do custo de
-/// processo novo, scatter inteiro e seis camadas a cada mudanca.
+/// mais blocos opcionais de tempo atmosferico, astronomia, editor
+/// de ceu e relogio. Responde
+/// `DONE <id> <camada> <ms> <hora_simulada> <tempo_simulado_s> <arquivo>`
+/// ou `ERR <id> <msg>`. `sair` encerra. E o que tira o preview ao
+/// vivo do custo de processo novo, scatter inteiro e seis camadas
+/// a cada mudanca.
+///
+/// O relogio do simulador mora no servidor e persiste entre
+/// pedidos: cada pedido avanca pelo tempo real decorrido desde o
+/// anterior, em lote, com a velocidade e a pausa que valiam no
+/// intervalo. A hora do pedido e a do slider e so vira salto
+/// manual quando muda. Tempo atmosferico e astronomia tambem
+/// persistem: a interface manda a base a cada pedido, mas base
+/// igual nao recria estado, e base nova preserva o acumulado do
+/// relogio, com reinicio atmosferico declarado so na troca de
+/// preset. Era o bug de 2026-12-29: velocidade 86400, nuvem
+/// parada e 12h o teste inteiro, porque cada pedido resetava
+/// hora, cobertura, vento e efemeride.
 fn preview_server(op: &Opcoes) -> Result<(), String> {
     use std::io::{BufRead, Write};
     let t0 = Instant::now();
@@ -619,6 +634,16 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
         servidor.mundo.n
     );
     std::io::stdout().flush().ok();
+    // Assinaturas da base mandada pela interface e acumulado do
+    // relogio sobre a base da astronomia, para pedido repetido
+    // nao recriar estado nem perder t e fase ja avancados.
+    let mut atm_base: Option<String> = None;
+    let mut atm_preset: Option<String> = None;
+    let mut astro_base: Option<String> = None;
+    let mut astro_base_t_dias = 0.0f64;
+    let mut astro_base_fase = 0.0f64;
+    let mut astro_acumulado_dias = 0.0f64;
+    let mut astro_acumulado_fase = 0.0f64;
     let stdin = std::io::stdin();
     for linha in stdin.lock().lines() {
         let linha = linha.map_err(|e| e.to_string())?;
@@ -635,7 +660,7 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
             continue;
         }
         let id = f[1];
-        let resultado = (|| -> Result<(String, f64), String> {
+        let resultado = (|| -> Result<(String, f64, f32, f64), String> {
             let camada = Camada::de_nome(f[2]).ok_or_else(|| format!("camada {}", f[2]))?;
             let seed: i64 = f[3].parse().map_err(|_| "seed")?;
             let hora: f32 = f[4].parse().map_err(|_| "hora")?;
@@ -643,7 +668,7 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
             let lado: usize = f[6].parse().map_err(|_| "lado")?;
             let pasta = PathBuf::from(f[7]);
             let tempo: f32 = f.get(8).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-            servidor.tempo_animacao = tempo;
+            servidor.tempo_animacao_pedido(tempo);
             // tempo atmosferico opcional: preset temp ur_b ur_m ur_a cape dt
             // astronomia opcional depois: preset dt_dias dfase_rad,
             // com "-" desligando cada um. A interface manda os dois
@@ -661,53 +686,98 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
                     t.ur[1] = num(12, t.ur[1]);
                     t.ur[2] = num(13, t.ur[2]);
                     t.cape = num(14, t.cape);
-                    t.dt_sim = num(15, 0.0);
-                    t.reiniciar = t.dt_sim == 0.0;
-                    servidor.tempo_atm = Some(t);
+                    // Base igual nao recria o estado: cobertura e
+                    // vento acumulado persistem entre pedidos.
+                    // Parametro novo no mesmo preset preserva o
+                    // estado e a cobertura transita para o alvo
+                    // novo; preset novo reinicia, declarado.
+                    let base = format!(
+                        "{preset}|{}|{}|{}|{}|{}",
+                        t.temp_c, t.ur[0], t.ur[1], t.ur[2], t.cape
+                    );
+                    if atm_base.as_deref() != Some(base.as_str()) {
+                        if atm_preset.as_deref() == Some(*preset) {
+                            if let Some(atual) = servidor.tempo_atm {
+                                t.estado_s = atual.estado_s;
+                                t.reiniciar = false;
+                            }
+                        }
+                        servidor.tempo_atm = Some(t);
+                        atm_base = Some(base);
+                        atm_preset = Some(preset.to_string());
+                    }
+                    servidor.dt_atm_pedido(num(15, 0.0));
                 } else {
                     servidor.tempo_atm = None;
+                    atm_base = None;
+                    atm_preset = None;
                 }
             }
             let base_astro = if f.len() > 16 { 16 } else { 10 };
             if let Some(preset) = f.get(base_astro) {
                 if *preset != "-" && *preset != "desligada" {
-                    let mut a = ishtar::Astronomia::preset(preset)
-                        .ok_or_else(|| format!("preset astronomia {preset}"))?;
-                    a.t_dias += num(base_astro + 1, 0.0);
-                    a.fase_rotacao_rad += num(base_astro + 2, 0.0);
-                    // Editor de ceu depois do bloco astronomia:
-                    // sois luas galaxia nebulosa estrelas luar
-                    // exposicao cor_forte, relogio vel pausado passo.
-                    if f.len() > base_astro + 3 {
-                        a = a.com_quantidades(
-                            num(base_astro + 3, a.n_sois as f64) as usize,
-                            num(base_astro + 4, a.n_luas as f64) as usize,
-                        );
-                        a.ganho_galaxia = num(base_astro + 5, a.ganho_galaxia);
-                        a.ganho_nebulosa = num(base_astro + 6, a.ganho_nebulosa);
-                        a.ganho_estrelas = num(base_astro + 7, a.ganho_estrelas);
-                        a.ganho_luar = num(base_astro + 8, a.ganho_luar);
-                        a.exposicao = num(base_astro + 9, a.exposicao);
-                        a.cor_forte = num(base_astro + 10, a.cor_forte);
-                        a.validar_editor();
+                    // Base igual nao recria a efemeride: t e fase
+                    // acumulados pelo relogio persistem. Base nova
+                    // reaplica o acumulado sobre ela, para trocar
+                    // preset ou editor sem voltar o ceu ao inicio.
+                    let base = f[base_astro..(base_astro + 11).min(f.len())].join("|");
+                    if astro_base.as_deref() != Some(base.as_str()) {
+                        let mut a = ishtar::Astronomia::preset(preset)
+                            .ok_or_else(|| format!("preset astronomia {preset}"))?;
+                        a.t_dias += num(base_astro + 1, 0.0);
+                        a.fase_rotacao_rad += num(base_astro + 2, 0.0);
+                        // Editor de ceu depois do bloco astronomia:
+                        // sois luas galaxia nebulosa estrelas luar
+                        // exposicao cor_forte, relogio vel pausado passo.
+                        if f.len() > base_astro + 3 {
+                            a = a.com_quantidades(
+                                num(base_astro + 3, a.n_sois as f64) as usize,
+                                num(base_astro + 4, a.n_luas as f64) as usize,
+                            );
+                            a.ganho_galaxia = num(base_astro + 5, a.ganho_galaxia);
+                            a.ganho_nebulosa = num(base_astro + 6, a.ganho_nebulosa);
+                            a.ganho_estrelas = num(base_astro + 7, a.ganho_estrelas);
+                            a.ganho_luar = num(base_astro + 8, a.ganho_luar);
+                            a.exposicao = num(base_astro + 9, a.exposicao);
+                            a.cor_forte = num(base_astro + 10, a.cor_forte);
+                            a.validar_editor();
+                        }
+                        astro_base_t_dias = a.t_dias;
+                        astro_base_fase = a.fase_rotacao_rad;
+                        a.t_dias += astro_acumulado_dias;
+                        a.fase_rotacao_rad = (a.fase_rotacao_rad + astro_acumulado_fase)
+                            .rem_euclid(std::f64::consts::TAU);
+                        servidor.astronomia = Some(a);
+                        astro_base = Some(base);
                     }
-                    servidor.astronomia = Some(a);
                 } else {
                     servidor.astronomia = None;
+                    astro_base = None;
                 }
             }
+            // Relogio antes do slider: o pedido avanca pelo tempo
+            // real decorrido e o passo vale uma vez por mudanca;
+            // slider com valor novo depois e salto manual e vence.
+            // Cliente antigo sem bloco de relogio avanca com a
+            // velocidade e a pausa ja vigentes no servidor.
+            let (velocidade, pausado, passo) = if f.len() > base_astro + 11 {
+                (
+                    num(base_astro + 11, 60.0),
+                    num(base_astro + 12, 0.0) > 0.5,
+                    num(base_astro + 13, 0.0),
+                )
+            } else {
+                (servidor.relogio_velocidade, servidor.relogio_pausado, 0.0)
+            };
+            servidor.relogio_pedido(velocidade, pausado, passo);
             let t = Instant::now();
             let t_scatter = servidor.atualizar(seed, hora, genero);
             if t_scatter > 0.0 {
                 println!("tempo scatter seed nova {t_scatter:.1} ms");
             }
-            if f.len() > base_astro + 11 {
-                servidor.relogio_velocidade = num(base_astro + 11, 60.0);
-                servidor.relogio_pausado = num(base_astro + 12, 0.0) > 0.5;
-                let passo = num(base_astro + 13, 0.0);
-                if passo > 0.0 {
-                    servidor.passo_relogio(passo);
-                }
+            if let Some(a) = servidor.astronomia {
+                astro_acumulado_dias = a.t_dias - astro_base_t_dias;
+                astro_acumulado_fase = a.fase_rotacao_rad - astro_base_fase;
             }
             let n = servidor.mundo.n;
             let textura = if n > 1024 {
@@ -720,10 +790,18 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
             std::fs::create_dir_all(&pasta).map_err(|e| e.to_string())?;
             let caminho = pasta.join(format!("{}.png", camada.nome()));
             ishtar::escrever_png(&textura, &caminho).map_err(|e| e.to_string())?;
-            Ok((caminho.display().to_string(), t.elapsed().as_secs_f64() * 1000.0))
+            Ok((
+                caminho.display().to_string(),
+                t.elapsed().as_secs_f64() * 1000.0,
+                servidor.hora,
+                servidor.tempo_simulado_s,
+            ))
         })();
         match resultado {
-            Ok((caminho, ms)) => println!("DONE {id} {} {ms:.1} {caminho}", f[2]),
+            Ok((caminho, ms, hora_simulada, tempo_simulado)) => println!(
+                "DONE {id} {} {ms:.1} {hora_simulada:.4} {tempo_simulado:.1} {caminho}",
+                f[2]
+            ),
             Err(e) => println!("ERR {id} {e}"),
         }
         std::io::stdout().flush().ok();

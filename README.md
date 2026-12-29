@@ -742,6 +742,67 @@ Roda com `java -cp java/out Eet --teste-progresso`. Interface
 compilada com JDK 21 nesta VM; janela nao aberta aqui, sem
 display, prova visual e na maquina de Mateus.
 
+## Relogio do simulador no preview 0.12.2
+
+Bug relatado por Mateus em 2026-12-29: velocidade do tempo em
+86400 no relogio do simulador, as nuvens nao mexeram e ficou
+12h o teste inteiro. Reproduzido headless com pedidos reais ao
+preview-server, slider fixo em 12,0, tempo convectivo e
+astronomia dois-sois, 1 s real entre pedidos: quatro ceus com
+o mesmo hash e DONE em 3,6 ms de cache, composto idem. Causa:
+cada pedido chamava atualizar com a hora do slider, resetando
+a hora simulada, e nunca avancava pelo tempo real decorrido;
+o tempo atmosferico era recriado a cada pedido com reiniciar
+quando o dt manual era zero, zerando cobertura e vento
+acumulado; a astronomia era recriada a cada pedido, perdendo
+t e fase acumulados; e o timer da interface so pedia de novo
+nas camadas de agua, entao a camada ceu nem recebia pedido
+continuo.
+
+Correcao: o relogio mora no servidor e persiste entre pedidos.
+Cada pedido avanca pelo tempo real desde o anterior, em lote,
+com a velocidade e a pausa que valiam no intervalo, entao
+despausar nao salta o tempo pausado e mudar a velocidade nao
+vale retroativamente. A hora do pedido e a do slider e so vira
+salto manual quando o valor muda, com fase e t da astronomia
+acompanhando o delta e tempo atmosferico avancando o delta
+para a frente, sem rebobinar em salto para tras. Passo manual
+e dt atmosferico manual valem uma vez por mudanca de valor,
+nao a cada pedido repetido do timer; para repetir, mude o
+valor. Base de tempo atmosferico e de astronomia igual a do
+pedido anterior nao recria estado; parametro novo no mesmo
+preset preserva cobertura e vento, preset novo reinicia o
+tempo atmosferico, declarado, e base nova de astronomia
+reaplica o acumulado do relogio. O tempo atmosferico pendente
+aplica uma unica vez na geracao de ceu e o pedido segue com dt
+zero, com o estado acumulado na chave de cache da Ishtar em
+balde de 60 s simulados, sol em balde de 0,25 grau e teto de
+128 texturas no mecanismo. O timer da interface pede preview
+em qualquer camada com o relogio andando, pedido durante outro
+vira pendente e so o ultimo vale, sem travar a janela. O DONE
+passou a levar hora simulada e tempo simulado, e a barra de
+status mostra a hora simulada andando, nao o slider fixo. No
+3D, o tempo real enquanto o ceu regenera em segundo plano
+acumula e avanca em lote na volta, teclas do relogio nesse
+intervalo viram acao pendente e o balde de regeneracao do ceu
+e 600 s simulados ou meio segundo real de relogio, o maior.
+
+Verificacao headless com a mesma sequencia da reproducao:
+ceu as 12,00, depois 4,43, 6,34 e 22,76 com hashes distintos e
+tempo simulado 0, 231943, 584422 e 729947 s; composto andando
+e escurecendo; pausa com passo de 600 s repetido tres vezes
+aplicando uma so, hash e hora parados nos pedidos seguintes;
+slider manual para 18,0 valendo na hora e ficando; sem
+astronomia a 3600, hora 18,00 para 19,27 e 19,97. Amostras de
+ceu e composto olhadas em tempos diferentes, nuvem deslocada,
+noite com estrelas e galaxia, composto escurecendo. Smoke do
+EET e da Ishtar e compilacao Java na verificacao da entrega.
+Janela nao aberta aqui, sem display; o tempo de geracao do
+ceu com tempo atmosferico e dois sois variou de 0,2 a 3,1 s
+por pedido nesta VM, assincrono na interface, entao a 86400 o
+quadro pula horas ou dias simulados entre pedidos, que e a
+velocidade pedida, sem travar a janela.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

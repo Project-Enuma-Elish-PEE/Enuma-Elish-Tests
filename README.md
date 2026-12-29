@@ -519,6 +519,48 @@ goticulas, geometria em 0,6 ms. Amostras em `amostras/agua-toda/`.
 Janela e quadro 3D nao verificados aqui, sem display nem GPU,
 WGSL validado com naga e Java compilado com JDK 27.
 
+## Nuvem no pe da queda 0.8.0
+
+Correcao de Mateus: particula de caida e no final da queda, na
+area mais baixa, e deve parecer nuvem. Distribuicao nova das
+instancias: cerca de 78% nuvem no pe, 12% respingo curto e 10%
+gota em voo discreta, lamina com alfa menor. A nuvem nasce no
+impacto com nascimento proporcional a raiz da vazao, sobe
+devagar com arrasto forte, expande de 0,75 a 2,25 vezes o raio,
+deriva com fase por semente e dissolve com envelope senoidal.
+Vida de 1,8 a 4,7 s, raio inicial de cerca de 0,17 a 1,45 m
+escalado pela vazao, alfa baixo por instancia para a soma de
+muitas massas virar nuvem sem bolinha legivel.
+
+Entropia maior e gradificacao menor: cada atributo sai de um
+fluxo hash deterministico independente, posicao soma tres
+uniformes, quad gira por semente e tempo lento, fragmento
+corroi a gaussiana com ruido em tres escalas e fase por
+semente. Sem eixo comum, sem padrao repetido visivel.
+
+Ondulacoes intocadas: sequencia da camada `agua` regenerada
+com hash identico a de `amostras/agua-toda/`, diferenca media
+de 2,97 por canal entre quadros de 0,5 s, como antes.
+
+Entropia das ondas, receita dos especialistas anonimos sem
+quebrar a ondulacao aprovada: 64 ondas com lambda de 0,5 a 40 m
+sorteado em escala logaritmica, amplitude de Pierson-Moskowitz
+com U = 5 m/s, direcao espalhada em torno do vento aceita por
+cos^8(dtheta/2), fase uniforme, tudo sorteado uma vez com
+semente fixa e tabela no shader. Variancia da tabela
+0,017612 m2 contra integral do espectro 0,017772 m2, Hs de
+0,53 m em mar aberto, escala do mundo em metros. No desenho a
+amplitude e escalada para o RMS aprovado antes, variedade sem
+aumentar altura. Distorcao de dominio com fbm quebra o
+alinhamento das cristas, rajada modula onda curta em areas
+lisas e crespas andando com metade do vento, fade de
+horizonte por tamanho de pixel evita listrado ao longe e
+Qi = 0,7/(ki Ai 64) mantem soma Qi ki Ai = 0,7, abaixo de 1.
+Onda curta tambem entra na normal por fragmento. Custo: 64
+iteracoes por vertice de agua e 26 por fragmento, so GPU, sem
+passo de CPU. Quadro 3D nao verificado aqui, sem GPU, WGSL
+validado com naga.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

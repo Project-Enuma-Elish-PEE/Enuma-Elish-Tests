@@ -1400,14 +1400,27 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         let t = Instant::now();
         let (lamina, goticulas, bordas) =
             crate::render3d::geometria_quedas(&servidor.quedas, crate::render3d::TETO_GOTICULAS);
+        // Particula de caida e nuvem no pe: maioria grande, com
+        // origem na area mais baixa, vida longa. Gota em voo e
+        // minoria com origem no topo.
+        let nuvem = goticulas.iter().filter(|g| g[8] >= 0.2).count();
+        let nuvem_no_pe = goticulas.iter()
+            .filter(|g| g[8] >= 0.2 && g[1] - g[9] < 3.0 && g[7] > 1.5)
+            .count();
+        let em_voo = goticulas.iter().filter(|g| g[1] - g[9] > 3.0).count();
+        let frac_nuvem = nuvem as f64 / goticulas.len().max(1) as f64;
         conferir(
             goticulas.len() <= crate::render3d::TETO_GOTICULAS
-                && (servidor.quedas.is_empty() || (!lamina.is_empty() && bordas > 0)),
+                && (servidor.quedas.is_empty() || (!lamina.is_empty() && bordas > 0))
+                && (goticulas.is_empty()
+                    || (frac_nuvem > 0.65 && nuvem_no_pe == nuvem
+                        && (em_voo as f64) < 0.2 * goticulas.len() as f64)),
             format!(
-                "queda com lamina e goticulas: {} bordas agrupadas, {} goticulas de teto {}, geometria {:.1} ms",
+                "queda com nuvem no pe: {} bordas, {} particulas, nuvem {:.1}% no pe, em voo {}, geometria {:.1} ms",
                 bordas,
                 goticulas.len(),
-                crate::render3d::TETO_GOTICULAS,
+                frac_nuvem * 100.0,
+                em_voo,
                 t.elapsed().as_secs_f64() * 1000.0
             ),
         )?;

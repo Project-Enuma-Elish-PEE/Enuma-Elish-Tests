@@ -1,5 +1,6 @@
-// Queda dagua da Ishtar no 3D do EET: lamina com listras de espuma
-// descendo e goticulas balisticas por instancia. Deteccao da borda,
+// Queda dagua da Ishtar no 3D do EET: lamina discreta descendo e
+// particulas concentradas no pe, nuvem de respingo e nevoa
+// subindo e expandindo, com gota em voo em minoria. Deteccao da borda,
 // vazao e equacao da goticula vem do nucleo Fortran da Ishtar:
 // p = p0 + v0 t + (0, -g/2, 0) t^2, g = 9,81, morte no impacto
 // com o nivel de jusante. Nascimento proporcional a vazao e teto
@@ -83,7 +84,7 @@ fn fs_lamina(i: LaminaOut) -> @location(0) vec4<f32> {
   let fog = 1.0 - exp(-pow(dcam * cam.params.x, 1.7));
   col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.94));
   let alpha = borda * topo * lod
-    * clamp(0.16 + i.dados.x * 0.34 + espuma * 0.38 + pe * 0.28, 0.0, 0.88);
+    * clamp(0.10 + i.dados.x * 0.24 + espuma * 0.28 + pe * 0.20, 0.0, 0.72);
   return vec4<f32>(col, alpha);
 }
 
@@ -99,51 +100,83 @@ struct GoticulaOut {
   @location(0) uv: vec2<f32>,
   @location(1) alpha: f32,
   @location(2) dcam: f32,
+  @location(3) semente: f32,
+  @location(4) nuvem: f32,
 };
 
 @vertex
 fn vs_goticula(@builtin(vertex_index) vi: u32, i: GoticulaIn) -> GoticulaOut {
   var o: GoticulaOut;
   let vida = max(i.misc.y, 0.05);
-  let idade = fract(cam.eye.w / vida + i.misc.x) * vida;
-  // Arrasto do ar: dv/dt = g - (v - v_ar)/tau, solucao fechada.
-  // Gota pequena tem tau curto e vira nevoa levada pelo ar, gota
-  // grande cai quase balistica. Tau cresce com o tamanho.
-  let tau = clamp(i.misc.z * 9.0, 0.22, 1.4);
+  let frac_idade = fract(cam.eye.w / vida + i.misc.x);
+  let idade = frac_idade * vida;
+  // Papel pelo tamanho: instancia grande e nuvem do pe, pequena
+  // e gota ou respingo. A nuvem nasce no impacto, sobe devagar
+  // com arrasto forte, expande e dissolve, sem gravidade
+  // puxando de volta, porque e nevoa e nao agua em voo.
+  let nuvem = step(0.2, i.misc.z);
+  let tau = mix(clamp(i.misc.z * 9.0, 0.22, 1.4), 1.6 + i.misc.x * 1.8, nuvem);
   let e = exp(-idade / tau);
   let k = tau * (1.0 - e);
   var pos = i.origem + i.vel * k;
-  pos.y += -9.81 * tau * idade + 9.81 * tau * k;
-  pos.x += 0.35 * (idade - k);
-  pos.z += 0.15 * (idade - k);
+  pos.y += mix(-9.81 * tau * idade + 9.81 * tau * k,
+               i.vel.y * (idade - k) * 0.35, nuvem);
+  pos.x += mix(0.35, 0.55, nuvem) * (idade - k);
+  pos.z += mix(0.15, 0.30, nuvem) * (idade - k);
+  // Deriva lenta e irregular da nuvem, fase por semente, para a
+  // massa nao subir como bloco nem repetir o mesmo desenho.
+  pos.x += nuvem * sin(idade * (0.35 + i.misc.x * 0.5) + i.misc.x * 39.0) * 0.22 * frac_idade;
+  pos.z += nuvem * cos(idade * (0.30 + i.misc.x * 0.45) + i.misc.x * 57.0) * 0.22 * frac_idade;
   let dcam = distance(pos, cam.eye.xyz);
-  // Morte no impacto e LOD: fora da vida util ou longe demais, o
-  // quad colapsa e nao custa fragmento.
   let viva = step(i.misc.w - 0.05, pos.y) * cam.sun.w;
   let lod = 1.0 - smoothstep(1800.0, 3000.0, dcam);
-  let escala = i.misc.z * viva * lod * clamp(220.0 / max(dcam, 1.0), 0.35, 1.6);
+  // Nuvem expande ao longo da vida e nasce ja grande, para as
+  // instancias se fundirem. Gota mantem tamanho.
+  let expansao = mix(1.0, 0.75 + 1.5 * frac_idade, nuvem);
+  let escala = i.misc.z * expansao * viva * lod * clamp(220.0 / max(dcam, 1.0), 0.35, 1.6);
   var canto = vec2<f32>(-1.0, -1.0);
   if (vi == 1u || vi == 3u) { canto.x = 1.0; }
   if (vi >= 2u && vi <= 4u) { canto.y = 1.0; }
   if (vi == 5u) { canto = vec2<f32>(1.0, -1.0); }
-  let mundo = pos + (cam.right.xyz * canto.x + cam.up.xyz * canto.y) * escala;
+  // Rotacao do quad por semente e tempo lento: sem eixo comum,
+  // sem grade de quads alinhados.
+  let ang = i.misc.x * 6.2831 + cam.eye.w * mix(0.0, 0.05 + i.misc.x * 0.08, nuvem);
+  let ca = cos(ang);
+  let sa = sin(ang);
+  let girado = vec2<f32>(canto.x * ca - canto.y * sa, canto.x * sa + canto.y * ca);
+  let mundo = pos + (cam.right.xyz * girado.x + cam.up.xyz * girado.y) * escala;
   o.clip = cam.view_proj * vec4<f32>(mundo, 1.0);
   o.uv = canto;
-  // Espuma e nevoa somem com exp(-idade/tau_f), nascimento suave.
-  o.alpha = viva * lod * smoothstep(0.0, 0.08, idade / vida)
-    * exp(-idade / max(vida * 0.9, 0.2));
+  // Envelope da nuvem: nasce, cresce e dissolve em seno, alfa
+  // baixo por instancia para somar em massa. Gota decai com
+  // exp(-idade/tau_f) como antes. Opacidade varia por semente.
+  let envelope = mix(exp(-idade / max(vida * 0.9, 0.2)),
+                     pow(sin(3.14159 * frac_idade), 1.35), nuvem);
+  o.alpha = viva * lod * smoothstep(0.0, 0.08, frac_idade) * envelope
+    * mix(1.0, 0.35 + 0.65 * fract(i.misc.x * 7.31), nuvem);
   o.dcam = dcam;
+  o.semente = i.misc.x;
+  o.nuvem = nuvem;
   return o;
 }
 
 @fragment
 fn fs_goticula(i: GoticulaOut) -> @location(0) vec4<f32> {
-  // Gotícula macia: queda gaussiana de alfa, sem disco duro, sem
-  // borda de SVG. Centro um pouco mais claro, como agua com luz.
+  // Massa irregular, nao circulo: ruido em tres escalas com fase
+  // por semente corroi a gaussiana, entao nenhuma instancia le
+  // como bolinha nem repete o desenho da vizinha.
+  let fase = vec2<f32>(i.semente * 173.0, i.semente * 291.0);
+  let n1 = ruido_q(i.uv * 1.7 + fase);
+  let n2 = ruido_q(i.uv * 3.9 - fase * 0.37);
+  let n3 = ruido_q(i.uv * 8.3 + fase * 0.11);
+  let textura = 0.45 + 0.55 * (n1 * 0.5 + n2 * 0.32 + n3 * 0.18);
   let r2 = dot(i.uv, i.uv);
-  let macia = exp(-r2 * 3.2);
-  var col = mix(vec3<f32>(0.62, 0.78, 0.92), vec3<f32>(0.96, 0.99, 1.0), macia);
+  let macia = exp(-r2 * mix(3.2, 1.55, i.nuvem)) * mix(1.0, textura, i.nuvem);
+  var col = mix(vec3<f32>(0.62, 0.78, 0.92), vec3<f32>(0.96, 0.99, 1.0), clamp(macia, 0.0, 1.0));
+  col = mix(col, vec3<f32>(0.90, 0.95, 1.0), i.nuvem * 0.55);
   let fog = 1.0 - exp(-pow(i.dcam * cam.params.x, 1.7));
   col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.94));
-  return vec4<f32>(col, i.alpha * 0.42 * macia);
+  // Alfa por instancia baixo na nuvem: o espetaculo e a soma de
+  // muitas massas sobrepostas no pe, nao uma particula sozinha.
+  return vec4<f32>(col, i.alpha * mix(0.42, 0.16, i.nuvem) * macia);
 }

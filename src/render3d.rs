@@ -511,36 +511,73 @@ pub fn geometria_quedas(
             .min(teto_goticulas.saturating_sub(goticulas.len()));
         let (px, pz) = (-q.dir_z, q.dir_x);
         let vida_queda = ((2.0 * q.altura.max(0.5) / 9.81).sqrt() * 1.15).clamp(0.35, 3.0);
+        // Entropia sem gradificacao: cada atributo sai de um fluxo
+        // hash independente e a posicao soma tres uniformes, o que
+        // concentra no centro sem alinhar em grade nem repetir
+        // padrao entre quedas vizinhas.
+        let fluxo = |k: usize, sal: u64| {
+            hash01((qi as u64 + 1) * 2_654_435_761 + k as u64 * 40_503 + sal * 97_409)
+        };
+        let gauss = |k: usize, sal: u64| {
+            (fluxo(k, sal) + fluxo(k, sal + 1) + fluxo(k, sal + 2) - 1.5) / 1.5
+        };
         for k in 0..conta {
-            let semente = hash01((qi as u64 + 1) * 1_000_003 + k as u64 * 97);
-            let lateral = (hash01(k as u64 * 131 + qi as u64) - 0.5) * q.largura;
-            if semente > 0.82 {
-                // respingo no pe: nasce no impacto e sobe pouco,
-                // espuma viva onde a lamina bate
+            let semente = fluxo(k, 1);
+            let papel = fluxo(k, 7);
+            if papel < 0.78 {
+                // Nuvem no pe, area mais baixa: nasce no impacto,
+                // sobe devagar, expande e dissolve. Tamanho grande
+                // e alfa baixo no shader fazem as instancias se
+                // fundirem numa nuvem so, sem bolinha legivel.
+                // Vida longa e variada, decaimento pelo envelope
+                // senoidal do shader.
+                let lateral = gauss(k, 11) * q.largura * 0.85;
+                let avanco = q.largura * (0.18 + 0.55 * fluxo(k, 17).powf(1.6));
+                let raio = (0.30 + 1.15 * fluxo(k, 19).powf(2.2))
+                    * (0.55 + 0.45 * (q.vazao / vazao_max).sqrt());
                 goticulas.push([
-                    q.x + px * lateral + q.dir_x * q.largura * 0.25,
-                    q.fundo + 0.2,
-                    q.z + pz * lateral + q.dir_z * q.largura * 0.25,
-                    q.dir_x * (0.5 + semente) + px * (semente - 0.5),
-                    1.2 + 2.2 * hash01(k as u64 * 17 + 3),
-                    q.dir_z * (0.5 + semente) + pz * (semente - 0.5),
+                    q.x + px * lateral + q.dir_x * avanco,
+                    q.fundo + 0.15 + fluxo(k, 23).powf(2.0) * (0.4 + q.altura * 0.10).min(2.2),
+                    q.z + pz * lateral + q.dir_z * avanco,
+                    q.dir_x * (0.25 + 0.9 * fluxo(k, 29)) + px * gauss(k, 31) * 0.55,
+                    0.35 + 1.15 * fluxo(k, 37).powf(1.7),
+                    q.dir_z * (0.25 + 0.9 * fluxo(k, 41)) + pz * gauss(k, 43) * 0.55,
                     semente,
-                    0.45 + 0.4 * hash01(k as u64 * 29 + 5),
-                    0.05 + 0.09 * hash01(k as u64 * 41 + 7),
+                    1.8 + 2.9 * fluxo(k, 47).powf(1.4),
+                    raio,
+                    q.fundo,
+                ]);
+            } else if papel < 0.90 {
+                // Respingo curto no pe, discreto, entre a nuvem e
+                // a lamina.
+                let lateral = gauss(k, 53) * q.largura * 0.7;
+                goticulas.push([
+                    q.x + px * lateral + q.dir_x * q.largura * (0.15 + 0.4 * fluxo(k, 59)),
+                    q.fundo + 0.15,
+                    q.z + pz * lateral + q.dir_z * q.largura * (0.15 + 0.4 * fluxo(k, 61)),
+                    q.dir_x * (0.4 + fluxo(k, 67)) + px * gauss(k, 71) * 0.8,
+                    0.9 + 2.0 * fluxo(k, 73).powf(1.5),
+                    q.dir_z * (0.4 + fluxo(k, 79)) + pz * gauss(k, 83) * 0.8,
+                    semente,
+                    0.4 + 0.55 * fluxo(k, 89),
+                    0.04 + 0.07 * fluxo(k, 97),
                     q.fundo,
                 ]);
             } else {
+                // Gota em voo, minoria discreta: a lamina ja conta
+                // a queda, quem aparece e a nuvem no pe.
+                let lateral = gauss(k, 101) * q.largura * 0.55;
                 let vel = q.velocidade.clamp(0.3, 4.0);
                 goticulas.push([
                     q.x + px * lateral,
                     q.topo + 0.05,
                     q.z + pz * lateral,
-                    q.dir_x * vel + px * (semente - 0.5) * 0.6,
-                    0.25 * hash01(k as u64 * 53 + 11),
-                    q.dir_z * vel + pz * (semente - 0.5) * 0.6,
+                    q.dir_x * vel + px * gauss(k, 103) * 0.4,
+                    0.2 * fluxo(k, 107),
+                    q.dir_z * vel + pz * gauss(k, 109) * 0.4,
                     semente,
-                    vida_queda,
-                    0.035 + 0.075 * hash01(k as u64 * 67 + 13),
+                    vida_queda * (0.85 + 0.3 * fluxo(k, 113)),
+                    0.025 + 0.05 * fluxo(k, 127),
                     q.fundo,
                 ]);
             }

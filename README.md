@@ -879,11 +879,8 @@ por coordenadas do mundo, grama, terra, areia, pedra, rocha
 e neve com mistura suave e LOD de longe. Arvore no mapa 2D e
 copa texturizada com tronco curto. No 3D a cor do terreno por
 vertice ja vem texturizada da Ishtar e o shader de terreno da
-Haruna soma o ruido dela. Limite declarado: prop de arvore no
-3D segue modelo e cor plana do render dela, sem gancho de
-textura externa exposto ao EET. Copa, tronco e folha da
-Ishtar estao prontos em `ishtar material` para o ponto de
-ligacao que ela abrir, proposta registrada sem tocar o Enki.
+Haruna soma o ruido dela. Arvore no 3D ganhou passe proprio na 0.14.0, ver secao
+seguinte, sem tocar o Enki.
 
 Nucleos: interface com combo editavel em Desempenho, `1/8`,
 `1/4`, `1/2`, `3/4`, `todos` ou numero absoluto, persistido em
@@ -914,6 +911,46 @@ nem sempre ganha nesta VM compartilhada, contencao medida e
 declarada, nao promessa de escala. Quadro 3D visual nao
 verificado aqui, sem display nem GPU: prova na maquina de
 Mateus, trocar a fracao e jogar.
+
+## Arvore 3D com material, agua integrada e nevoa 0.14.0
+
+Foto de Mateus em 2026-12-29: arvore 3D inteira verde
+chapada, tronco sem textura, onda saindo da agua como lamina
+branca solta e primeiro plano estourando branco. Nevoa estava
+certinha, so um pouco rala.
+
+Arvore: passe proprio instanciado do EET, sem tocar o Enki.
+Scatter, especie, posicao e altura continuam dela; arvore nao
+vai mais para o `set_props` dela. Tronco afunilado com galhos
+e casca da Ishtar com normal, copa em aglomerados de icosaedro
+com material copa e folha em duas escalas, tinta forte por
+especie, outono laranja, pinheiro verde escuro, betula de
+tronco claro, salgueiro pendente, palmeira em leque. Variacao
+por instancia com hash inteiro, LOD perto forma inteira, meio
+tres aglomerados, longe um. Tetos de 12000 troncos e 26000
+aglomerados por janela, mais perto primeiro, geracao de
+instancias medida em 1,2 ms no smoke. Sombra do terreno
+amostrada do mapa da Ishtar, luz somada por sol e vento leve
+na copa.
+
+Agua: onda integrada a superficie, altura limitada pela
+profundidade local, deslocamento horizontal curto, margem
+rasa sem levantar folha. Espuma dentro da superficie e
+sumindo com a distancia, transparencia por profundidade,
+angulo e distancia, brilho com teto e ombro de exposicao
+para o primeiro plano nao estourar branco. Lamina de queda
+com alfa baixo e borda comida pelo ruido, dissolvendo na
+nuvem do pe.
+
+Nevoa: densidade de 0,00016 para 0,00022, um pouco mais
+densa, fase Henyey-Greenstein com g igual a 0,55 e teto de
+cor, acende olhando para o sol sem lavar a cena de branco.
+
+Smoke com 75 checagens passou, WGSL de arvore, agua, queda e
+ceu validado com naga. Quadro visual nao verificado aqui, sem
+display nem GPU nesta VM: prova e a foto de Mateus na maquina
+dele, arvore de perto, margem da agua e vista longe.
+
 
 ## Licenca
 

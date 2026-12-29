@@ -79,12 +79,19 @@ fn fs_lamina(i: LaminaOut) -> @location(0) vec4<f32> {
   let pe = smoothstep(0.62, 1.0, i.uv.y);
   let dcam = distance(i.wp, cam.eye.xyz);
   let lod = 1.0 - smoothstep(2500.0, 4000.0, dcam);
-  var col = mix(vec3<f32>(0.30, 0.52, 0.74), vec3<f32>(0.94, 0.98, 1.0),
-                clamp(espuma * 0.85 + pe * 0.5, 0.0, 1.0));
+  var col = mix(vec3<f32>(0.22, 0.48, 0.76), vec3<f32>(0.88, 0.95, 1.0),
+                clamp(espuma * 0.62 + pe * 0.38, 0.0, 1.0));
   let fog = 1.0 - exp(-pow(dcam * cam.params.x, 1.7));
-  col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.94));
-  let alpha = borda * topo * lod
-    * clamp(0.10 + i.dados.x * 0.24 + espuma * 0.28 + pe * 0.20, 0.0, 0.72);
+  let mu = dot(normalize(cam.sun.xyz), normalize(i.wp - cam.eye.xyz));
+  let g = 0.55;
+  let fase_hg = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * mu, 0.05), 1.5) * 0.055;
+  let cor_nevoa = clamp(vec3<f32>(0.46, 0.60, 0.80)
+    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(1.0));
+  col = mix(col, cor_nevoa, clamp(fog, 0.0, 0.96));
+  // Lamina integrada, nao PNG solto: alfa baixo, borda comida
+  // pelo ruido e pe dissolvendo na nuvem do impacto.
+  let alpha = borda * topo * lod * (1.0 - pe * 0.35)
+    * clamp(0.05 + i.dados.x * 0.15 + espuma * 0.20 + pe * 0.14, 0.0, 0.44);
   return vec4<f32>(col, alpha);
 }
 

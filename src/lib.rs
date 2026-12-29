@@ -2513,6 +2513,86 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         )?;
     }
 
+    // Arvore 3D em passe proprio: Mateus mandou foto em
+    // 2026-12-29 de copa inteira verde chapada e tronco sem
+    // textura no render dela. Instancias saem do scatter dela,
+    // material copa, folha e tronco da Ishtar no shader.
+    {
+        use crate::render3d::{
+            aglomerados_copa, gerar_instancias_arvores, geometria_copa, geometria_tronco,
+            parametros_especie, props_sem_arvores,
+        };
+        let (verts_t, idx_t) = geometria_tronco();
+        let (verts_c, idx_c) = geometria_copa();
+        conferir(
+            idx_t.len() / 3 >= 60 && idx_c.len() / 3 == 80
+                && verts_t.iter().all(|v| v[8] == 0.0)
+                && verts_c.iter().all(|v| v[8] == 1.0),
+            format!(
+                "geometria arvore 3D tronco {} triangulos copa {} triangulos",
+                idx_t.len() / 3,
+                idx_c.len() / 3
+            ),
+        )?;
+        conferir(
+            aglomerados_copa("CommonTree", 0.3, 0).len() == 7
+                && aglomerados_copa("CommonTree", 0.3, 1).len() == 3
+                && aglomerados_copa("CommonTree", 0.3, 2).len() == 1
+                && aglomerados_copa("PineTree", 0.3, 0).len() == 5
+                && aglomerados_copa("PalmTree", 0.3, 0).len() == 6,
+            "copa LOD perto forma inteira, meio tres, longe um aglomerado".to_string(),
+        )?;
+        let outono = parametros_especie("BirchTree_Autumn").0;
+        let pinheiro = parametros_especie("PineTree").0;
+        let betula_tronco = parametros_especie("BirchTree").1;
+        conferir(
+            outono[0] > 0.9 && outono[1] < 0.6 && pinheiro[1] > pinheiro[0] * 4.0
+                && betula_tronco[0] > 0.85,
+            "tinta por especie outono laranja, pinheiro verde escuro, betula tronco claro".to_string(),
+        )?;
+        let props: Vec<enki::render::PropInst> = servidor
+            .props
+            .iter()
+            .map(|q| enki::render::PropInst {
+                species: q.species,
+                pos: [q.x, q.y, q.z],
+                height: enki::terrain::scatter::species_height(q.species) * q.scale,
+                rot: q.rot,
+            })
+            .collect();
+        let centro = [servidor.mundo_enki.world * 0.5, 0.0, servidor.mundo_enki.world * 0.5];
+        let t0 = std::time::Instant::now();
+        let (troncos, copas, consideradas) = gerar_instancias_arvores(&props, centro);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (troncos2, copas2, _) = gerar_instancias_arvores(&props, centro);
+        let sem = props_sem_arvores(&props);
+        conferir(
+            consideradas == servidor.total_arvores()
+                && !troncos.is_empty()
+                && copas.len() >= troncos.len()
+                && troncos.len() <= crate::render3d::TETO_TRONCOS_3D
+                && copas.len() <= crate::render3d::TETO_COPAS_3D
+                && troncos == troncos2
+                && copas == copas2
+                && sem.len() + consideradas == props.len(),
+            format!(
+                "instancias arvore 3D {} arvores, {} troncos, {} aglomerados, geracao {:.1} ms, deterministico, tetos respeitados",
+                consideradas,
+                troncos.len(),
+                copas.len(),
+                ms
+            ),
+        )?;
+        // Variacao por instancia: tinta e semente nao repetem em
+        // bloco, entropia sem gradificacao.
+        let sementes: std::collections::HashSet<u32> =
+            troncos.iter().take(2000).map(|t| (t[6] * 1e6) as u32).collect();
+        conferir(
+            sementes.len() > 1500,
+            format!("variacao por instancia {} sementes distintas em 2000 troncos", sementes.len()),
+        )?;
+    }
+
     linhas.push(format!(
         "smoke inteiro em {:.1} ms, cache da Ishtar com {} acertos",
         inicio.elapsed().as_secs_f64() * 1000.0,

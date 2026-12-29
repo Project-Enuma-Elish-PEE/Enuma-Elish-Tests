@@ -158,7 +158,7 @@ fn vs(i: VIn) -> VOut {
   // visual e limitado pela altura de onda escolhida na interface.
   let hs = 0.0016 * forca * sqrt(500.0 / 9.81);
   let amp_base = clamp(hs * 6.0, 0.02, max(cam.vento.w, 0.02)) * (0.5 + clamp(forca / 12.0, 0.0, 1.2));
-  let margem = smoothstep(0.03, 1.4, i.depth);
+  let margem = smoothstep(0.05, 2.2, i.depth);
   let amp = amp_base * margem;
   let rot = mat2x2<f32>(dir_vento.x, dir_vento.y, -dir_vento.y, dir_vento.x);
   // 64 ondas com tamanhos, direcoes e fases sorteados: variedade
@@ -199,9 +199,13 @@ fn vs(i: VIn) -> VOut {
     dobra += qi * k * a * sn;
   }
   var pos = i.pos;
-  pos.y += altura;
-  pos.x += horiz.x;
-  pos.z += horiz.y;
+  // Onda integrada a superficie, nunca lamina solta: altura
+  // limitada pela profundidade local, deslocamento horizontal
+  // curto e margem rasa sem levantar folha de agua.
+  let teto = min(amp_base * 0.85, i.depth * 0.30 + 0.015);
+  pos.y += clamp(altura, -teto, teto);
+  pos.x += horiz.x * 0.35 * margem;
+  pos.z += horiz.y * 0.35 * margem;
   let soma = vec3<f32>(altura, grad.x / max(1.0 - dobra, 0.3),
                        grad.y / max(1.0 - dobra, 0.3));
   o.clip = cam.view_proj * vec4<f32>(pos, 1.0);
@@ -330,7 +334,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
                 clamp(r.y, 0.0, 1.0));
 
   var col = fres * ceu + (1.0 - fres) * refr
-    + min(brilho_rgb, vec3<f32>(2.0)) * 0.35;
+    + min(brilho_rgb, vec3<f32>(0.8)) * 0.22;
 
   // Espuma irregular: crista da onda, quebra na margem rasa e
   // ruido advectado pelo vento mais escoamento. Sem listra, sem
@@ -342,13 +346,35 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     * smoothstep(0.45, 0.85, n_espuma + i.crista * 0.25);
   let espuma_crista = smoothstep(0.55, 0.95, i.crista + (n_espuma - 0.5) * 0.7)
     * clamp(0.25 + cam.vento.z / 14.0 + vel / 3.0, 0.0, 1.0);
-  let espuma = clamp(quebra_margem * 0.8 + espuma_crista * 0.55, 0.0, 1.0) * 0.55;
-  col = mix(col, vec3<f32>(0.93, 0.97, 1.0), espuma);
+  // Espuma dentro da superficie: some com a distancia, nao vira
+  // folha branca flutuando sobre a camada da agua.
+  let espuma_longe = exp(-dcam / 900.0);
+  let espuma = clamp(quebra_margem * 0.65 + espuma_crista * 0.38, 0.0, 1.0)
+    * 0.42 * (0.25 + 0.75 * espuma_longe);
+  col = mix(col, vec3<f32>(0.90, 0.96, 1.0), espuma);
 
+  // Nevoa um pouco mais densa, Henyey-Greenstein g = 0,55:
+  // olhando para o sol ela acende forte, de costas fica azul.
   let fog = 1.0 - exp(-pow(dcam * cam.params.x, 1.7));
-  col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.94));
-  let edge = smoothstep(0.0, 1.1, i.depth);
-  let alpha = edge * clamp(0.78 + fres * 0.14
-    + clamp(i.depth / 26.0, 0.0, 1.0) * 0.12, 0.0, 0.97);
+  var fase_hg = 0.0;
+  for (var k = 0; k < 4; k++) {
+    if (k >= n_sois) { break; }
+    let mu = dot(normalize(cam.sois[k].xyz), -v);
+    let g = 0.55;
+    fase_hg += cam.sois[k].w * (1.0 - g * g)
+      / pow(max(1.0 + g * g - 2.0 * g * mu, 0.05), 1.5) * 0.055;
+  }
+  let cor_nevoa = clamp(vec3<f32>(0.46, 0.60, 0.80)
+    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(1.0));
+  // Ombro de exposicao da agua: primeiro plano nao estoura
+  // branco, correcao da foto de Mateus em 2026-12-29.
+  col = col / (vec3<f32>(1.0) + col * 0.45) * 1.22;
+  col = mix(col, cor_nevoa, clamp(fog, 0.0, 0.96));
+  // Transparencia por profundidade, angulo e distancia: margem
+  // rasa dissolve no fundo, rasante reflete, longe vira nevoa.
+  let edge = smoothstep(0.0, 1.8, i.depth);
+  let alpha = edge * clamp(0.62 + fres * 0.30
+    + clamp(i.depth / 22.0, 0.0, 1.0) * 0.18, 0.0, 0.97)
+    * (1.0 - fog * 0.35);
   return vec4<f32>(col, alpha);
 }

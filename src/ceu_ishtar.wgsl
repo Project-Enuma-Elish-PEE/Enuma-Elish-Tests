@@ -96,12 +96,12 @@ fn fs(i: VOut) -> FOut {
   let deriva = cam.extra.yz * cam.extra.x * 0.016;
   let forma = fbm(plano * 1.35 - deriva + fbm(plano * 0.7 - deriva * 0.6) * 1.4);
   let acima = smoothstep(-0.03, 0.20, dir.y);
-  let alfa = smoothstep(0.58, 0.92, forma) * 0.20 * acima * cam.extra.w;
-  let veu = mix(vec3<f32>(0.48, 0.64, 0.98), vec3<f32>(1.02, 1.0, 0.98), forma);
+  let alfa = smoothstep(0.58, 0.92, forma) * 0.12 * acima * cam.extra.w;
+  let veu = mix(vec3<f32>(0.42, 0.58, 0.94), vec3<f32>(0.88, 0.90, 0.92), forma);
   col = mix(col, veu, alfa);
   // Nevoa de horizonte leve, cores fortes do panorama intactas.
   let hz = 1.0 - smoothstep(-0.02, 0.22, dir.y);
-  col = mix(col, vec3<f32>(0.62, 0.70, 0.82), hz * cam.params.z);
+  col = mix(col, vec3<f32>(0.50, 0.62, 0.80), hz * cam.params.z);
   var o: FOut;
   o.cor = vec4<f32>(col, 1.0);
   o.profundidade = 1.0;

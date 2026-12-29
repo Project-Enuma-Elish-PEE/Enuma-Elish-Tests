@@ -3,6 +3,9 @@
 #
 #   ./run.sh                      compila e abre a interface do EET
 #   ./run.sh mundo.bin            abre a interface ja com esse mundo
+#   ./run.sh mundo.bin --marduk cidade.obj
+#                                 idem, com a cidade do Marduk no campo
+#                                 dela (--cidade e sinonimo)
 #   ./run.sh --cache pasta        abre listando os .bin dessa pasta
 #   ./run.sh smoke                compila e roda o smoke headless
 #

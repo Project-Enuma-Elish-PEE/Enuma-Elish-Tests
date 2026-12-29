@@ -62,6 +62,7 @@ import java.util.stream.Stream;
  *
  *   javac -d out Eet.java
  *   java -cp out Eet [binario-eet] [mundo.bin] [--cache pasta]
+ *       [--marduk cidade.obj|--cidade cidade.obj]
  *   java -cp out Eet --headless [binario-eet] mundo.bin
  *   java -cp out Eet --listar-mundos pasta-do-cache
  */
@@ -369,14 +370,18 @@ public final class Eet extends JFrame {
         if (aoVivo.isSelected() && !rodando) renderizar();
     });
 
-    private Eet(Path binario, Path mundoBin, Path cache) {
+    private Eet(Path binario, Path mundoBin, Path cache, Path cidadeMarduk) {
         super("Enuma Elish Tests (EET)");
         loadConfig();
         binary.setText(cfg.getProperty("binary", binario.toString()));
         worldFile.setText(mundoBin != null ? mundoBin.toAbsolutePath().toString()
             : cfg.getProperty("worldFile", ""));
         cacheDir.setText(cache != null ? cache.toString() : cfg.getProperty("cacheDir", "cache"));
-        marduk.setText(cfg.getProperty("marduk", ""));
+        // Cidade vinda da linha de comando (--marduk ou --cidade,
+        // o Abrir no EET do Marduk) preenche o campo e persiste
+        // pelo collect() normal ao fechar, igual a escolha a mao.
+        marduk.setText(cidadeMarduk != null ? cidadeMarduk.toString()
+            : cfg.getProperty("marduk", ""));
         seed.setValue(longCfg("seed", 7L));
         hora.setValue((int) Math.round(doubleCfg("hora", 10.5) * 10));
         camada.setSelectedItem(cfg.getProperty("camada", "composto"));
@@ -2283,10 +2288,16 @@ public final class Eet extends JFrame {
         Path binario = Path.of("../target/release/eet");
         Path mundoBin = null;
         Path cache = null;
+        Path cidadeMarduk = null;
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
             if (arg.equals("--headless")) {
                 headless = true;
+            } else if (arg.equals("--marduk") || arg.equals("--cidade")) {
+                // Cidade do Marduk: preenche o campo da interface.
+                // Sem isto o caminho da cidade caia no ramo final
+                // e sobrescrevia o binario do eet.
+                if (i + 1 < args.length) cidadeMarduk = Path.of(args[++i]);
             } else if (arg.equals("--listar-mundos")) {
                 Path pasta = Path.of(args[++i]);
                 List<Path> mundos = listarMundos(pasta, "");
@@ -2336,6 +2347,7 @@ public final class Eet extends JFrame {
         Path b = binario;
         Path m = mundoBin;
         Path c = cache;
-        SwingUtilities.invokeLater(() -> new Eet(b, m, c).setVisible(true));
+        Path cidade = cidadeMarduk;
+        SwingUtilities.invokeLater(() -> new Eet(b, m, c, cidade).setVisible(true));
     }
 }

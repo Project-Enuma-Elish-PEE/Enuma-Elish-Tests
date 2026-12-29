@@ -186,6 +186,9 @@ Um comando so:
 ```
 ./run.sh                      abre a interface, compila so se faltar ou fonte mudou
 ./run.sh mundo.bin            abre a interface ja com esse mundo
+./run.sh mundo.bin --marduk cidade.obj
+                              idem, com a cidade do Marduk no campo dela
+                              (--cidade e sinonimo, persiste no fechar)
 ./run.sh --cache pasta        abre listando os .bin dessa pasta
 ./run.sh smoke                compila e roda o smoke headless
 ```
@@ -1171,3 +1174,39 @@ mundo e caminho local intacto. Quadro 3D visual nao
 verificado aqui, sem GPU nesta VM: prova e a foto de Mateus
 com cidade gerada pelo `--bin` do mundo aberto, assentada no
 terreno, e a generica no spawn.
+
+## Integracao Marduk x EET conferida
+
+Correcao da conferencia de integracao: o Marduk emite
+`mundo_chave` como texto hexadecimal de 16 digitos, seguro em
+JSON acima do i64, e o leitor do manifesto no EET so aceitava
+numero decimal, devolvendo campo ausente e aviso forte falso.
+Agora `u64_manifesto` le texto hex, com ou sem prefixo `0x`, e
+numero decimal de manifesto antigo, sempre exato sem float.
+A fixture sintetica do smoke passou a trazer a chave em hex
+acima do i64 e uma checagem nova trava os dois formatos
+lendo o mesmo u64.
+
+Abrir no EET tambem fechou: a interface Java aceita
+`--marduk caminho` e `--cidade caminho` na linha de comando,
+preenchendo o campo Cidade do Marduk com persistencia normal
+em `eet.properties` ao fechar. Antes o caminho da cidade
+caia no ramo de argumento solto e sobrescrevia o binario do
+eet. O template padrao do Marduk virou
+`./run.sh {mundo} --marduk {cidade}` e o `run.sh` daqui ja
+repassava os argumentos.
+
+Prova ponta a ponta headless, checagem temporaria fora do
+repo usando a biblioteca do EET: fixture do Enki gerada pelo
+binario release do Marduk, grade 513 e lado 4096 m, cidade
+costeira semente 7 gerada com `--bin` nela, centro
+(1352, 536), cota base 20,06 m, 56446 triangulos e LOD1 com
+41562. O pacote carregado no EET declarou
+`coordenadas_mundo_enki` verdadeiro, chave hex do manifesto
+`a291c10b4f6feda1` igual a chave do cabecalho do `.bin`,
+acima do i64, assentamento com deslocamento zero e sem
+aviso. Smoke com 89 checagens passou, `javac` da interface
+passou e o modo headless com `--marduk` e com `--cidade`
+renderizou o preview sem trocar o binario. Quadro 3D visual
+segue nao verificado aqui, sem GPU nesta VM: prova e a foto
+de Mateus abrindo pelo botao do Marduk.

@@ -2854,6 +2854,26 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 m.mar_m
             ),
         )?;
+        // A chave chega do Marduk como texto hex de 16 digitos e
+        // manifesto antigo pode trazer numero decimal: os dois
+        // formatos leem o mesmo u64 acima do i64, sem float.
+        conferir(
+            crate::marduk::u64_manifesto(
+                "{\"mundo_chave\":\"ab54a98ceb1f0ad2\"}",
+                "mundo_chave",
+            ) == Some(12345678901234567890)
+                && crate::marduk::u64_manifesto(
+                    "{\"mundo_chave\":12345678901234567890}",
+                    "mundo_chave",
+                ) == Some(12345678901234567890)
+                && crate::marduk::u64_manifesto(
+                    "{\"mundo_chave\":\"zz\"}",
+                    "mundo_chave",
+                )
+                .is_none(),
+            "mundo_chave em texto hex e em numero decimal le o mesmo u64 acima do i64"
+                .to_string(),
+        )?;
         let (deslocamento, linhas) = crate::render3d::assentamento_cidade(
             &pacote,
             12345678901234567890,

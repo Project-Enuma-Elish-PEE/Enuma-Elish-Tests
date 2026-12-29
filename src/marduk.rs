@@ -278,10 +278,23 @@ fn texto_manifesto(texto: &str, chave: &str) -> Option<String> {
 /// Inteiro sem sinal exato de uma chave do manifesto, para a
 /// chave u64 do mundo: float perderia os digitos finais e a
 /// conferencia contra o mundo carregado viraria aproximacao.
-fn u64_manifesto(texto: &str, chave: &str) -> Option<u64> {
+/// O Marduk emite a chave como texto hexadecimal de 16 digitos,
+/// seguro em JSON acima do i64, e manifesto antigo pode trazer
+/// numero decimal: os dois formatos leem o mesmo u64. Texto
+/// com prefixo `0x` tambem entra, pelo mesmo caminho hex.
+pub(crate) fn u64_manifesto(texto: &str, chave: &str) -> Option<u64> {
     let padrao = format!("\"{chave}\"");
     let inicio = texto.find(&padrao)? + padrao.len();
     let resto = texto[inicio..].trim_start().strip_prefix(':')?.trim_start();
+    if let Some(hex) = resto.strip_prefix('"') {
+        let fim = hex.find('"')?;
+        let hex = &hex[..fim];
+        let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")).unwrap_or(hex);
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(hex, 16).ok();
+    }
     let fim = resto
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(resto.len());
@@ -804,8 +817,9 @@ pub fn fixture_cidade(pasta: &Path) -> Result<PacoteCidade, String> {
 /// provar deteccao e deslocamento zero sem depender do gerador:
 /// centro (4321, 7654), cota base 87,5 m, malha de 20x8x20 m ao
 /// redor do centro, manifesto completo do contrato `--bin`,
-/// chave u64 acima do i64 para provar a leitura exata. Nao e
-/// saida do Marduk, so fixture declarada.
+/// chave u64 acima do i64 em texto hexadecimal de 16 digitos,
+/// o formato que o Marduk emite, para provar a leitura exata.
+/// Nao e saida do Marduk, so fixture declarada.
 pub fn fixture_cidade_mundo(pasta: &Path) -> Result<PacoteCidade, String> {
     std::fs::create_dir_all(pasta).map_err(|e| e.to_string())?;
     std::fs::write(
@@ -832,7 +846,7 @@ pub fn fixture_cidade_mundo(pasta: &Path) -> Result<PacoteCidade, String> {
         pasta.join("manifesto.json"),
         "{\"semente\":7,\"objetos\":2,\"casas\":1,\"vertices\":7,\"triangulos\":3,\"triangulos_lod1\":1,\
          \"coordenadas\":\"mundo_enki\",\"centro_mundo_x\":4321,\"centro_mundo_z\":7654,\"cota_base_m\":87.5,\
-         \"mundo_arquivo\":\"mundo-fixture.bin\",\"mundo_chave\":12345678901234567890,\
+         \"mundo_arquivo\":\"mundo-fixture.bin\",\"mundo_chave\":\"ab54a98ceb1f0ad2\",\
          \"mundo_grade\":8100,\"mundo_m\":12000,\"mar_m\":0}",
     )
     .map_err(|e| e.to_string())?;

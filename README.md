@@ -561,6 +561,26 @@ iteracoes por vertice de agua e 26 por fragmento, so GPU, sem
 passo de CPU. Quadro 3D nao verificado aqui, sem GPU, WGSL
 validado com naga.
 
+## Tempo atmosferico 0.9.0
+
+Ceu pelo tempo da Ishtar 0.8.0 no EET: preset `manual` mantem o
+genero escolhido, `convectivo`, `tempestade`, `frente`, `cirrus`
+e `limpo` juntam os generos candidatos coexistindo, com
+temperatura, umidade baixa, media e alta, CAPE e avanco de tempo
+simulado em segundos nos controles persistidos da interface.
+CLI `--tempo-atm preset` mais `--temp`, `--ur-baixa`, `--ur-media`,
+`--ur-alta`, `--cape` e `--dt-sim`, valendo em render, preview
+persistente, shot3d, jogar3d e visao geral de mundo grande. O
+cache de ceu do 3D subiu para v5 com hash de todos os parametros
+do tempo na chave, preservando o cache da Haruna: panorama
+1024x512 gera uma vez por chave e reaproveita.
+
+Smoke novo cobra tres presets distintos em 192x96 e repeticao
+vindo do cache da Ishtar, com tempo de cada um nas linhas.
+Amostras dos cenarios e antes e depois dos ajustes visuais na
+Ishtar, `amostras/tempo-atm/`. Janela e quadro 3D nao verificados
+aqui, sem display nem GPU; Java compilado com JDK 27.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

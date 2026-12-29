@@ -71,7 +71,9 @@ public final class Eet extends JFrame {
     };
     private static final String[] GENEROS = {"sem-nuvem", "cirrus", "cirrocumulus",
         "cirrostratus", "altocumulus", "altostratus", "nimbostratus", "stratocumulus",
-        "stratus", "cumulus", "cumulonimbus"};
+        "stratus", "cumulus", "cumulonimbus", "tempo"};
+    private static final String[] PRESETS_TEMPO = {"manual", "convectivo",
+        "tempestade", "frente", "cirrus", "limpo"};
     private static final Path CONFIG = Path.of("eet.properties");
 
     // ---- configurações persistidas, como o Settings do Enki ----
@@ -102,6 +104,13 @@ public final class Eet extends JFrame {
     private final JSpinner ventoDir = spin(35.0, 0.0, 360.0, 5.0, "0");
     private final JSpinner ventoForca = spin(6.0, 0.0, 30.0, 0.5, "0.0");
     private final JSpinner alturaOnda = spin(0.35, 0.0, 3.0, 0.05, "0.00");
+    private final JComboBox<String> presetTempo = new JComboBox<>(PRESETS_TEMPO);
+    private final JSpinner tempAr = spin(30.0, -20.0, 45.0, 0.5, "0.0");
+    private final JSpinner urBaixa = spin(0.65, 0.0, 1.0, 0.01, "0.00");
+    private final JSpinner urMedia = spin(0.55, 0.0, 1.0, 0.01, "0.00");
+    private final JSpinner urAlta = spin(0.75, 0.0, 1.0, 0.01, "0.00");
+    private final JSpinner cape = spin(600.0, 0.0, 5000.0, 50.0, "0");
+    private final JSpinner dtSim = spin(0.0, 0.0, 86400.0, 60.0, "0");
     private double tempoAgua = 0.0;
     private final Timer aguaTimer = new Timer(180, e -> {
         if (!animacaoAgua.isSelected()) return;
@@ -205,6 +214,13 @@ public final class Eet extends JFrame {
         ventoDir.setValue(doubleCfg("ventoDir", 35.0));
         ventoForca.setValue(doubleCfg("ventoForca", 6.0));
         alturaOnda.setValue(doubleCfg("alturaOnda", 0.35));
+        presetTempo.setSelectedItem(cfg.getProperty("presetTempo", "manual"));
+        tempAr.setValue(doubleCfg("tempAr", 30.0));
+        urBaixa.setValue(doubleCfg("urBaixa", 0.65));
+        urMedia.setValue(doubleCfg("urMedia", 0.55));
+        urAlta.setValue(doubleCfg("urAlta", 0.75));
+        cape.setValue(doubleCfg("cape", 600.0));
+        dtSim.setValue(doubleCfg("dtSim", 0.0));
         logFont = (int) longCfg("logFont", 12);
         for (String k : cfg.stringPropertyNames()) {
             if (k.startsWith("tune.")) tuning.put(k.substring(5), cfg.getProperty(k));
@@ -316,6 +332,13 @@ public final class Eet extends JFrame {
         cfg.setProperty("ventoDir", String.valueOf(num(ventoDir).doubleValue()));
         cfg.setProperty("ventoForca", String.valueOf(num(ventoForca).doubleValue()));
         cfg.setProperty("alturaOnda", String.valueOf(num(alturaOnda).doubleValue()));
+        cfg.setProperty("presetTempo", String.valueOf(presetTempo.getSelectedItem()));
+        cfg.setProperty("tempAr", String.valueOf(num(tempAr).doubleValue()));
+        cfg.setProperty("urBaixa", String.valueOf(num(urBaixa).doubleValue()));
+        cfg.setProperty("urMedia", String.valueOf(num(urMedia).doubleValue()));
+        cfg.setProperty("urAlta", String.valueOf(num(urAlta).doubleValue()));
+        cfg.setProperty("cape", String.valueOf(num(cape).doubleValue()));
+        cfg.setProperty("dtSim", String.valueOf(num(dtSim).doubleValue()));
         cfg.setProperty("logFont", String.valueOf(logFont));
         cfg.stringPropertyNames().stream().filter(k -> k.startsWith("tune.")).toList()
             .forEach(cfg::remove);
@@ -459,6 +482,14 @@ public final class Eet extends JFrame {
         y = row(p, "Direção do vento (graus)", ventoDir, y);
         y = row(p, "Força do vento (m/s)", ventoForca, y);
         y = row(p, "Altura da onda (m)", alturaOnda, y);
+        y = section(p, "Tempo atmosférico (nuvens candidatas)", y);
+        y = row(p, "Preset de tempo", presetTempo, y);
+        y = row(p, "Temperatura do ar (°C)", tempAr, y);
+        y = row(p, "Umidade baixa / média / alta", urBaixa, y);
+        y = row(p, "", urMedia, y);
+        y = row(p, "", urAlta, y);
+        y = row(p, "CAPE (J/kg)", cape, y);
+        y = row(p, "Avançar tempo simulado (s)", dtSim, y);
         y = section(p, "Visualização 3D", y);
         y = row(p, "Malha máxima (vértices)", mesh, y);
         y = row(p, "Distância de vista (m, 0 = auto)", view, y);
@@ -946,6 +977,30 @@ public final class Eet extends JFrame {
         startEngine(comando, rotulo, null);
     }
 
+    private boolean tempoAtivo() {
+        return !"manual".equals(String.valueOf(presetTempo.getSelectedItem()));
+    }
+
+    private void adicionarTempo(List<String> comando) {
+        if (!tempoAtivo()) return;
+        comando.add("--tempo-atm");
+        comando.add(String.valueOf(presetTempo.getSelectedItem()));
+        comando.add("--temp");
+        comando.add(String.format(Locale.ROOT, "%.1f", num(tempAr).doubleValue()));
+        comando.add("--ur-baixa");
+        comando.add(String.format(Locale.ROOT, "%.2f", num(urBaixa).doubleValue()));
+        comando.add("--ur-media");
+        comando.add(String.format(Locale.ROOT, "%.2f", num(urMedia).doubleValue()));
+        comando.add("--ur-alta");
+        comando.add(String.format(Locale.ROOT, "%.2f", num(urAlta).doubleValue()));
+        comando.add("--cape");
+        comando.add(String.format(Locale.ROOT, "%.0f", num(cape).doubleValue()));
+        if (num(dtSim).doubleValue() > 0) {
+            comando.add("--dt-sim");
+            comando.add(String.format(Locale.ROOT, "%.0f", num(dtSim).doubleValue()));
+        }
+    }
+
     private List<String> comandoRender(Path saida) {
         List<String> comando = new ArrayList<>();
         comando.add(binary.getText().trim());
@@ -960,7 +1015,8 @@ public final class Eet extends JFrame {
         comando.add("--hora");
         comando.add(String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0));
         comando.add("--genero");
-        comando.add(String.valueOf(genero.getSelectedItem()));
+        comando.add(tempoAtivo() ? "tempo" : String.valueOf(genero.getSelectedItem()));
+        adicionarTempo(comando);
         comando.add("--out");
         comando.add(saida.toString());
         return comando;
@@ -1019,7 +1075,8 @@ public final class Eet extends JFrame {
         comando.add("--hora");
         comando.add(String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0));
         comando.add("--genero");
-        comando.add(String.valueOf(genero.getSelectedItem()));
+        comando.add(tempoAtivo() ? "tempo" : String.valueOf(genero.getSelectedItem()));
+        adicionarTempo(comando);
         comando.add("--mesh");
         comando.add(String.valueOf(num(mesh).intValue()));
         if (num(view).doubleValue() > 0) {
@@ -1079,8 +1136,16 @@ public final class Eet extends JFrame {
         String pedido = "render " + (++previewSeq) + " " + camadaAtual + " "
             + num(seed).longValue() + " "
             + String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0) + " "
-            + genero.getSelectedItem() + " 384 " + pastaRender + " "
-            + String.format(Locale.ROOT, "%.3f", tempoAgua);
+            + (tempoAtivo() ? "tempo" : genero.getSelectedItem())
+            + " 384 " + pastaRender + " "
+            + String.format(Locale.ROOT, "%.3f", tempoAgua)
+            + (tempoAtivo()
+                ? " " + presetTempo.getSelectedItem()
+                    + String.format(Locale.ROOT, " %.1f %.2f %.2f %.2f %.0f %.0f",
+                        num(tempAr).doubleValue(), num(urBaixa).doubleValue(),
+                        num(urMedia).doubleValue(), num(urAlta).doubleValue(),
+                        num(cape).doubleValue(), num(dtSim).doubleValue())
+                : " -");
         if (previewBusy) {
             previewPending = pedido;
             status.setText(" preview pendente, vale o ultimo pedido");
@@ -1378,6 +1443,10 @@ public final class Eet extends JFrame {
             liveTimer.restart();
         });
         genero.addActionListener(e -> {
+            camadasValidas.remove("ceu");
+            liveTimer.restart();
+        });
+        presetTempo.addActionListener(e -> {
             camadasValidas.remove("ceu");
             liveTimer.restart();
         });

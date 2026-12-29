@@ -71,6 +71,7 @@ pub struct Opcoes3d {
     pub width: u32,
     pub height: u32,
     pub genero_nuvem: ishtar::GeneroNuvem,
+    pub tempo_atm: Option<ishtar::TempoAtmosferico>,
     /// Agua visivelmente se movendo: tempo de animacao avanca.
     pub animacao: bool,
     /// Velocidade do tempo da agua, 1 e tempo real.
@@ -102,6 +103,7 @@ impl Default for Opcoes3d {
             width: 1600,
             height: 900,
             genero_nuvem: ishtar::GeneroNuvem::Cumulus,
+            tempo_atm: None,
             animacao: true,
             velocidade_tempo: 1.0,
             goticulas: true,
@@ -181,6 +183,7 @@ pub fn preparar(op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
 pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor, Preparado), String> {
     let mut servidor = Servidor::novo(mundo, op.semente, op.hora);
     servidor.genero_nuvem = op.genero_nuvem;
+    servidor.tempo_atm = op.tempo_atm;
     println!(
         "props do scatter real do Enki: {} no total, {} arvores {:?}",
         servidor.props.len(),
@@ -257,12 +260,14 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
 
     // ceu: panorama equiretangular 2:1 da Ishtar em 1024x512, resolucao
     // cheia (sem meia resolucao), PNG temporario reaproveitado por
-    // seed/hora/genero. v4 invalida o cache anterior ao preset artistico.
+    // seed/hora/genero/tempo. v5 invalida o cache anterior ao
+    // tempo atmosferico; o hash cobre todos os parametros dele.
     let ceu_png = std::env::temp_dir().join(format!(
-        "eet-ceu-ishtar-v4-seed{}-hora{}-{}.png",
+        "eet-ceu-ishtar-v5-seed{}-hora{}-{}-{:016x}.png",
         op.semente,
         op.hora.to_bits(),
-        op.genero_nuvem.nome()
+        op.genero_nuvem.nome(),
+        ishtar::fnv1a64(format!("{:?}", op.tempo_atm).as_bytes())
     ));
     if !ceu_png.is_file() {
         let ceu = servidor.textura_ceu(1024, 512)?;

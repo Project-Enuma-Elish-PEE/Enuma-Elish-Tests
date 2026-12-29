@@ -29,7 +29,8 @@ use std::time::Instant;
 use enki::terrain::scatter::{species_height, species_kind, species_name, Kind, Prop};
 use enki::terrain::{Params, World};
 use ishtar::{
-    CamposEnki, GeneroNuvem, MarcaArvore, Mecanismo, Pedido, SuperficieAgua, Textura, Tipo,
+    CamposEnki, GeneroNuvem, MarcaArvore, Mecanismo, Pedido, SuperficieAgua, TempoAtmosferico,
+    Textura, Tipo,
 };
 
 pub mod render3d;
@@ -473,6 +474,8 @@ pub struct Servidor {
     pub hora: f32,
     /// Genero de nuvem do ceu fisico da Ishtar.
     pub genero_nuvem: GeneroNuvem,
+    /// Tempo atmosferico do ceu, quando o genero e Tempo.
+    pub tempo_atm: Option<TempoAtmosferico>,
     mecanismo: Mecanismo,
     /// Mundo no tipo dela, o mesmo que o scatter e o render consomem.
     pub mundo_enki: World,
@@ -575,6 +578,7 @@ impl Servidor {
             semente,
             hora,
             genero_nuvem: GeneroNuvem::Cumulus,
+            tempo_atm: None,
             mecanismo: Mecanismo::novo(),
             mundo_enki,
             props,
@@ -1084,6 +1088,7 @@ impl Servidor {
         pedido.sol_elev = elev;
         pedido.sol_azim = azim;
         pedido.genero_nuvem = self.genero_nuvem;
+        pedido.tempo_atm = self.tempo_atm;
         Ok(self.mecanismo.atender(pedido)?.0)
     }
 
@@ -1453,6 +1458,31 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 pacote.len()
             ),
         )?;
+    }
+
+    // Ceu pelo tempo atmosferico: presets coexistem e cache acerta.
+    {
+        servidor.genero_nuvem = GeneroNuvem::Tempo;
+        let mut hashes = std::collections::HashSet::new();
+        for preset in ["convectivo", "frente", "cirrus"] {
+            servidor.tempo_atm = TempoAtmosferico::preset(preset);
+            let t = Instant::now();
+            let ceu = servidor.textura_ceu(192, 96)?;
+            hashes.insert(ishtar::fnv1a64(&ceu.rgba));
+            println!(
+                "ceu tempo {preset} 192x96 em {:.1} ms",
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        conferir(hashes.len() == 3, "ceu pelo tempo, tres presets distintos".to_string())?;
+        let acertos_antes = servidor.acertos_cache();
+        let ceu = servidor.textura_ceu(192, 96)?;
+        conferir(
+            servidor.acertos_cache() > acertos_antes && !ceu.rgba.is_empty(),
+            "ceu pelo tempo repetido vem do cache da Ishtar".to_string(),
+        )?;
+        servidor.genero_nuvem = GeneroNuvem::Cumulus;
+        servidor.tempo_atm = None;
     }
 
     // TCP em loopback, servidor e cliente juntos de verdade

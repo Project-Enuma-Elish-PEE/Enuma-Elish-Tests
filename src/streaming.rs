@@ -38,7 +38,7 @@ use std::os::unix::fs::FileExt;
 
 use enki::terrain::scatter::{species_kind, species_name, Kind};
 use enki::terrain::{Params, World};
-use ishtar::{CamposEnki, GeneroNuvem, MarcaArvore, Pedido, Textura, Tipo};
+use ishtar::{CamposEnki, GeneroNuvem, MarcaArvore, Pedido, TempoAtmosferico, Textura, Tipo};
 
 use crate::{sol_da_hora, Mundo, Servidor};
 
@@ -474,6 +474,7 @@ pub struct OpcoesStream {
     pub semente: i64,
     pub hora: f32,
     pub genero_nuvem: GeneroNuvem,
+    pub tempo_atm: Option<TempoAtmosferico>,
     pub saida: PathBuf,
 }
 
@@ -489,6 +490,7 @@ impl Default for OpcoesStream {
             semente: 7,
             hora: 10.5,
             genero_nuvem: GeneroNuvem::Cumulus,
+            tempo_atm: None,
             saida: PathBuf::from("amostras-stream"),
         }
     }
@@ -691,6 +693,7 @@ pub fn render_visao_geral(
     semente: i64,
     hora: f32,
     genero: GeneroNuvem,
+    tempo_atm: Option<TempoAtmosferico>,
     saida: &Path,
 ) -> Result<(), String> {
     progresso(0.02, "abrindo mundo grande por streaming", 0.0);
@@ -698,6 +701,7 @@ pub fn render_visao_geral(
     progresso(0.35, "amostra lida, scatter e camadas sobre a amostra", 0.0);
     let mut servidor = Servidor::novo(amostra, semente, hora);
     servidor.genero_nuvem = genero;
+    servidor.tempo_atm = tempo_atm;
     println!(
         "visao geral amostrada 1024x1024 do mundo grade {}: props do scatter real sobre a amostra {}, arvores {}",
         stream.cab.n,

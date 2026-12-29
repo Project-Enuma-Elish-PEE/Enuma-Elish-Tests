@@ -2189,15 +2189,23 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         // Custo linear medido: 1, 2 e 4 sois em direcoes novas.
         let mut tempos = Vec::new();
         for n_sois in [1usize, 2, 4] {
-            let t = Instant::now();
-            for k in 0..n_sois {
-                let _ = servidor.sombra_sol(
-                    256,
-                    0.40 + 0.05 * k as f32 + 0.01 * n_sois as f32,
-                    0.30 + 0.70 * k as f32,
-                )?;
+            // Minimo de tres repeticoes em direcoes novas: tempo de
+            // parede unico nesta VM compartilhada estourava a margem
+            // por contencao, sem mudar o limiar da checagem.
+            let mut melhor = f64::MAX;
+            for rep in 0..3 {
+                let t = Instant::now();
+                for k in 0..n_sois {
+                    let _ = servidor.sombra_sol(
+                        256,
+                        0.40 + 0.05 * k as f32 + 0.01 * n_sois as f32
+                            + 0.11 * rep as f32,
+                        0.30 + 0.70 * k as f32 + 0.03 * rep as f32,
+                    )?;
+                }
+                melhor = melhor.min(t.elapsed().as_secs_f64() * 1000.0);
             }
-            tempos.push(t.elapsed().as_secs_f64() * 1000.0);
+            tempos.push(melhor);
         }
         println!(
             "custo sombra por sol 256: 1 sol {:.1} ms, 2 sois {:.1} ms, 4 sois {:.1} ms",
@@ -2799,7 +2807,10 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 && crate::marduk::material_ishtar("madeira").0 == ishtar::Material::Tronco
                 && crate::marduk::material_ishtar("azul_lapis").0 == ishtar::Material::Pedra
                 && crate::marduk::material_ishtar("areia").0 == ishtar::Material::Areia
-                && crate::marduk::material_ishtar("grama").0 == ishtar::Material::Grama,
+                && crate::marduk::material_ishtar("grama").0 == ishtar::Material::Grama
+                && crate::marduk::material_ishtar("rua").0 == ishtar::Material::Terra
+                && include_str!("cidade_marduk.wgsl").contains("vec3<f32>(0.88)")
+                && include_str!("cidade_marduk.wgsl").contains("difusa * 0.78"),
             "material MTL mapeado por nome para textura da Ishtar, desconhecido contado e em pedra".to_string(),
         )?;
         let deslocamento = c.transposicao([5000.0, 5000.0], 120.0);

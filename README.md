@@ -1368,3 +1368,11 @@ Cidade do Marduk em escala humana, assentamento perto de agua com
 corrego ligado a fonte do Enki e sem disco de grama sobre o terreno.
 Passe da cidade com vies de profundidade para rua, praca e cais nao
 brigarem com o terreno de longe.
+
+## Escala proporcional e chao sem branco 0.17.3
+
+Cidade do Marduk com fator proporcional unico de 1,25 em pegada,
+quadra, rua, praca e estruturas, porta humana de 2,4 m para olho a
+1,75 m. Material rua do Marduk mapeia para terra da Ishtar. Passe da
+cidade com albedo limitado, luz difusa contida e ombro de exposicao:
+rua, praca e cais leem terra e pedra, sem branco estourado.

@@ -76,14 +76,16 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
   let lum = dot(tex, vec3<f32>(0.299, 0.587, 0.114));
   // Tinta do MTL manda na cor, textura da Ishtar manda no
   // relevo: mistura declarada, azul e ouro nao viram pedra cinza.
-  var albedo = mix(tex, i.kd * (0.32 + 1.45 * lum), 0.72);
+  // Chao claro nao estoura: albedo limitado abaixo de 1 e luz
+  // difusa contida, rua e praca leem terra e pedra, nao branco.
+  var albedo = clamp(mix(tex, i.kd * (0.30 + 1.05 * lum), 0.72), vec3<f32>(0.0), vec3<f32>(0.88));
   var n = normalize(i.nrm);
   let ntex = textureSample(tex_normal, amost, uv, camada).rgb * 2.0 - vec3<f32>(1.0);
   n = normalize(n + (ntex - vec3<f32>(0.0, 0.0, 1.0)) * 0.35 * perto);
   // Sombra do terreno dela por celula, igual as arvores.
   let uv_sombra = clamp(i.wp.xz / max(cam.params.y, 1.0), vec2<f32>(0.0), vec2<f32>(1.0));
   let sombra = textureSample(tex_sombra, amost, uv_sombra).r;
-  var luz = mix(vec3<f32>(0.20, 0.24, 0.28), vec3<f32>(0.46, 0.56, 0.70),
+  var luz = mix(vec3<f32>(0.18, 0.22, 0.26), vec3<f32>(0.38, 0.46, 0.58),
                 n.y * 0.5 + 0.5);
   let vista = normalize(cam.eye.xyz - i.wp);
   let brilho = i.dados.z;
@@ -95,9 +97,10 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let difusa = max(dot(n, l), 0.0);
     let meio = normalize(l + vista);
     let especular = pow(max(dot(n, meio), 0.0), mix(8.0, 90.0, brilho)) * brilho;
-    luz += cam.sois_cor[k].rgb * peso * (difusa * 1.12 + especular * 1.4);
+    luz += cam.sois_cor[k].rgb * peso * (difusa * 0.78 + especular * 1.1);
   }
   var col = albedo * luz;
+  col = col / (vec3<f32>(1.0) + col * 0.18);
   let fog = 1.0 - exp(-pow(dcam * cam.extra.x, 1.7));
   var fase_hg = 0.0;
   let vista_fog = normalize(i.wp - cam.eye.xyz);

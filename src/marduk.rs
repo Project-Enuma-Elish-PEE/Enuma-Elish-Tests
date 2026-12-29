@@ -122,6 +122,7 @@ pub fn material_ishtar(nome: &str) -> (ishtar::Material, f32, f32, bool) {
         "tecido" => (ishtar::Material::Terra, 0.02, 0.25),
         "madeira" => (ishtar::Material::Tronco, 0.06, 0.30),
         "areia" => (ishtar::Material::Areia, 0.02, 0.10),
+        "rua" => (ishtar::Material::Terra, 0.02, 0.14),
         "grama" => (ishtar::Material::Grama, 0.02, 0.16),
         "folha" => (ishtar::Material::Folha, 0.04, 0.40),
         "azul_lapis" => (ishtar::Material::Pedra, 0.35, 0.25),

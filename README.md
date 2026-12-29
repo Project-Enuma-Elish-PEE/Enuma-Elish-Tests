@@ -868,6 +868,53 @@ com naga. Quadro visual nao verificado aqui, sem display nem
 GPU nesta VM: prova e na maquina de Mateus, acelerar e ver
 o ceu morfar continuo em HD, pausado sempre HD cheio.
 
+## Texturas aplicadas e nucleos por fracao 0.13.0
+
+Pedido de Mateus em 2026-12-29: texturas na Ishtar aplicadas
+no EET e opcao de escolher quantos nucleos do processador
+usar, por fracao, para ver o minimo do minimo.
+
+Textura: terreno 2D e 3D consome o material da Ishtar 0.12.0
+por coordenadas do mundo, grama, terra, areia, pedra, rocha
+e neve com mistura suave e LOD de longe. Arvore no mapa 2D e
+copa texturizada com tronco curto. No 3D a cor do terreno por
+vertice ja vem texturizada da Ishtar e o shader de terreno da
+Haruna soma o ruido dela. Limite declarado: prop de arvore no
+3D segue modelo e cor plana do render dela, sem gancho de
+textura externa exposto ao EET. Copa, tronco e folha da
+Ishtar estao prontos em `ishtar material` para o ponto de
+ligacao que ela abrir, proposta registrada sem tocar o Enki.
+
+Nucleos: interface com combo editavel em Desempenho, `1/8`,
+`1/4`, `1/2`, `3/4`, `todos` ou numero absoluto, persistido em
+`eet.properties`, e CLI `--nucleos` em render, preview-server,
+shot3d, jogar3d, stream e smoke. Fracao arredonda para cima
+com minimo 1. No Linux o processo reexecuta sob `taskset` com
+afinidade, limitando geracao, preview, ceu, sombra, fluxo,
+scatter do Enki e threads Rust. OpenMP do Fortran e variaveis
+de pool valem em qualquer plataforma. GPU e processo externo
+ja aberto ficam fora do limite, declarado na interface e no
+log. Trocar a fracao reinicia o preview persistente.
+
+Minimo do minimo medido nesta VM de 4 nucleos, AMD EPYC
+compartilhado, tempos de parede com ruido de vizinho e
+processador de Mateus cerca do dobro em single-core:
+
+| cenario | 1/8, 1 nucleo | 1/4, 1 nucleo | 1/2, 2 nucleos | todos, 4 |
+| --- | ---: | ---: | ---: | ---: |
+| composto grade 768 lado 512 | 1011 ms | 956 ms | 810 ms | 1157 ms |
+| ceu grade 384 lado 512 | 2906 ms | nao medido | 2836 ms | 2626 ms |
+| regiao 1024 do mundo 8100 streaming | 4655 ms | nao medido | 2229 ms | 3666 ms |
+
+Memoria: composto pequeno pico perto de 90 MiB, regiao do
+mundo grande pico 99 a 101 MiB com cache de 61,5 MiB de teto
+256 MiB, abertura do mundo 8100 so pelo cabecalho. Um nucleo
+so roda tudo, mais lento no ceu e na regiao grande. Todos
+nem sempre ganha nesta VM compartilhada, contencao medida e
+declarada, nao promessa de escala. Quadro 3D visual nao
+verificado aqui, sem display nem GPU: prova na maquina de
+Mateus, trocar a fracao e jogar.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

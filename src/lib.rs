@@ -33,6 +33,66 @@ use ishtar::{
     SolIluminacao, SuperficieAgua, TempoAtmosferico, Textura, Tipo,
 };
 
+
+/// Resolve a escolha de nucleos de Mateus, 2026-12-29: fracao do
+/// processador para ver o minimo do minimo, `1/8`, `1/4`, `1/2`,
+/// `3/4`, `todos`, percentual `25%` ou numero absoluto. Fracao
+/// arredonda para cima com minimo 1: 1/8 de 4 nucleos e 1, 1/2
+/// de 4 e 2, 1/8 de 16 e 2.
+pub fn resolver_nucleos(escolha: &str, total: usize) -> Result<usize, String> {
+    let total = total.max(1);
+    let e = escolha.trim().to_lowercase();
+    if e == "todos" || e == "tudo" || e == "max" {
+        return Ok(total);
+    }
+    if let Some(p) = e.strip_suffix('%') {
+        let pct: f64 = p.parse().map_err(|_| format!("nucleos invalido {escolha}"))?;
+        if !(pct > 0.0 && pct <= 100.0) {
+            return Err(format!("nucleos percentual fora de 1 a 100: {escolha}"));
+        }
+        return Ok(((total as f64 * pct / 100.0).ceil() as usize).clamp(1, total));
+    }
+    if let Some((a, b)) = e.split_once('/') {
+        let a: f64 = a.parse().map_err(|_| format!("nucleos invalido {escolha}"))?;
+        let b: f64 = b.parse().map_err(|_| format!("nucleos invalido {escolha}"))?;
+        if a <= 0.0 || b <= 0.0 || a > b {
+            return Err(format!("nucleos fracao invalida {escolha}, use ate 1/1"));
+        }
+        return Ok(((total as f64 * a / b).ceil() as usize).clamp(1, total));
+    }
+    let n: usize = e.parse().map_err(|_| {
+        format!("nucleos invalido {escolha}, use 1/8, 1/4, 1/2, todos ou numero")
+    })?;
+    if n == 0 {
+        return Err("nucleos precisa de pelo menos 1".to_string());
+    }
+    Ok(n.min(total))
+}
+
+/// Total de nucleos logicos visiveis ao processo.
+pub fn nucleos_total() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+/// Aplica o limite onde da: OpenMP do Fortran da Ishtar, que
+/// cobre geracao, ceu, sombra, fluxo e material, e variaveis de
+/// ambiente dos pools comuns para processo filho. Afinidade de
+/// CPU no Linux e aplicada pelo binario reexecutando sob
+/// `taskset`, o que alcanca scatter do Enki e threads Rust.
+/// GPU e processo externo ja aberto nao sao limitados.
+pub fn aplicar_nucleos(escolha: &str) -> Result<(usize, usize), String> {
+    let total = nucleos_total();
+    let n = resolver_nucleos(escolha, total)?;
+    for chave in [
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        "RAYON_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+    ] {
+        std::env::set_var(chave, n.to_string());
+    }
+    let aplicado = ishtar::definir_nucleos(n);
+    Ok((aplicado, total))
+}
+
 pub mod render3d;
 pub mod streaming;
 
@@ -2421,6 +2481,35 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         conferir(
             cam.eye != olho_antes && cam.view_proj(16.0 / 9.0, 50_000.0) != depois_mouse,
             format!("camera 3D WASD e subida deslocam o olho para {:?}", cam.eye),
+        )?;
+    }
+
+
+    // Nucleos por fracao e textura de material no terreno.
+    conferir(
+        resolver_nucleos("1/8", 4) == Ok(1)
+            && resolver_nucleos("1/4", 4) == Ok(1)
+            && resolver_nucleos("1/2", 4) == Ok(2)
+            && resolver_nucleos("todos", 4) == Ok(4)
+            && resolver_nucleos("1/8", 16) == Ok(2)
+            && resolver_nucleos("3", 16) == Ok(3)
+            && resolver_nucleos("25%", 16) == Ok(4)
+            && resolver_nucleos("0", 4).is_err()
+            && resolver_nucleos("2/1", 4).is_err(),
+        "nucleos por fracao resolve 1/8, 1/4, 1/2, todos, numero e percentual".to_string(),
+    )?;
+    {
+        let tipo = servidor.camada(Camada::Tipo)?;
+        let cores: std::collections::HashSet<&[u8]> =
+            tipo.rgba.chunks_exact(4).collect();
+        conferir(
+            cores.len() > 2000,
+            format!("terreno com textura de material, {} cores na camada tipo", cores.len()),
+        )?;
+        let mat = ishtar::gerar_material(ishtar::Material::Copa, 7, 128, 128, 8.0)?;
+        conferir(
+            mat.cor.rgba.len() == 128 * 128 * 4 && mat.normal.rgba.len() == 128 * 128 * 4,
+            "material copa da Ishtar com cor e normal para arvore".to_string(),
         )?;
     }
 

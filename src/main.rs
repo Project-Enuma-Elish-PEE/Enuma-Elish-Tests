@@ -22,7 +22,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use eet::streaming::{fixture_stream, progresso, render_regiao, render_visao_geral, MundoStream, OpcoesStream, GRADE_STREAMING};
-use eet::{carregar_bin, cliente_receber, cliente_tcp, fixture, gravar_bin, servir_tcp, smoke, Camada, Servidor};
+use eet::{aplicar_nucleos, carregar_bin, cliente_receber, cliente_tcp, fixture, gravar_bin, nucleos_total, resolver_nucleos, servir_tcp, smoke, Camada, Servidor};
 
 struct Opcoes {
     bin: Option<PathBuf>,
@@ -60,6 +60,7 @@ struct Opcoes {
     relogio_velocidade: f64,
     relogio_pausado: bool,
     passo_tempo_s: f64,
+    nucleos: String,
 }
 
 impl Default for Opcoes {
@@ -100,6 +101,7 @@ impl Default for Opcoes {
             relogio_velocidade: 60.0,
             relogio_pausado: false,
             passo_tempo_s: 1800.0,
+            nucleos: "todos".to_string(),
         }
     }
 }
@@ -203,6 +205,7 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
             "--relogio-velocidade" => op.relogio_velocidade = valor(&mut i)?.parse().map_err(|_| "relogio-velocidade invalida")?,
             "--relogio-pausado" => op.relogio_pausado = true,
             "--passo-tempo" => op.passo_tempo_s = valor(&mut i)?.parse().map_err(|_| "passo-tempo invalido")?,
+            "--nucleos" => op.nucleos = valor(&mut i)?,
             "--hora" => op.hora = valor(&mut i)?.parse().map_err(|_| "hora invalida")?,
             "--grade" => op.grade = valor(&mut i)?.parse().map_err(|_| "grade invalida")?,
             "--out" => op.saida = PathBuf::from(valor(&mut i)?),
@@ -580,13 +583,72 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
     }
 }
 
+
+/// Limite de nucleos por fracao, pedido de Mateus em 2026-12-29
+/// para ver o minimo do minimo: `1/8`, `1/4`, `1/2`, `todos` ou
+/// numero absoluto. No Linux o processo reexecuta sob `taskset`
+/// com afinidade nos primeiros N nucleos, o que limita geracao,
+/// preview, ceu, sombra, fluxo, scatter do Enki e threads Rust
+/// de uma vez. Sem taskset ou fora do Linux, vale OpenMP do
+/// Fortran e variaveis de pool, declarado no log. GPU e
+/// processo externo ja aberto nao sao limitados.
+fn limitar_nucleos(args: &[String]) -> Result<Option<ExitCode>, String> {
+    let escolha = args.windows(2)
+        .find(|j| j[0] == "--nucleos")
+        .map(|j| j[1].clone())
+        .unwrap_or_else(|| "todos".to_string());
+    let total = nucleos_total();
+    let n = resolver_nucleos(&escolha, total)?;
+    if n < total
+        && cfg!(target_os = "linux")
+        && std::env::var("EET_NUCLEOS_APLICADO").is_err()
+    {
+        let lista = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        match std::process::Command::new("taskset")
+            .arg("-c").arg(&lista).arg(&exe).args(args)
+            .env("EET_NUCLEOS_APLICADO", "1")
+            .env("EET_NUCLEOS_TOTAL", total.to_string())
+            .env("EET_NUCLEOS_N", n.to_string())
+            .status()
+        {
+            Ok(status) => {
+                return Ok(Some(if status.success() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }));
+            }
+            Err(e) => {
+                eprintln!("nucleos: taskset indisponivel ({e}), limite so por OpenMP e pools");
+            }
+        }
+    }
+    let escolha_aplicar = std::env::var("EET_NUCLEOS_N").unwrap_or_else(|_| escolha.clone());
+    let (aplicado, _) = aplicar_nucleos(&escolha_aplicar)?;
+    let total = std::env::var("EET_NUCLEOS_TOTAL")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(total);
+    eprintln!(
+        "nucleos: escolha {escolha}, usando {aplicado} de {total} (OpenMP e afinidade onde aplicavel; GPU e processo externo fora do limite)"
+    );
+    Ok(None)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
-        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-dt dias] [--astro-dfase rad] [--walk] [--speed N] [--mesh N]");
+        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-dt dias] [--astro-dfase rad] [--walk] [--speed N] [--mesh N] [--nucleos 1/8|1/4|1/2|todos|N]");
         eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };
+    match limitar_nucleos(&args) {
+        Ok(Some(codigo)) => return codigo,
+        Ok(None) => {}
+        Err(erro) => {
+            eprintln!("erro: {erro}");
+            return ExitCode::FAILURE;
+        }
+    }
     // o app da Haruna le os argumentos do processo: como o comando ja
     // esta em args[1] no formato que ela espera, delegar e direto
     if matches!(comando.as_str(), "run" | "shot" | "gen" | "map" | "params" | "species" | "plant") {

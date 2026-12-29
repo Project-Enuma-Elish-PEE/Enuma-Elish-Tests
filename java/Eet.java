@@ -223,6 +223,11 @@ public final class Eet extends JFrame {
     private final JLabel horaValor = new JLabel("10.5h");
     private final JComboBox<String> camada = new JComboBox<>(CAMADAS);
     private final JComboBox<String> genero = new JComboBox<>(GENEROS);
+    // Nucleos por fracao, pedido de Mateus em 2026-12-29 para
+    // ver o minimo do minimo. Editavel: fracao, percentual ou
+    // numero absoluto tambem valem.
+    private final JComboBox<String> nucleos = new JComboBox<>(
+        new String[] {"1/8", "1/4", "1/2", "3/4", "todos", "1", "2", "4"});
     private final JCheckBox aoVivo = new JCheckBox("Atualizar ao vivo ao mudar seed e hora", true);
     private final JSpinner mesh = spin(1024, 64, 8192, 64, "0");
     private final JSpinner view = spin(0.0, 0.0, 400_000.0, 500.0, "0");
@@ -373,6 +378,9 @@ public final class Eet extends JFrame {
         camada.setSelectedItem(cfg.getProperty("camada", "composto"));
         genero.setSelectedItem(cfg.getProperty("genero", "cumulus"));
         aoVivo.setSelected(Boolean.parseBoolean(cfg.getProperty("aoVivo", "true")));
+        nucleos.setEditable(true);
+        nucleos.setSelectedItem(cfg.getProperty("nucleos", "todos"));
+        nucleos.setToolTipText("Fracao do processador: 1/8, 1/4, 1/2, todos ou numero. GPU fora do limite.");
         mesh.setValue((int) longCfg("mesh", 1024));
         view.setValue(doubleCfg("view", 0));
         speed.setValue(doubleCfg("speed", 8));
@@ -507,6 +515,7 @@ public final class Eet extends JFrame {
         Object g = genero.getSelectedItem();
         cfg.setProperty("genero", g == null ? "cumulus" : g.toString());
         cfg.setProperty("aoVivo", String.valueOf(aoVivo.isSelected()));
+        cfg.setProperty("nucleos", String.valueOf(nucleos.getSelectedItem()));
         cfg.setProperty("mesh", String.valueOf(num(mesh).intValue()));
         cfg.setProperty("view", String.valueOf(num(view).doubleValue()));
         cfg.setProperty("speed", String.valueOf(num(speed).doubleValue()));
@@ -753,6 +762,13 @@ public final class Eet extends JFrame {
             + "no céu e todos os sóis somam sombra,<br>terreno, água e feixe. Desligada volta<br>a hora do sol. O relógio anda no preview<br>e a barra de status mostra a hora<br>simulada; o slider de hora é salto manual<br>quando muda. Passo e avançar tempo<br>valem uma vez por mudança de valor.<br>No 3D: P pausa o relógio, colchetes<br>mudam a velocidade, ponto avança<br>10 min simulados.</html>");
         astroNota.setForeground(Color.GRAY);
         y = row(p, "", astroNota, y);
+        y = section(p, "Desempenho", y);
+        y = row(p, "Núcleos do processador (fração)", nucleos, y);
+        JLabel nucleosNota = new JLabel("<html>1/8, 1/4, 1/2, todos ou número.<br>"
+            + "Limita geração, preview, céu, sombra,<br>fluxo e scatter. GPU fora do limite.<br>"
+            + "Trocar reinicia o preview.</html>");
+        nucleosNota.setForeground(Color.GRAY);
+        y = row(p, "", nucleosNota, y);
         y = section(p, "Visualização 3D", y);
         y = row(p, "Malha máxima (vértices)", mesh, y);
         y = row(p, "Distância de vista (m, 0 = auto)", view, y);
@@ -1294,6 +1310,11 @@ public final class Eet extends JFrame {
         comando.add(String.format(Locale.ROOT, "%.4f", num(corForte).doubleValue()));
     }
 
+    private void adicionarNucleos(List<String> comando) {
+        comando.add("--nucleos");
+        comando.add(String.valueOf(nucleos.getSelectedItem()).trim());
+    }
+
     private void adicionarRelogio(List<String> comando) {
         comando.add("--relogio-velocidade");
         comando.add(String.format(Locale.ROOT, "%.0f", num(relogioVelocidade).doubleValue()));
@@ -1319,6 +1340,7 @@ public final class Eet extends JFrame {
         comando.add(tempoAtivo() ? "tempo" : String.valueOf(genero.getSelectedItem()));
         adicionarTempo(comando);
         adicionarAstro(comando);
+        adicionarNucleos(comando);
         comando.add("--out");
         comando.add(saida.toString());
         return comando;
@@ -1381,6 +1403,7 @@ public final class Eet extends JFrame {
         adicionarTempo(comando);
         adicionarAstro(comando);
         adicionarRelogio(comando);
+        adicionarNucleos(comando);
         comando.add("--mesh");
         comando.add(String.valueOf(num(mesh).intValue()));
         if (num(view).doubleValue() > 0) {
@@ -1491,7 +1514,8 @@ public final class Eet extends JFrame {
 
     private void ensurePreviewServer() throws IOException {
         String mundo = worldFile.getText().trim();
-        if (previewProcess != null && previewProcess.isAlive() && mundo.equals(previewWorld)) return;
+        String chavePreview = mundo + "|nucleos=" + nucleos.getSelectedItem();
+        if (previewProcess != null && previewProcess.isAlive() && chavePreview.equals(previewWorld)) return;
         if (previewProcess != null) previewProcess.destroy();
         List<String> comando = new ArrayList<>();
         comando.add(binary.getText().trim());
@@ -1504,10 +1528,11 @@ public final class Eet extends JFrame {
         comando.add(String.valueOf(num(seed).longValue()));
         comando.add("--hora");
         comando.add(String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0));
+        adicionarNucleos(comando);
         append("$ " + String.join(" ", comando) + "  (persistente)");
         Process proc = new ProcessBuilder(comando).redirectErrorStream(true).start();
         previewProcess = proc;
-        previewWorld = mundo;
+        previewWorld = chavePreview;
         previewIn = new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8);
         camadasValidas.clear();
         Thread leitor = new Thread(() -> {

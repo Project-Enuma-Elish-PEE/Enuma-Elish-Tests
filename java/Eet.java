@@ -118,6 +118,19 @@ public final class Eet extends JFrame {
     // lua, radianos giram o planeta sem trocar de cena
     private final JSpinner astroDt = spin(0.0, -3650.0, 3650.0, 0.25, "0.00");
     private final JSpinner astroDfase = spin(0.0, -12.57, 12.57, 0.05, "0.00");
+    // Editor de ceu completo, pedido de Mateus em 2026-12-29.
+    private final JSpinner nSois = spin(2, 1, 4, 1, "0");
+    private final JSpinner nLuas = spin(1, 0, 4, 1, "0");
+    private final JSpinner ganhoGalaxia = spin(0.04, 0.0, 1.0, 0.01, "0.00");
+    private final JSpinner ganhoNebulosa = spin(0.35, 0.0, 4.0, 0.05, "0.00");
+    private final JSpinner ganhoEstrelas = spin(1.0, 0.0, 4.0, 0.05, "0.00");
+    private final JSpinner ganhoLuar = spin(1.0, 0.0, 8.0, 0.1, "0.0");
+    private final JSpinner exposicao = spin(1.0, 0.05, 20.0, 0.05, "0.00");
+    private final JSpinner corForte = spin(1.0, 0.0, 1.0, 0.05, "0.00");
+    // Relogio do simulador: velocidade, pausa e passo.
+    private final JSpinner relogioVelocidade = spin(60.0, 1.0, 86400.0, 10.0, "0");
+    private final JCheckBox relogioPausado = new JCheckBox("Relógio do simulador pausado", false);
+    private final JSpinner passoTempo = spin(0.0, 0.0, 86400.0, 60.0, "0");
     private double tempoAgua = 0.0;
     private final Timer aguaTimer = new Timer(180, e -> {
         if (!animacaoAgua.isSelected()) return;
@@ -231,6 +244,17 @@ public final class Eet extends JFrame {
         presetAstro.setSelectedItem(cfg.getProperty("presetAstro", "desligada"));
         astroDt.setValue(doubleCfg("astroDt", 0.0));
         astroDfase.setValue(doubleCfg("astroDfase", 0.0));
+        nSois.setValue((int) longCfg("nSois", 2));
+        nLuas.setValue((int) longCfg("nLuas", 1));
+        ganhoGalaxia.setValue(doubleCfg("ganhoGalaxia", 0.04));
+        ganhoNebulosa.setValue(doubleCfg("ganhoNebulosa", 0.35));
+        ganhoEstrelas.setValue(doubleCfg("ganhoEstrelas", 1.0));
+        ganhoLuar.setValue(doubleCfg("ganhoLuar", 1.0));
+        exposicao.setValue(doubleCfg("exposicao", 1.0));
+        corForte.setValue(doubleCfg("corForte", 1.0));
+        relogioVelocidade.setValue(doubleCfg("relogioVelocidade", 60.0));
+        relogioPausado.setSelected(Boolean.parseBoolean(cfg.getProperty("relogioPausado", "false")));
+        passoTempo.setValue(doubleCfg("passoTempo", 0.0));
         logFont = (int) longCfg("logFont", 12);
         for (String k : cfg.stringPropertyNames()) {
             if (k.startsWith("tune.")) tuning.put(k.substring(5), cfg.getProperty(k));
@@ -352,6 +376,17 @@ public final class Eet extends JFrame {
         cfg.setProperty("presetAstro", String.valueOf(presetAstro.getSelectedItem()));
         cfg.setProperty("astroDt", String.valueOf(num(astroDt).doubleValue()));
         cfg.setProperty("astroDfase", String.valueOf(num(astroDfase).doubleValue()));
+        cfg.setProperty("nSois", String.valueOf(num(nSois).intValue()));
+        cfg.setProperty("nLuas", String.valueOf(num(nLuas).intValue()));
+        cfg.setProperty("ganhoGalaxia", String.valueOf(num(ganhoGalaxia).doubleValue()));
+        cfg.setProperty("ganhoNebulosa", String.valueOf(num(ganhoNebulosa).doubleValue()));
+        cfg.setProperty("ganhoEstrelas", String.valueOf(num(ganhoEstrelas).doubleValue()));
+        cfg.setProperty("ganhoLuar", String.valueOf(num(ganhoLuar).doubleValue()));
+        cfg.setProperty("exposicao", String.valueOf(num(exposicao).doubleValue()));
+        cfg.setProperty("corForte", String.valueOf(num(corForte).doubleValue()));
+        cfg.setProperty("relogioVelocidade", String.valueOf(num(relogioVelocidade).doubleValue()));
+        cfg.setProperty("relogioPausado", String.valueOf(relogioPausado.isSelected()));
+        cfg.setProperty("passoTempo", String.valueOf(num(passoTempo).doubleValue()));
         cfg.setProperty("logFont", String.valueOf(logFont));
         cfg.stringPropertyNames().stream().filter(k -> k.startsWith("tune.")).toList()
             .forEach(cfg::remove);
@@ -507,8 +542,21 @@ public final class Eet extends JFrame {
         y = row(p, "Preset de astronomia", presetAstro, y);
         y = row(p, "Tempo a mais no preset (dias)", astroDt, y);
         y = row(p, "Fase de rotação a mais (rad)", astroDfase, y);
+        y = section(p, "Editor de céu", y);
+        y = row(p, "Quantidade de sóis", nSois, y);
+        y = row(p, "Quantidade de luas", nLuas, y);
+        y = row(p, "Intensidade da galáxia", ganhoGalaxia, y);
+        y = row(p, "Intensidade da nebulosa", ganhoNebulosa, y);
+        y = row(p, "Intensidade das estrelas", ganhoEstrelas, y);
+        y = row(p, "Intensidade do luar", ganhoLuar, y);
+        y = row(p, "Exposição", exposicao, y);
+        y = row(p, "Cor forte artística", corForte, y);
+        y = section(p, "Relógio do simulador", y);
+        y = row(p, "Velocidade do tempo (x)", relogioVelocidade, y);
+        y = row(p, "", relogioPausado, y);
+        y = row(p, "Passo de tempo simulado (s)", passoTempo, y);
         JLabel astroNota = new JLabel("<html>Com preset ativo, a efeméride manda<br>"
-            + "no céu e o sol principal ilumina e<br>sombreia. Desligada volta a hora do sol.</html>");
+            + "no céu e todos os sóis somam sombra,<br>terreno, água e feixe. Desligada volta<br>a hora do sol. No 3D: P pausa o relógio,<br>colchetes mudam a velocidade, ponto<br>avança 10 min simulados.</html>");
         astroNota.setForeground(Color.GRAY);
         y = row(p, "", astroNota, y);
         y = section(p, "Visualização 3D", y);
@@ -1034,6 +1082,30 @@ public final class Eet extends JFrame {
         comando.add(String.format(Locale.ROOT, "%.3f", num(astroDt).doubleValue()));
         comando.add("--astro-dfase");
         comando.add(String.format(Locale.ROOT, "%.4f", num(astroDfase).doubleValue()));
+        comando.add("--sois");
+        comando.add(String.valueOf(num(nSois).intValue()));
+        comando.add("--luas");
+        comando.add(String.valueOf(num(nLuas).intValue()));
+        comando.add("--astro-ganho-galaxia");
+        comando.add(String.format(Locale.ROOT, "%.4f", num(ganhoGalaxia).doubleValue()));
+        comando.add("--astro-ganho-nebulosa");
+        comando.add(String.format(Locale.ROOT, "%.4f", num(ganhoNebulosa).doubleValue()));
+        comando.add("--ganho-estrelas");
+        comando.add(String.format(Locale.ROOT, "%.4f", num(ganhoEstrelas).doubleValue()));
+        comando.add("--ganho-luar");
+        comando.add(String.format(Locale.ROOT, "%.4f", num(ganhoLuar).doubleValue()));
+        comando.add("--exposicao");
+        comando.add(String.format(Locale.ROOT, "%.4f", num(exposicao).doubleValue()));
+        comando.add("--cor-forte");
+        comando.add(String.format(Locale.ROOT, "%.4f", num(corForte).doubleValue()));
+    }
+
+    private void adicionarRelogio(List<String> comando) {
+        comando.add("--relogio-velocidade");
+        comando.add(String.format(Locale.ROOT, "%.0f", num(relogioVelocidade).doubleValue()));
+        if (relogioPausado.isSelected()) comando.add("--relogio-pausado");
+        comando.add("--passo-tempo");
+        comando.add(String.format(Locale.ROOT, "%.0f", num(passoTempo).doubleValue()));
     }
 
     private List<String> comandoRender(Path saida) {
@@ -1114,6 +1186,7 @@ public final class Eet extends JFrame {
         comando.add(tempoAtivo() ? "tempo" : String.valueOf(genero.getSelectedItem()));
         adicionarTempo(comando);
         adicionarAstro(comando);
+        adicionarRelogio(comando);
         comando.add("--mesh");
         comando.add(String.valueOf(num(mesh).intValue()));
         if (num(view).doubleValue() > 0) {
@@ -1183,7 +1256,15 @@ public final class Eet extends JFrame {
                 num(cape).doubleValue(), num(dtSim).doubleValue())
             + " " + (astroAtivo() ? presetAstro.getSelectedItem() : "-")
             + String.format(Locale.ROOT, " %.3f %.4f",
-                num(astroDt).doubleValue(), num(astroDfase).doubleValue());
+                num(astroDt).doubleValue(), num(astroDfase).doubleValue())
+            + String.format(Locale.ROOT, " %d %d %.4f %.4f %.4f %.4f %.4f %.4f %.0f %d %.0f",
+                num(nSois).intValue(), num(nLuas).intValue(),
+                num(ganhoGalaxia).doubleValue(), num(ganhoNebulosa).doubleValue(),
+                num(ganhoEstrelas).doubleValue(), num(ganhoLuar).doubleValue(),
+                num(exposicao).doubleValue(), num(corForte).doubleValue(),
+                num(relogioVelocidade).doubleValue(),
+                relogioPausado.isSelected() ? 1 : 0,
+                num(passoTempo).doubleValue());
         if (previewBusy) {
             previewPending = pedido;
             status.setText(" preview pendente, vale o ultimo pedido");

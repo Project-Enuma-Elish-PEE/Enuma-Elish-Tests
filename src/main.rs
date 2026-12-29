@@ -57,6 +57,9 @@ struct Opcoes {
     altura_onda: f32,
     tempo: f32,
     sequencia: usize,
+    relogio_velocidade: f64,
+    relogio_pausado: bool,
+    passo_tempo_s: f64,
 }
 
 impl Default for Opcoes {
@@ -94,6 +97,9 @@ impl Default for Opcoes {
             altura_onda: 0.35,
             tempo: 0.0,
             sequencia: 0,
+            relogio_velocidade: 60.0,
+            relogio_pausado: false,
+            passo_tempo_s: 1800.0,
         }
     }
 }
@@ -179,6 +185,24 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
             "--astro-ganho-nebulosa" => if let Some(a) = &mut op.astronomia {
                 a.ganho_nebulosa = valor(&mut i)?.parse().map_err(|_| "astro-ganho-nebulosa invalido")?;
             },
+            // Editor de ceu: sem preset, base dois-sois declarada.
+            "--sois" => { let v: usize = valor(&mut i)?.parse().map_err(|_| "sois invalido")?;
+                let a = op.astronomia.get_or_insert_with(|| ishtar::Astronomia::preset("dois-sois").unwrap());
+                *a = a.com_quantidades(v, a.n_luas); },
+            "--luas" => { let v: usize = valor(&mut i)?.parse().map_err(|_| "luas invalido")?;
+                let a = op.astronomia.get_or_insert_with(|| ishtar::Astronomia::preset("dois-sois").unwrap());
+                *a = a.com_quantidades(a.n_sois, v); },
+            "--ganho-estrelas" => { let v: f64 = valor(&mut i)?.parse().map_err(|_| "ganho-estrelas invalido")?;
+                op.astronomia.get_or_insert_with(|| ishtar::Astronomia::preset("dois-sois").unwrap()).ganho_estrelas = v; },
+            "--ganho-luar" => { let v: f64 = valor(&mut i)?.parse().map_err(|_| "ganho-luar invalido")?;
+                op.astronomia.get_or_insert_with(|| ishtar::Astronomia::preset("dois-sois").unwrap()).ganho_luar = v; },
+            "--exposicao" => { let v: f64 = valor(&mut i)?.parse().map_err(|_| "exposicao invalida")?;
+                op.astronomia.get_or_insert_with(|| ishtar::Astronomia::preset("dois-sois").unwrap()).exposicao = v; },
+            "--cor-forte" => { let v: f64 = valor(&mut i)?.parse().map_err(|_| "cor-forte invalida")?;
+                op.astronomia.get_or_insert_with(|| ishtar::Astronomia::preset("dois-sois").unwrap()).cor_forte = v; },
+            "--relogio-velocidade" => op.relogio_velocidade = valor(&mut i)?.parse().map_err(|_| "relogio-velocidade invalida")?,
+            "--relogio-pausado" => op.relogio_pausado = true,
+            "--passo-tempo" => op.passo_tempo_s = valor(&mut i)?.parse().map_err(|_| "passo-tempo invalido")?,
             "--hora" => op.hora = valor(&mut i)?.parse().map_err(|_| "hora invalida")?,
             "--grade" => op.grade = valor(&mut i)?.parse().map_err(|_| "grade invalida")?,
             "--out" => op.saida = PathBuf::from(valor(&mut i)?),
@@ -204,6 +228,9 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
             outro => return Err(format!("opcao desconhecida {outro}")),
         }
         i += 1;
+    }
+    if let Some(a) = &mut op.astronomia {
+        a.validar_editor();
     }
     Ok(op)
 }
@@ -242,6 +269,8 @@ fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
     servidor.genero_nuvem = op.genero;
     servidor.tempo_atm = op.tempo_atm;
     servidor.astronomia = op.astronomia;
+    servidor.relogio_velocidade = op.relogio_velocidade;
+    servidor.relogio_pausado = op.relogio_pausado;
     servidor.vento_dir = op.vento_dir;
     servidor.vento_forca = op.vento_forca;
     servidor.altura_onda = op.altura_onda;
@@ -394,6 +423,41 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             );
             Ok(())
         }
+        "tempo" => {
+            // Sequencia de tempo acelerado do simulador: cada
+            // passo avanca o relogio e renderiza ceu e composto,
+            // provando clima, nuvem e sol mudando juntos.
+            let mut servidor = servidor_de(op)?;
+            std::fs::create_dir_all(&op.saida).map_err(|e| e.to_string())?;
+            let passos = if op.sequencia == 0 { 4 } else { op.sequencia };
+            let lado = op.lado.min(512);
+            let mut anterior: Option<Vec<u8>> = None;
+            for passo in 0..=passos {
+                if passo > 0 {
+                    servidor.passo_relogio(op.passo_tempo_s);
+                }
+                let t = Instant::now();
+                let ceu = servidor.textura_ceu(512, 256)?;
+                let composto = servidor.camada_preview(Camada::Composto, lado)?;
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                let dif = anterior.as_ref().map(|a| {
+                    ceu.rgba.iter().zip(a)
+                        .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as f64)
+                        .sum::<f64>() / ceu.rgba.len() as f64
+                }).unwrap_or(0.0);
+                let caminho_ceu = op.saida.join(format!("tempo-ceu-{passo}.png"));
+                let caminho_comp = op.saida.join(format!("tempo-composto-{passo}.png"));
+                ishtar::escrever_png(&ceu, &caminho_ceu).map_err(|e| e.to_string())?;
+                ishtar::escrever_png(&composto, &caminho_comp).map_err(|e| e.to_string())?;
+                println!(
+                    "tempo acelerado passo {passo} simulado {:.0} s hora {:.2} diferenca ceu {:.3} por canal, ceu e composto em {ms:.1} ms -> {} {}",
+                    servidor.tempo_simulado_s, servidor.hora, dif,
+                    caminho_ceu.display(), caminho_comp.display()
+                );
+                anterior = Some(ceu.rgba);
+            }
+            Ok(())
+        }
         "preview-server" => preview_server(op),
         "smoke" => {
             let relatorio = smoke(op.semente)?;
@@ -482,6 +546,8 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 altura_onda: op.altura_onda,
                 tempo_animacao: op.tempo,
                 sequencia: op.sequencia,
+                relogio_velocidade: op.relogio_velocidade,
+                relogio_pausado: op.relogio_pausado,
             };
             if let Some(stream) = streaming_ativo(op)? {
                 // 3D sobre a regiao pedida, extraida por leitura
@@ -609,6 +675,22 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
                         .ok_or_else(|| format!("preset astronomia {preset}"))?;
                     a.t_dias += num(base_astro + 1, 0.0);
                     a.fase_rotacao_rad += num(base_astro + 2, 0.0);
+                    // Editor de ceu depois do bloco astronomia:
+                    // sois luas galaxia nebulosa estrelas luar
+                    // exposicao cor_forte, relogio vel pausado passo.
+                    if f.len() > base_astro + 3 {
+                        a = a.com_quantidades(
+                            num(base_astro + 3, a.n_sois as f64) as usize,
+                            num(base_astro + 4, a.n_luas as f64) as usize,
+                        );
+                        a.ganho_galaxia = num(base_astro + 5, a.ganho_galaxia);
+                        a.ganho_nebulosa = num(base_astro + 6, a.ganho_nebulosa);
+                        a.ganho_estrelas = num(base_astro + 7, a.ganho_estrelas);
+                        a.ganho_luar = num(base_astro + 8, a.ganho_luar);
+                        a.exposicao = num(base_astro + 9, a.exposicao);
+                        a.cor_forte = num(base_astro + 10, a.cor_forte);
+                        a.validar_editor();
+                    }
                     servidor.astronomia = Some(a);
                 } else {
                     servidor.astronomia = None;
@@ -618,6 +700,14 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
             let t_scatter = servidor.atualizar(seed, hora, genero);
             if t_scatter > 0.0 {
                 println!("tempo scatter seed nova {t_scatter:.1} ms");
+            }
+            if f.len() > base_astro + 11 {
+                servidor.relogio_velocidade = num(base_astro + 11, 60.0);
+                servidor.relogio_pausado = num(base_astro + 12, 0.0) > 0.5;
+                let passo = num(base_astro + 13, 0.0);
+                if passo > 0.0 {
+                    servidor.passo_relogio(passo);
+                }
             }
             let n = servidor.mundo.n;
             let textura = if n > 1024 {

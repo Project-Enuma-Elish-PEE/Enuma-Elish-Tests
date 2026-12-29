@@ -11,12 +11,16 @@
 struct Cam {
   view_proj: mat4x4<f32>,
   eye: vec4<f32>,
-  // direcao do sol xyz, tempo em w
+  // direcao do sol principal xyz, tempo em w
   sun: vec4<f32>,
-  // nevoa x, lado do tile da textura em metros y
+  // nevoa x, lado do tile y, numero de sois z
   params: vec4<f32>,
   // vento: direcao xz normalizada, forca m/s, altura de onda m
   vento: vec4<f32>,
+  // Sois da soma: direcao xyz e intensidade relativa em w,
+  // cor rgb em sois_cor. Vk de cada sol vem por vertice.
+  sois: array<vec4<f32>, 4>,
+  sois_cor: array<vec4<f32>, 4>,
 };
 @group(0) @binding(0) var<uniform> cam: Cam;
 @group(0) @binding(1) var tex_cor: texture_2d<f32>;
@@ -27,7 +31,7 @@ struct VIn {
   @location(0) pos: vec3<f32>,
   @location(1) depth: f32,
   @location(2) fluxo: vec2<f32>,
-  @location(3) sombra: f32,
+  @location(3) sombra: vec4<f32>,
 };
 
 struct VOut {
@@ -35,7 +39,7 @@ struct VOut {
   @location(0) wp: vec3<f32>,
   @location(1) depth: f32,
   @location(2) fluxo: vec2<f32>,
-  @location(3) sombra: f32,
+  @location(3) sombra: vec4<f32>,
   @location(4) crista: f32,
   @location(5) inclinacao: vec2<f32>,
 };
@@ -270,10 +274,26 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
   let n = normalize(mix(vec3<f32>(0.0, 1.0, 0.0), n_mista, exp(-dcam / 2200.0)));
   let v = normalize(cam.eye.xyz - i.wp);
   let d = -v;
-  let l = normalize(cam.sun.xyz);
   let ndotv = max(dot(n, v), 0.0);
-  let ndotl = max(dot(n, l), 0.0) * clamp(i.sombra, 0.0, 1.0);
   let fres = fresnel_agua(ndotv);
+  // Esol e brilho somados por sol com o Vk de cada um, receita
+  // dos amigos: segundo sol atras do morro nao ilumina a agua
+  // nem faz brilho atraves dele.
+  var energia_rgb = vec3<f32>(0.0);
+  var brilho_rgb = vec3<f32>(0.0);
+  let n_sois = i32(cam.params.z + 0.5);
+  for (var k = 0; k < 4; k++) {
+    if (k >= n_sois) { break; }
+    let l = normalize(cam.sois[k].xyz);
+    let vk = clamp(i.sombra[k], 0.0, 1.0);
+    let ndotl_k = max(dot(n, l), 0.0) * vk * cam.sois[k].w;
+    energia_rgb += cam.sois_cor[k].rgb * ndotl_k / max(n.y, 0.2);
+    let h = normalize(l + v);
+    let ndoth = max(dot(n, h), 0.0);
+    let fres_h = 0.02 + 0.98 * pow(1.0 - clamp(dot(l, h), 0.0, 1.0), 5.0);
+    brilho_rgb += cam.sois_cor[k].rgb * fres_h * (200.0 + 8.0)
+      / (8.0 * 3.14159265) * pow(ndoth, 200.0) * ndotl_k;
+  }
 
   // Refracao de Snell, e = 1/1,333, e caminho de Beer-Lambert ate
   // o fundo, kappa vermelho maior que verde maior que azul.
@@ -296,14 +316,12 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
   let divergencia = (nx1 - nx0) + (nz1 - nz0);
   let caustica = clamp(1.0 - divergencia * 2.5, 0.35, 2.2);
 
-  // Fundo difuso com caustica e absorcao, albedo aproximado pela
-  // cor da agua da Ishtar, direta com Tfeixe = V Vobj Tnuvem na
-  // sombra por vertice e energia N.s/N.y, correcao do especialista.
+  // Fundo difuso com caustica e absorcao, direta somada por sol
+  // com Tfeixe de cada um no Vk por vertice e energia N.s/N.y.
   // A caustica aqui e aproximacao por divergencia da normal; a
   // referencia C = A_plana/A_ondulada esta validada no Fortran.
-  let energia = ndotl / max(n.y, 0.2);
   let fundo = cor_tex * vec3<f32>(0.30, 0.52, 0.72)
-    * (0.35 + 0.65 * clamp(energia, 0.0, 1.5)) * caustica;
+    * (vec3<f32>(0.35) + 0.65 * clamp(energia_rgb, vec3<f32>(0.0), vec3<f32>(1.5))) * caustica;
   let refr = fundo * absorcao;
 
   // Reflexo do ceu aproximado, azul de zenite a claro no horizonte.
@@ -311,15 +329,8 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
   let ceu = mix(vec3<f32>(0.62, 0.70, 0.80), vec3<f32>(0.16, 0.34, 0.62),
                 clamp(r.y, 0.0, 1.0));
 
-  // Brilho do sol, Blinn m = 200 com Fresnel do meio vetor.
-  let h = normalize(l + v);
-  let ndoth = max(dot(n, h), 0.0);
-  let fres_h = 0.02 + 0.98 * pow(1.0 - clamp(dot(l, h), 0.0, 1.0), 5.0);
-  let brilho = fres_h * (200.0 + 8.0) / (8.0 * 3.14159265)
-    * pow(ndoth, 200.0) * ndotl;
-
   var col = fres * ceu + (1.0 - fres) * refr
-    + vec3<f32>(1.0, 0.92, 0.78) * min(brilho, 2.0) * 0.35;
+    + min(brilho_rgb, vec3<f32>(2.0)) * 0.35;
 
   // Espuma irregular: crista da onda, quebra na margem rasa e
   // ruido advectado pelo vento mais escoamento. Sem listra, sem

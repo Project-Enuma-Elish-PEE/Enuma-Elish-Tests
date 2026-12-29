@@ -48,7 +48,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-use crate::{carregar_bin, fixture, Servidor};
+use crate::{carregar_bin, fixture, Servidor, SolAtual};
 
 const EYE_H: f32 = 1.75;
 const GRAVITY: f32 = 22.0;
@@ -90,6 +90,10 @@ pub struct Opcoes3d {
     pub tempo_animacao: f32,
     /// Quadros extras da sequencia de movimento no shot3d.
     pub sequencia: usize,
+    /// Relogio do simulador no jogar3d: segundos simulados por
+    /// segundo real e pausa inicial. Teclas P, colchetes e ponto.
+    pub relogio_velocidade: f64,
+    pub relogio_pausado: bool,
 }
 
 impl Default for Opcoes3d {
@@ -117,6 +121,8 @@ impl Default for Opcoes3d {
             altura_onda: 0.35,
             tempo_animacao: 3.0,
             sequencia: 0,
+            relogio_velocidade: 60.0,
+            relogio_pausado: false,
         }
     }
 }
@@ -134,10 +140,16 @@ pub struct Preparado {
     /// Nivel e profundidade da superficie decidida pela Ishtar.
     pub superficie_nivel: Vec<f32>,
     pub superficie_profundidade: Vec<f32>,
-    /// Fluxo da agua em m/s e visibilidade do sol por celula.
+    /// Fluxo da agua em m/s e visibilidade combinada por celula.
     pub fluxo_vx: Vec<f32>,
     pub fluxo_vy: Vec<f32>,
     pub sombra_vis: Vec<f32>,
+    /// Sois atuais e Vk de cada um por celula, sombra por sol
+    /// somando contribuicoes em terreno, agua e feixe.
+    pub sois: Vec<SolAtual>,
+    pub sombras_sois: Vec<Vec<f32>>,
+    /// Panorama de ceu para o passe proprio sem deformacao.
+    pub ceu_textura: ishtar::Textura,
     /// Textura de cor e mapa de normais da agua da Ishtar.
     pub textura_agua: ishtar::Textura,
     pub textura_normal: ishtar::Textura,
@@ -190,6 +202,8 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     servidor.genero_nuvem = op.genero_nuvem;
     servidor.tempo_atm = op.tempo_atm;
     servidor.astronomia = op.astronomia;
+    servidor.relogio_velocidade = op.relogio_velocidade;
+    servidor.relogio_pausado = op.relogio_pausado;
     if op.astronomia.is_some() {
         let estado = servidor.estado_astronomia()?.expect("estado").clone();
         for (i, sol) in estado.sois.iter().enumerate() {
@@ -301,15 +315,15 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     // fase incluidos, entao preset ou tempo novo nunca reusa o
     // panorama velho.
     let ceu_png = std::env::temp_dir().join(format!(
-        "eet-ceu-ishtar-v7-seed{}-hora{}-{}-{:016x}.png",
+        "eet-ceu-ishtar-v8-seed{}-hora{}-{}-{:016x}.png",
         op.semente,
         op.hora.to_bits(),
         op.genero_nuvem.nome(),
         ishtar::fnv1a64(format!("{:?}|{:?}", op.tempo_atm, op.astronomia).as_bytes())
     ));
+    let ceu_textura = servidor.textura_ceu(1024, 512)?;
     if !ceu_png.is_file() {
-        let ceu = servidor.textura_ceu(1024, 512)?;
-        ishtar::escrever_png(&ceu, &ceu_png).map_err(|e| e.to_string())?;
+        ishtar::escrever_png(&ceu_textura, &ceu_png).map_err(|e| e.to_string())?;
     }
     std::env::set_var("ENKI_SKY", &ceu_png);
 
@@ -337,6 +351,11 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         fluxo_vx: servidor.fluxo.vx.clone(),
         fluxo_vy: servidor.fluxo.vy.clone(),
         sombra_vis: servidor.sombra(n).unwrap_or_else(|_| vec![1.0; n * n]),
+        sois: servidor.sois_atuais().unwrap_or_default(),
+        sombras_sois: servidor
+            .sombras_sois(n)
+            .unwrap_or_else(|_| vec![vec![1.0; n * n]]),
+        ceu_textura,
         textura_agua,
         textura_normal,
         sol: (elev, azim),
@@ -447,6 +466,7 @@ pub struct AguaIshtar {
     ib: wgpu::Buffer,
     icount: u32,
     sol: (f32, f32),
+    sois: Vec<SolAtual>,
     lamina_pipe: wgpu::RenderPipeline,
     goticula_pipe: wgpu::RenderPipeline,
     queda_bind: wgpu::BindGroup,
@@ -671,6 +691,197 @@ fn subir_textura(r: &Renderer, textura: &ishtar::Textura, rotulo: &str) -> wgpu:
     tex.create_view(&Default::default())
 }
 
+/// Passe de ceu proprio do EET com a base verdadeira da camera,
+/// correcao da deformacao ao olhar para cima sem alterar o Enki:
+/// desenha o panorama da Ishtar so onde a profundidade e 1.
+pub struct CeuIshtar {
+    pipe: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    bind: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+}
+
+impl CeuIshtar {
+    pub fn novo(r: &Renderer, format: wgpu::TextureFormat, textura: &ishtar::Textura) -> CeuIshtar {
+        let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ceu-ishtar-uniform"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = r.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ceu-ishtar-amost"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bgl = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ceu-ishtar-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let vista = subir_textura(r, textura, "ceu-ishtar-panorama");
+        let bind = Self::montar_bind(r, &bgl, &uniform, &vista, &sampler);
+        let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ceu-ishtar-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let sh = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ceu-ishtar"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("ceu_ishtar.wgsl").into()),
+        });
+        let pipe = r.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ceu-ishtar-pipe"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &sh,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sh,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: enki::render::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Equal),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        CeuIshtar { pipe, bgl, bind, uniform, sampler }
+    }
+
+    fn montar_bind(
+        r: &Renderer,
+        bgl: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        vista: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ceu-ishtar-bind"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(vista) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    }
+
+    /// Troca o panorama, tempo acelerado regenerando em segundo
+    /// plano e trocando quando pronto.
+    pub fn atualizar(&mut self, r: &Renderer, textura: &ishtar::Textura) {
+        let vista = subir_textura(r, textura, "ceu-ishtar-panorama");
+        self.bind = Self::montar_bind(r, &self.bgl, &self.uniform, &vista, &self.sampler);
+    }
+
+    pub fn desenhar(
+        &self,
+        r: &Renderer,
+        view: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        cam: &Camera,
+        aspect: f32,
+    ) {
+        let fwd = cam.dir();
+        // right horizontal e up da camera perpendicular ao fwd,
+        // a base que o sky.wgsl dela nao recebe.
+        let rl = (fwd[2] * fwd[2] + fwd[0] * fwd[0]).sqrt().max(1e-4);
+        let right = [-fwd[2] / rl, 0.0, fwd[0] / rl];
+        let up = [
+            right[1] * fwd[2] - right[2] * fwd[1],
+            right[2] * fwd[0] - right[0] * fwd[2],
+            right[0] * fwd[1] - right[1] * fwd[0],
+        ];
+        let mut dados = [0f32; 16];
+        dados[0..3].copy_from_slice(&fwd);
+        dados[4..7].copy_from_slice(&right);
+        dados[8..11].copy_from_slice(&up);
+        dados[12] = (cam.fov * 0.5).tan();
+        dados[13] = aspect;
+        dados[14] = 0.18;
+        let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
+        r.queue.write_buffer(&self.uniform, 0, &bytes);
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ceu-ishtar"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipe);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        r.queue.submit([enc.finish()]);
+    }
+}
+
 impl AguaIshtar {
     pub fn novo(r: &Renderer, format: wgpu::TextureFormat, prep: &Preparado, mesh: usize, vento_dir: f32, vento_forca: f32, altura_onda: f32) -> AguaIshtar {
         let w = &prep.mundo_ishtar;
@@ -688,8 +899,8 @@ impl AguaIshtar {
         // vertices na grade amostrada, so onde a Ishtar tem agua ou na
         // borda dela, nivel dela onde molhado e chao onde seco
         let mut mapa = vec![-1i32; m * m];
-        let mut verts: Vec<[f32; 7]> = Vec::new();
-        let vertice = |si: usize, sj: usize, mapa: &mut Vec<i32>, verts: &mut Vec<[f32; 7]>| -> u32 {
+        let mut verts: Vec<[f32; 10]> = Vec::new();
+        let vertice = |si: usize, sj: usize, mapa: &mut Vec<i32>, verts: &mut Vec<[f32; 10]>| -> u32 {
             let sm = sj * m + si;
             if mapa[sm] < 0 {
                 mapa[sm] = verts.len() as i32;
@@ -697,6 +908,12 @@ impl AguaIshtar {
                 let j = amostras[sj];
                 let k = j * n + i;
                 let y = prep.superficie_nivel[k].max(w.height[k]) + 0.06;
+                let vk = |sol: usize| {
+                    prep.sombras_sois
+                        .get(sol)
+                        .and_then(|v| v.get(k).copied())
+                        .unwrap_or(0.0)
+                };
                 verts.push([
                     i as f32 * cs,
                     y,
@@ -704,7 +921,7 @@ impl AguaIshtar {
                     prep.superficie_profundidade[k],
                     prep.fluxo_vx.get(k).copied().unwrap_or(0.0),
                     prep.fluxo_vy.get(k).copied().unwrap_or(0.0),
-                    prep.sombra_vis.get(k).copied().unwrap_or(1.0),
+                    vk(0), vk(1), vk(2), vk(3),
                 ]);
             }
             mapa[sm] as u32
@@ -743,7 +960,7 @@ impl AguaIshtar {
         );
         let vb = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("agua-ishtar-vb"),
-            size: (verts.len() * 28) as u64,
+            size: (verts.len() * 40) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -759,7 +976,7 @@ impl AguaIshtar {
         r.queue.write_buffer(&ib, 0, &idx_bytes);
         let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("agua-ishtar-uniform"),
-            size: 128,
+            size: 256,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -840,9 +1057,9 @@ impl AguaIshtar {
                 module: &sh,
                 entry_point: Some("vs"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 28,
+                    array_stride: 40,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x2, 3 => Float32],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x2, 3 => Float32x4],
                 })],
                 compilation_options: Default::default(),
             },
@@ -1015,6 +1232,7 @@ impl AguaIshtar {
             ib,
             icount: idx.len() as u32,
             sol: prep.sol,
+            sois: prep.sois.clone(),
             lamina_pipe,
             goticula_pipe,
             queda_bind,
@@ -1046,14 +1264,26 @@ impl AguaIshtar {
         let vp = cam.view_proj(aspect, far);
         let (elev, azim) = self.sol;
         let sun = [elev.cos() * azim.cos(), elev.sin(), elev.cos() * azim.sin()];
-        let mut dados = [0f32; 32];
+        let mut dados = [0f32; 64];
         dados[..16].copy_from_slice(&vp);
         dados[16..19].copy_from_slice(&cam.eye);
         dados[20..23].copy_from_slice(&sun);
         dados[23] = tempo;
         dados[24] = 0.00016;
         dados[25] = 256.0;
+        dados[26] = self.sois.len().min(4) as f32;
         dados[28..32].copy_from_slice(&self.vento);
+        for (k, sol) in self.sois.iter().take(4).enumerate() {
+            let dir = [
+                sol.elevacao_rad.cos() * sol.azimute_rad.cos(),
+                sol.elevacao_rad.sin(),
+                sol.elevacao_rad.cos() * sol.azimute_rad.sin(),
+            ];
+            dados[32 + k * 4..35 + k * 4].copy_from_slice(&dir);
+            dados[35 + k * 4] = sol.peso();
+            dados[48 + k * 4..51 + k * 4].copy_from_slice(&sol.cor);
+            dados[51 + k * 4] = 1.0;
+        }
         let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
         r.queue.write_buffer(&self.uniform, 0, &bytes);
         let mut enc = r.device.create_command_encoder(&Default::default());
@@ -1140,6 +1370,21 @@ fn quadro(
     tempo: f32,
     goticulas: bool,
 ) -> Result<(Vec<u8>, usize, usize), String> {
+    quadro_ceu(r, cam, largura, altura, far, agua, None, tempo, goticulas)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quadro_ceu(
+    r: &mut Renderer,
+    cam: &Camera,
+    largura: u32,
+    altura: u32,
+    far: f32,
+    agua: Option<&AguaIshtar>,
+    ceu: Option<&CeuIshtar>,
+    tempo: f32,
+    goticulas: bool,
+) -> Result<(Vec<u8>, usize, usize), String> {
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
     let alvo = r.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("target"),
@@ -1161,6 +1406,9 @@ fn quadro(
     let aspect = largura as f32 / altura as f32;
     r.prefetch(cam, aspect, far);
     r.render(&tview, &dview, cam, aspect, far);
+    if let Some(ceu) = ceu {
+        ceu.desenhar(r, &tview, &dview, cam, aspect);
+    }
     if let Some(agua) = agua {
         agua.desenhar(r, &tview, &dview, cam, aspect, far, tempo, goticulas);
     }
@@ -1353,12 +1601,13 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     let mut r = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
     r.set_world(prep.mundo_ishtar.clone(), op.mesh, view);
     let agua = AguaIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep, op.mesh, op.vento_dir, op.vento_forca, op.altura_onda);
+    let ceu_pass = CeuIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep.ceu_textura);
 
     let mut caminhos = Vec::new();
     for (nome, cam, props_quadro) in &cameras {
         r.set_props(props_quadro);
         let t = Instant::now();
-        let (rgba, desenhados, residentes) = quadro(&mut r, cam, largura, altura, far, Some(&agua), op.tempo_animacao, op.goticulas)?;
+        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, cam, largura, altura, far, Some(&agua), Some(&ceu_pass), op.tempo_animacao, op.goticulas)?;
         let caminho = op.saida.join(format!("{nome}.png"));
         if *nome == "3d-ishtar-visao-geral" {
             println!(
@@ -1378,6 +1627,22 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
             props_quadro.len(),
             desenhados,
             residentes,
+            t.elapsed().as_secs_f64() * 1000.0,
+            caminho.display()
+        );
+        caminhos.push(caminho);
+    }
+    // Olhando para cima: pitch alto, onde o ceu dela deformava.
+    {
+        let mut cam_cima = cam_andando;
+        cam_cima.pitch = 1.30;
+        r.set_props(&cameras[1].2);
+        let t = Instant::now();
+        let (rgba, _, _) = quadro_ceu(&mut r, &cam_cima, largura, altura, far, Some(&agua), Some(&ceu_pass), op.tempo_animacao, op.goticulas)?;
+        let caminho = op.saida.join("3d-ishtar-olhando-cima.png");
+        gravar_png(rgba, largura, altura, &caminho)?;
+        println!(
+            "olhando para cima pitch 1.30 rad, passe de ceu proprio, {:.1} ms -> {}",
             t.elapsed().as_secs_f64() * 1000.0,
             caminho.display()
         );
@@ -1431,6 +1696,17 @@ struct Jogo {
     fluxo_vy: Vec<f32>,
     sombra_vis: Vec<f32>,
     sol: (f32, f32),
+    sois: Vec<SolAtual>,
+    sombras_sois: Vec<Vec<f32>>,
+    ceu_textura: ishtar::Textura,
+    ceu_gpu: Option<CeuIshtar>,
+    /// Servidor vivo do simulador: relogio acelerado alimenta
+    /// sol, astronomia, clima, nuvem, agua e sombra por sol.
+    /// Ceu e terreno regeneram em segundo plano por balde de
+    /// tempo simulado e trocam quando prontos, declarado.
+    servidor: Option<Servidor>,
+    ceu_pendente: Option<std::sync::mpsc::Receiver<(Servidor, ishtar::Textura, Vec<SolAtual>)>>,
+    tempo_ultimo_ceu_s: f64,
     agua_gpu: Option<AguaIshtar>,
     animacao: bool,
     velocidade_tempo: f32,
@@ -1676,6 +1952,13 @@ impl ApplicationHandler for Jogo {
             fluxo_vx: self.fluxo_vx.clone(),
             fluxo_vy: self.fluxo_vy.clone(),
             sombra_vis: self.sombra_vis.clone(),
+            sois: self.sois.clone(),
+            sombras_sois: self.sombras_sois.clone(),
+            ceu_textura: ishtar::Textura {
+                pedido: self.ceu_textura.pedido.clone(),
+                rgba: self.ceu_textura.rgba.clone(),
+                tempo_geracao: std::time::Duration::ZERO,
+            },
             textura_agua: ishtar::Textura {
                 pedido: self.textura_agua.pedido.clone(),
                 rgba: self.textura_agua.rgba.clone(),
@@ -1690,6 +1973,7 @@ impl ApplicationHandler for Jogo {
             quedas: self.quedas.clone(),
         };
         self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua, self.mesh, self.vento_dir, self.vento_forca, self.altura_onda));
+        self.ceu_gpu = Some(CeuIshtar::novo(&renderer, config.format, &self.ceu_textura));
         self.gpu = Some(renderer);
         self.refresh_props();
         let renderer = self.gpu.take().unwrap();
@@ -1703,6 +1987,7 @@ impl ApplicationHandler for Jogo {
         }
         eprintln!("[controles] WASD move, Shift corre, Espaco pula (andando) / sobe (voando), Ctrl agacha (andando) / desce (voando)");
         eprintln!("[controles] F alterna andar/voar, roda do mouse muda a velocidade, clique captura o mouse, Esc libera/sai");
+        eprintln!("[simulador] P pausa o relogio, colchetes mudam a velocidade do tempo, ponto avanca 10 min simulados");
     }
 
     fn device_event(&mut self, _ev: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -1733,6 +2018,29 @@ impl ApplicationHandler for Jogo {
                             }
                             if code == KeyCode::KeyF && !event.repeat {
                                 self.toggle_walk();
+                            }
+                            if !event.repeat {
+                                if let Some(servidor) = self.servidor.as_mut() {
+                                    match code {
+                                        KeyCode::KeyP => {
+                                            servidor.relogio_pausado = !servidor.relogio_pausado;
+                                            eprintln!("[simulador] relogio {}", if servidor.relogio_pausado { "pausado" } else { "andando" });
+                                        }
+                                        KeyCode::BracketRight => {
+                                            servidor.relogio_velocidade = (servidor.relogio_velocidade * 2.0).clamp(1.0, 86400.0);
+                                            eprintln!("[simulador] velocidade do tempo x{:.0}", servidor.relogio_velocidade);
+                                        }
+                                        KeyCode::BracketLeft => {
+                                            servidor.relogio_velocidade = (servidor.relogio_velocidade / 2.0).clamp(1.0, 86400.0);
+                                            eprintln!("[simulador] velocidade do tempo x{:.0}", servidor.relogio_velocidade);
+                                        }
+                                        KeyCode::Period => {
+                                            servidor.passo_relogio(600.0);
+                                            eprintln!("[simulador] passo de 10 min, hora {:.2}", servidor.hora);
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                             self.keys.insert(code);
                         }
@@ -1860,12 +2168,56 @@ impl ApplicationHandler for Jogo {
                         }
                         _ => return,
                     };
+                    // Relogio do simulador: tempo simulado alimenta
+                    // hora, astronomia, clima e agua. Ceu regenera
+                    // em segundo plano a cada 600 s simulados e
+                    // troca quando pronto, sem travar o quadro.
+                    if let Some(servidor) = self.servidor.as_mut() {
+                        servidor.avancar_relogio(dt as f64);
+                        self.tempo_agua = servidor.tempo_animacao;
+                    } else if self.animacao {
+                        self.tempo_agua += dt * self.velocidade_tempo;
+                    }
+                    if let Some(rx) = self.ceu_pendente.as_ref() {
+                        if let Ok((servidor, ceu, sois)) = rx.try_recv() {
+                            self.tempo_ultimo_ceu_s = servidor.tempo_simulado_s;
+                            self.servidor = Some(servidor);
+                            self.sois = sois;
+                            if let Some(ceu_gpu) = self.ceu_gpu.as_mut() {
+                                ceu_gpu.atualizar(g, &ceu);
+                            }
+                            self.ceu_textura = ceu;
+                            self.ceu_pendente = None;
+                            eprintln!("[simulador] ceu novo trocado, hora {:.2}", self.servidor.as_ref().map(|s| s.hora).unwrap_or(0.0));
+                        }
+                    }
+                    let precisa_ceu = self.ceu_pendente.is_none()
+                        && self.servidor.as_ref().map(|s| {
+                            !s.relogio_pausado
+                                && s.tempo_simulado_s - self.tempo_ultimo_ceu_s >= 600.0
+                        }).unwrap_or(false);
+                    if precisa_ceu {
+                        if let Some(mut servidor) = self.servidor.take() {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            self.ceu_pendente = Some(rx);
+                            std::thread::spawn(move || {
+                                let ceu = servidor.textura_ceu(1024, 512)
+                                    .unwrap_or_else(|_| ishtar::Textura {
+                                        pedido: ishtar::Pedido::novo(ishtar::Tipo::Ceu, 0, 2, 1),
+                                        rgba: vec![0; 8],
+                                        tempo_geracao: std::time::Duration::ZERO,
+                                    });
+                                let sois = servidor.sois_atuais().unwrap_or_default();
+                                let _ = tx.send((servidor, ceu, sois));
+                            });
+                        }
+                    }
                     let view = frame.texture.create_view(&Default::default());
                     let aspect = cfg.width as f32 / cfg.height as f32;
                     let far = self.world_size * 1.8;
                     g.render(&view, depth, &self.cam, aspect, far);
-                    if self.animacao {
-                        self.tempo_agua += dt * self.velocidade_tempo;
+                    if let Some(ceu_gpu) = self.ceu_gpu.as_ref() {
+                        ceu_gpu.desenhar(g, &view, depth, &self.cam, aspect);
                     }
                     if let Some(agua) = self.agua_gpu.as_ref() {
                         agua.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua, self.goticulas);
@@ -1887,18 +2239,18 @@ impl ApplicationHandler for Jogo {
 /// `eet jogar3d`: janela com Ishtar dentro do render dela e arvores do
 /// scatter dela. Sem display nao abre, e o erro diz isso sem panic.
 pub fn jogar3d(op: &Opcoes3d) -> Result<(), String> {
-    let (_servidor, prep) = preparar(op)?;
-    jogar3d_preparado(op, prep)
+    let (servidor, prep) = preparar(op)?;
+    jogar3d_preparado(op, prep, Some(servidor))
 }
 
 /// `jogar3d` sobre uma regiao extraida em streaming de mundo grande:
 /// a janela anda dentro da regiao carregada, sem o mundo inteiro.
 pub fn jogar3d_de_mundo(op: &Opcoes3d, mundo: crate::Mundo) -> Result<(), String> {
-    let (_servidor, prep) = preparar_de_mundo(mundo, op)?;
-    jogar3d_preparado(op, prep)
+    let (servidor, prep) = preparar_de_mundo(mundo, op)?;
+    jogar3d_preparado(op, prep, Some(servidor))
 }
 
-fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado) -> Result<(), String> {
+fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>) -> Result<(), String> {
     let world_size = prep.mundo_ishtar.world;
     let cam = if op.walk {
         camera_andando(&prep.mundo_ishtar)
@@ -1921,6 +2273,13 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado) -> Result<(), String> {
         fluxo_vy: prep.fluxo_vy,
         sombra_vis: prep.sombra_vis,
         sol: prep.sol,
+        sois: prep.sois,
+        sombras_sois: prep.sombras_sois,
+        ceu_textura: prep.ceu_textura,
+        ceu_gpu: None,
+        servidor,
+        ceu_pendente: None,
+        tempo_ultimo_ceu_s: 0.0,
         quedas: prep.quedas,
         animacao: op.animacao,
         velocidade_tempo: op.velocidade_tempo,

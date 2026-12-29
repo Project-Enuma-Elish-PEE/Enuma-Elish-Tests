@@ -30,7 +30,7 @@ use enki::terrain::scatter::{species_height, species_kind, species_name, Kind, P
 use enki::terrain::{Params, World};
 use ishtar::{
     Astronomia, CamposEnki, EstadoAstronomia, GeneroNuvem, MarcaArvore, Mecanismo, Pedido,
-    SuperficieAgua, TempoAtmosferico, Textura, Tipo,
+    SolIluminacao, SuperficieAgua, TempoAtmosferico, Textura, Tipo,
 };
 
 pub mod render3d;
@@ -459,22 +459,73 @@ impl ConcordanciaAgua {
 /// a direta escala pela intensidade ja descontado o eclipse, com
 /// piso de ambiente maior para a noite de lua e estrelas nao virar
 /// preto. Sem astronomia, os fatores sao os de antes, exatos.
-fn aplicar_vis_luz(tex: &mut Textura, vis: &[f32], intensidade: Option<f32>) {
-    let (ambiente, direta, amb_azul, dir_azul) = match intensidade {
-        None => (0.45, 0.55, 0.65, 0.35),
-        Some(i) => (0.32, 0.68 * i.clamp(0.0, 1.25), 0.55, 0.45 * i.clamp(0.0, 1.25)),
-    };
+/// Fator pos de ambiente azulado sobre a base ja somada por sol
+/// no Fortran: a direta de cada sol ja entrou com o Vk dele, aqui
+/// so o ambiente cai um pouco onde nenhum sol alcanca, para a
+/// sombra cruzada ler sem apagar a cor forte da apresentacao.
+fn aplicar_vis_luz(tex: &mut Textura, vis: &[f32]) {
     for (k, &v) in vis.iter().enumerate() {
         if k * 4 + 2 >= tex.rgba.len() {
             break;
         }
         let v = v.clamp(0.0, 1.0);
-        let f = (ambiente + direta * v).min(1.0);
+        let f = 0.72 + 0.28 * v;
         tex.rgba[k * 4] = (tex.rgba[k * 4] as f32 * f) as u8;
         tex.rgba[k * 4 + 1] = (tex.rgba[k * 4 + 1] as f32 * f) as u8;
         tex.rgba[k * 4 + 2] =
-            (tex.rgba[k * 4 + 2] as f32 * (amb_azul + dir_azul * v).min(1.0)) as u8;
+            (tex.rgba[k * 4 + 2] as f32 * (0.85 + 0.15 * v)).min(255.0) as u8;
     }
+}
+
+/// Um sol atual para sombra, terreno, agua e feixe: direcao,
+/// intensidade relativa ao sol de referencia da Ishtar e cor.
+/// Sombra calculada por sol e contribuicoes somadas, receita dos
+/// amigos trazida por Mateus em 2026-12-29.
+#[derive(Clone, Copy, Debug)]
+pub struct SolAtual {
+    pub elevacao_rad: f32,
+    pub azimute_rad: f32,
+    pub intensidade_relativa: f32,
+    pub cor: [f32; 3],
+    /// Direcao no panorama da Ishtar: x leste, y cima, z sul.
+    pub direcao: [f64; 3],
+}
+
+impl SolAtual {
+    pub fn iluminacao(&self) -> SolIluminacao {
+        SolIluminacao {
+            elevacao_rad: self.elevacao_rad,
+            azimute_rad: self.azimute_rad,
+            intensidade_relativa: self.intensidade_relativa,
+            cor: self.cor,
+        }
+    }
+    /// Peso na soma: intensidade vezes fracao do disco acima do
+    /// horizonte. Zero com elevacao ate -0,27 grau.
+    pub fn peso(&self) -> f32 {
+        self.intensidade_relativa
+            * ishtar::fracao_disco_sol(self.elevacao_rad as f64) as f32
+    }
+}
+
+/// Visibilidade combinada de um canal: media dos Vk ponderada
+/// pelo peso de cada sol. Sem sol acima de -0,27 grau, zeros.
+pub fn combinar_sombras(sois: &[SolAtual], sombras: &[Vec<f32>], celulas: usize) -> Vec<f32> {
+    let peso_total: f32 = sois.iter().map(|s| s.peso()).sum();
+    if peso_total <= 0.0 {
+        return vec![0.0; celulas];
+    }
+    let mut saida = vec![0.0f32; celulas];
+    for (sol, vis) in sois.iter().zip(sombras) {
+        let peso = sol.peso() / peso_total;
+        if peso <= 0.0 {
+            continue;
+        }
+        for (k, &v) in vis.iter().take(celulas).enumerate() {
+            saida[k] += peso * v;
+        }
+    }
+    saida
 }
 
 pub struct Servidor {
@@ -511,10 +562,22 @@ pub struct Servidor {
     pub vento_dir: f32,
     pub vento_forca: f32,
     pub altura_onda: f32,
-    /// Cache de sombra por (lado, chave do sol): hora quantizada
-    /// em 0,1 h no caminho antigo, hash da astronomia com t e fase
-    /// quantizados no caminho da efemeride.
-    sombra_cache: HashMap<(usize, u64), Vec<f32>>,
+    /// Relogio do simulador, pedido de Mateus em 2026-12-29:
+    /// velocidade em segundos simulados por segundo real, pausa
+    /// e passo manual. O tempo simulado alimenta hora do sol,
+    /// astronomia, tempo atmosferico com vento acumulado e
+    /// transicao de cobertura, animacao da agua e sombra por sol.
+    pub relogio_velocidade: f64,
+    pub relogio_pausado: bool,
+    pub tempo_simulado_s: f64,
+    /// dt do tempo atmosferico acumulado e ainda nao aplicado no
+    /// nucleo: aplica uma vez por geracao de ceu, nao por quadro.
+    tempo_atm_pendente_s: f64,
+    /// Cache de sombra por sol: chave (lado, elevacao e azimute
+    /// quantizados em 0,25 grau, semente do scatter). Mapa so
+    /// recalcula quando o sol move mais que cerca de 0,25 grau,
+    /// receita dos amigos; custo linear no numero de sois.
+    sombra_cache: HashMap<(usize, i64, i64, i64), Vec<f32>>,
     /// Campos amostrados por lado de preview, montados uma vez e
     /// reaproveitados a cada mudanca de hora, genero ou camada. E o
     /// que tira o preview ao vivo do caminho de grade cheia.
@@ -610,6 +673,10 @@ impl Servidor {
             vento_dir: 35.0,
             vento_forca: 6.0,
             altura_onda: 0.35,
+            relogio_velocidade: 60.0,
+            relogio_pausado: false,
+            tempo_simulado_s: 0.0,
+            tempo_atm_pendente_s: 0.0,
             sombra_cache: HashMap::new(),
             preview_cache: HashMap::new(),
             overlay_cache: HashMap::new(),
@@ -652,31 +719,95 @@ impl Servidor {
         Ok(self.estado_astro.as_ref().map(|(_, e)| e))
     }
 
-    /// Sol que ilumina e sombreia: sem astronomia, o sol esferico
-    /// da hora sem intensidade, caminho antigo intacto. Com
-    /// astronomia, o sol principal da efemeride, maior intensidade
-    /// ja descontado o eclipse, com elevacao e azimute dele e a
-    /// intensidade relativa ao sol de referencia da Ishtar
-    /// (E_SOL igual a 20 no nucleo, L igual a 1 a 1 UA vale 1
-    /// aqui). O segundo sol entra no ceu e na atmosfera da Ishtar;
-    /// a sombra do terreno segue uma direcao so, a do principal,
-    /// declarado.
+    /// Sol principal, para quem ainda pede uma direcao so, como
+    /// o pedido de textura: maior intensidade ja descontado o
+    /// eclipse. Sombra, terreno, agua e feixe usam todos os sois
+    /// de `sois_atuais`, somando contribuicoes.
     pub fn sol_atual(&mut self) -> Result<(f32, f32, Option<f32>), String> {
+        let sois = self.sois_atuais()?;
+        let principal = sois
+            .iter()
+            .max_by(|a, b| a.intensidade_relativa.total_cmp(&b.intensidade_relativa))
+            .ok_or("sem sol")?;
+        Ok((
+            principal.elevacao_rad,
+            principal.azimute_rad,
+            if self.astronomia.is_some() {
+                Some(principal.intensidade_relativa)
+            } else {
+                None
+            },
+        ))
+    }
+
+    /// Todos os sois atuais: sem astronomia, o sol esferico da
+    /// hora, branco e intensidade 1, caminho antigo. Com
+    /// astronomia, cada sol da efemeride com intensidade relativa
+    /// ao sol de referencia da Ishtar, E_SOL igual a 20 no nucleo
+    /// e L igual a 1 a 1 UA valendo 1 aqui, e cor de Planck dele.
+    pub fn sois_atuais(&mut self) -> Result<Vec<SolAtual>, String> {
         if self.astronomia.is_none() {
             let (elev, azim) = sol_da_hora(self.hora);
-            return Ok((elev, azim, None));
+            let (ce, se) = ((elev as f64).cos(), (elev as f64).sin());
+            return Ok(vec![SolAtual {
+                elevacao_rad: elev,
+                azimute_rad: azim,
+                intensidade_relativa: 1.0,
+                cor: [1.0, 1.0, 1.0],
+                direcao: [ce * (azim as f64).cos(), se, ce * (azim as f64).sin()],
+            }]);
         }
-        let estado = self.estado_astronomia()?.expect("astronomia ativa");
-        let principal = estado
+        let estado = self.estado_astronomia()?.expect("astronomia ativa").clone();
+        Ok(estado
             .sois
             .iter()
-            .max_by(|a, b| a.intensidade.total_cmp(&b.intensidade))
-            .ok_or("efemeride sem sol")?;
-        Ok((
-            principal.elevacao_rad as f32,
-            principal.azimute_rad as f32,
-            Some((principal.intensidade / 20.0) as f32),
-        ))
+            .map(|sol| SolAtual {
+                elevacao_rad: sol.elevacao_rad as f32,
+                azimute_rad: sol.azimute_rad as f32,
+                intensidade_relativa: (sol.intensidade / 20.0) as f32,
+                cor: [sol.cor[0] as f32, sol.cor[1] as f32, sol.cor[2] as f32],
+                direcao: sol.direcao,
+            })
+            .collect())
+    }
+
+    /// Avanca o relogio do simulador por tempo real decorrido,
+    /// respeitando pausa e velocidade. Devolve os segundos
+    /// simulados aplicados, zero pausado.
+    pub fn avancar_relogio(&mut self, dt_real_s: f64) -> f64 {
+        if self.relogio_pausado || dt_real_s <= 0.0 {
+            return 0.0;
+        }
+        let dt = dt_real_s * self.relogio_velocidade.max(0.0);
+        self.aplicar_tempo_simulado(dt);
+        dt
+    }
+
+    /// Passo manual do simulador, mesmo pausado: avanca o tempo
+    /// simulado dado, em segundos, para ver clima, ceu e nuvem
+    /// mudando de forma controlada.
+    pub fn passo_relogio(&mut self, dt_simulado_s: f64) {
+        if dt_simulado_s > 0.0 {
+            self.aplicar_tempo_simulado(dt_simulado_s);
+        }
+    }
+
+    fn aplicar_tempo_simulado(&mut self, dt_s: f64) {
+        self.tempo_simulado_s += dt_s;
+        self.hora = (self.hora as f64 + dt_s / 3600.0).rem_euclid(24.0) as f32;
+        if let Some(astro) = &mut self.astronomia {
+            astro.t_dias += dt_s / 86_400.0;
+            astro.fase_rotacao_rad = (astro.fase_rotacao_rad
+                + std::f64::consts::TAU * dt_s / (astro.dia_horas * 3600.0))
+                .rem_euclid(std::f64::consts::TAU);
+        }
+        // Tempo atmosferico: dt acumula e aplica na proxima
+        // geracao de ceu, com vento acumulado por camada e
+        // transicao de cobertura no nucleo Fortran.
+        self.tempo_atm_pendente_s += dt_s;
+        // Agua anima no tempo simulado, com volta para o f32 nao
+        // perder precisao em sessao longa acelerada.
+        self.tempo_animacao = (self.tempo_animacao as f64 + dt_s).rem_euclid(3600.0) as f32;
     }
 
     fn campos_preview(&mut self, lado: usize) -> &CamposPreview {
@@ -747,32 +878,29 @@ impl Servidor {
     }
 
 
-    /// Visibilidade do sol na grade pedida, com cache por lado e
-    /// hora quantizada em 0,1 h: arrastar o slider nao recalcula a
-    /// varredura a cada passo fino, e a sombra longa vem da regiao
-    /// inteira dos campos amostrados, nao de um raio curto.
-    pub fn sombra(&mut self, lado: usize) -> Result<Vec<f32>, String> {
-        let chave_sol = match &self.astronomia {
-            // t em 0,001 dia e fase em 0,01 rad: arrastar o controle
-            // de tempo nao recalcula a varredura a cada passo fino
-            Some(a) => {
-                let mut q = *a;
-                q.t_dias = (q.t_dias * 1000.0).round() / 1000.0;
-                q.fase_rotacao_rad = (q.fase_rotacao_rad * 100.0).round() / 100.0;
-                ishtar::fnv1a64(format!("astro{q:?}").as_bytes())
-            }
-            None => ishtar::fnv1a64(
-                format!("hora{}", (self.hora * 10.0).round() as i32).as_bytes(),
-            ),
-        };
-        let chave = (lado, chave_sol);
+    /// Visibilidade Vk de um sol na grade pedida, fracao do disco
+    /// visivel por celula com sombra de terreno e copas daquele
+    /// sol, cache por direcao quantizada em 0,25 grau: mapa so
+    /// recalcula quando o sol move mais que cerca de 0,25 grau,
+    /// receita dos amigos. Sol com elevacao ate -0,27 grau nao
+    /// entra na soma e devolve zeros sem varredura.
+    pub fn sombra_sol(&mut self, lado: usize, elev: f32, azim: f32) -> Result<Vec<f32>, String> {
+        if (elev as f64) <= -0.27f64.to_radians() {
+            return Ok(vec![0.0; lado * lado]);
+        }
+        let passo = 0.25f64.to_radians();
+        let chave = (
+            lado,
+            ((elev as f64) / passo).round() as i64,
+            (((azim as f64).rem_euclid(std::f64::consts::TAU)) / passo).round() as i64,
+            self.semente,
+        );
         if let Some(v) = self.sombra_cache.get(&chave) {
             return Ok(v.clone());
         }
-        let (elev, azim, _) = self.sol_atual()?;
         let mundo_m = self.mundo.mundo_m as f64;
         let mar_m = self.mundo.mar_m as f64;
-        let vis = if lado == self.mundo.n {
+        let mut vis = if lado == self.mundo.n {
             ishtar::sombra_solar(&self.campos(), elev, azim)?
         } else {
             let cp = self.campos_preview(lado);
@@ -788,13 +916,10 @@ impl Servidor {
             };
             ishtar::sombra_solar(&campos, elev, azim)?
         };
-        let mut vis = vis;
         // Copas das arvores do scatter dela ocluem com transmitancia
-        // de folhagem, buckets de chunk no Fortran e cache por hora
-        // e lado aqui: voo nao recalcula sombra por quadro.
-        // M adaptativo: no maximo cerca de 12 mil copas por chamada,
-        // amostra deterministica pelo indice, para o voo nao pagar
-        // a floresta inteira a cada hora.
+        // de folhagem na direcao deste sol, buckets de chunk no
+        // Fortran. M adaptativo: no maximo cerca de 12 mil copas
+        // por chamada, amostra deterministica pelo indice.
         let total_arvores = self.total_arvores().max(1);
         let passo_copa = (total_arvores / 12_000).max(1);
         let copas: Vec<ishtar::Copa> = self
@@ -826,8 +951,68 @@ impl Servidor {
             };
             ishtar::sombra_copas(&campos, &copas, elev, azim, &mut vis)?;
         }
+        // Teto simples do cache: tempo acelerado gira o sol e cada
+        // balde de 0,25 grau guarda um mapa; despeja tudo ao passar
+        // de 64 mapas, declarado, em vez de crescer sem limite.
+        if self.sombra_cache.len() >= 64 {
+            self.sombra_cache.clear();
+        }
         self.sombra_cache.insert(chave, vis.clone());
         Ok(vis)
+    }
+
+    /// Vk de cada sol atual, na mesma ordem de `sois_atuais`.
+    /// Custo linear no numero de sois acima de -0,27 grau, cada
+    /// um com seu cache de 0,25 grau.
+    pub fn sombras_sois(&mut self, lado: usize) -> Result<Vec<Vec<f32>>, String> {
+        let sois = self.sois_atuais()?;
+        let mut saida = Vec::with_capacity(sois.len());
+        for sol in &sois {
+            saida.push(self.sombra_sol(lado, sol.elevacao_rad, sol.azimute_rad)?);
+        }
+        Ok(saida)
+    }
+
+    /// Visibilidade combinada ponderada pela intensidade e pela
+    /// fracao do disco de cada sol, para camada de sombra e fator
+    /// de ambiente. A direta de verdade soma por sol no Fortran,
+    /// isto aqui e so o resumo de um canal.
+    pub fn sombra(&mut self, lado: usize) -> Result<Vec<f32>, String> {
+        let sois = self.sois_atuais()?;
+        let sombras = self.sombras_sois(lado)?;
+        Ok(combinar_sombras(&sois, &sombras, lado * lado))
+    }
+
+    /// Terreno iluminado somando a direta de cada sol no Fortran,
+    /// Ld = rho/pi soma_k Ek Tatm,k Tnuvem,k Vk max(0, N.sk), com
+    /// Tatm e Tnuvem dobrados na intensidade relativa declarada e
+    /// Vk de terreno e copas daquele sol. Ambiente azulado pos
+    /// pela visibilidade combinada.
+    pub fn terreno_iluminado(&mut self, lado: usize) -> Result<Textura, String> {
+        let sois = self.sois_atuais()?;
+        let sombras = self.sombras_sois(lado)?;
+        let iluminacoes: Vec<SolIluminacao> = sois.iter().map(|s| s.iluminacao()).collect();
+        let mundo_m = self.mundo.mundo_m as f64;
+        let mar_m = self.mundo.mar_m as f64;
+        let mut base = if lado == self.mundo.n {
+            ishtar::gerar_campos_sois(&self.campos(), &iluminacoes, &sombras)?
+        } else {
+            let cp = self.campos_preview(lado);
+            let campos = CamposEnki {
+                n: cp.n,
+                mundo_m,
+                mar_m,
+                height: &cp.height,
+                river: &cp.river,
+                temp: &cp.temp,
+                humid: &cp.humid,
+                mask: &cp.mask,
+            };
+            ishtar::gerar_campos_sois(&campos, &iluminacoes, &sombras)?
+        };
+        let combinada = combinar_sombras(&sois, &sombras, lado * lado);
+        aplicar_vis_luz(&mut base, &combinada);
+        Ok(base)
     }
 
     fn textura_sombra(&mut self, lado: usize, base: Textura) -> Result<Textura, String> {
@@ -915,7 +1100,7 @@ impl Servidor {
         if camada == Camada::Ceu {
             return self.textura_ceu(192, 96);
         }
-        let (elev, azim, intensidade) = self.sol_atual()?;
+        let (elev, azim, _) = self.sol_atual()?;
         // agua de preview pelo mecanismo, com cache por seed e hora
         let agua = if matches!(camada, Camada::Agua | Camada::Composto) {
             let mut pedido = Pedido::novo(Tipo::Agua, self.semente, lado as u32, lado as u32);
@@ -958,7 +1143,9 @@ impl Servidor {
         let semente = self.semente;
         // Sombra com copas em cache por hora e lado, aplicada ao
         // composto e a iluminacao do preview sem custo por quadro.
-        let vis_sombra = if matches!(camada, Camada::Composto | Camada::Iluminacao) {
+        // Vk combinado entra tambem na agua: segundo sol atras do
+        // morro nao ilumina a superficie, receita dos amigos.
+        let vis_sombra = if matches!(camada, Camada::Composto | Camada::Iluminacao | Camada::Agua) {
             Some(self.sombra(lado)?)
         } else {
             None
@@ -974,15 +1161,19 @@ impl Servidor {
             humid: &cp.humid,
             mask: &cp.mask,
         };
-        let misturar = |mut base: Textura, agua: &Textura| -> Textura {
+        let misturar = |mut base: Textura, agua: &Textura, vis: Option<&[f32]>| -> Textura {
             for k in 0..lado * lado {
                 if cp.mask[k] == 1 && cp.profundidade[k] > 0.05 {
                     let prof = cp.profundidade[k].clamp(0.0, 60.0) / 60.0;
                     let peso = 0.55 + prof * 0.45;
+                    // Esol e brilho da agua escalam pelo Vk
+                    // combinado da celula, ambiente de ceu fica.
+                    let vk = vis.map(|v| v.get(k).copied().unwrap_or(1.0)).unwrap_or(1.0);
+                    let fator_agua = 0.35 + 0.65 * vk.clamp(0.0, 1.0);
                     for canal in 0..3 {
-                        let a = agua.rgba[k * 4 + canal] as f32;
+                        let a = agua.rgba[k * 4 + canal] as f32 * fator_agua;
                         let b = base.rgba[k * 4 + canal] as f32;
-                        base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)) as u8;
+                        base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)).min(255.0) as u8;
                     }
                 }
             }
@@ -991,11 +1182,8 @@ impl Servidor {
         match camada {
             Camada::Tipo => ishtar::gerar_campos(&campos, false, elev, azim),
             Camada::Iluminacao => {
-                let mut base = ishtar::gerar_campos_sem_sombra(&campos, elev, azim)?;
-                if let Some(vis) = &vis_sombra {
-                    aplicar_vis_luz(&mut base, vis, intensidade);
-                }
-                Ok(base)
+                drop(campos);
+                self.terreno_iluminado(lado)
             }
             Camada::Agua => {
                 let mut rgba = vec![0u8; lado * lado * 4];
@@ -1009,7 +1197,7 @@ impl Servidor {
                     rgba,
                     tempo_geracao: std::time::Duration::ZERO,
                 };
-                Ok(misturar(base, agua.as_ref().unwrap()))
+                Ok(misturar(base, agua.as_ref().unwrap(), vis_sombra.as_deref()))
             }
             Camada::Arvores => {
                 let mut base = ishtar::gerar_campos(&campos, false, elev, azim)?;
@@ -1021,11 +1209,29 @@ impl Servidor {
                 Ok(aplicar_overlay(base, overlay.as_ref().unwrap()))
             }
             Camada::Composto => {
-                let mut base = ishtar::gerar_campos_sem_sombra(&campos, elev, azim)?;
-                if let Some(vis) = &vis_sombra {
-                    aplicar_vis_luz(&mut base, vis, intensidade);
-                }
-                let base = misturar(base, agua.as_ref().unwrap());
+                drop(campos);
+                let base = self.terreno_iluminado(lado)?;
+                let cp = self.campos_preview(lado);
+                let misturar2 = |mut base: Textura, agua: &Textura| -> Textura {
+                    for k in 0..lado * lado {
+                        if cp.mask[k] == 1 && cp.profundidade[k] > 0.05 {
+                            let prof = cp.profundidade[k].clamp(0.0, 60.0) / 60.0;
+                            let peso = 0.55 + prof * 0.45;
+                            let vk = vis_sombra.as_ref()
+                                .map(|v| v.get(k).copied().unwrap_or(1.0))
+                                .unwrap_or(1.0);
+                            let fator_agua = 0.35 + 0.65 * vk.clamp(0.0, 1.0);
+                            for canal in 0..3 {
+                                let a = agua.rgba[k * 4 + canal] as f32 * fator_agua;
+                                let b = base.rgba[k * 4 + canal] as f32;
+                                base.rgba[k * 4 + canal] =
+                                    (a * peso + b * (1.0 - peso)).min(255.0) as u8;
+                            }
+                        }
+                    }
+                    base
+                };
+                let base = misturar2(base, agua.as_ref().unwrap());
                 Ok(aplicar_overlay(base, overlay.as_ref().unwrap()))
             }
             Camada::Sombra => {
@@ -1126,7 +1332,7 @@ impl Servidor {
         let n = self.mundo.n as u32;
         match camada {
             Camada::Tipo => ishtar::gerar_campos(&self.campos(), false, elev, azim),
-            Camada::Iluminacao => ishtar::gerar_campos(&self.campos(), true, elev, azim),
+            Camada::Iluminacao => self.terreno_iluminado(self.mundo.n),
             Camada::Ceu => self.textura_ceu(512, 256),
             Camada::Agua => {
                 let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n, n);
@@ -1135,7 +1341,8 @@ impl Servidor {
                 pedido.astronomia = self.astronomia;
                 pedido.tempo = self.tempo_animacao;
                 let agua = self.mecanismo.atender(pedido)?.0;
-                Ok(self.misturar_agua(agua))
+                let vis = self.sombra(self.mundo.n)?;
+                Ok(self.misturar_agua(agua, Some(&vis)))
             }
             Camada::Arvores => {
                 let base = ishtar::gerar_campos(&self.campos(), false, elev, azim)?;
@@ -1171,10 +1378,68 @@ impl Servidor {
         pedido.sol_elev = elev;
         pedido.sol_azim = azim;
         pedido.genero_nuvem = self.genero_nuvem;
+        // Tempo simulado acumulado aplica uma vez aqui: vento
+        // acumulado por camada e transicao de cobertura andam o
+        // dt inteiro, sem recalcular ceu a cada quadro.
+        if self.tempo_atm_pendente_s > 0.0 {
+            if let Some(atm) = &mut self.tempo_atm {
+                atm.dt_sim = self.tempo_atm_pendente_s;
+                atm.reiniciar = false;
+            }
+            self.tempo_atm_pendente_s = 0.0;
+        }
         pedido.tempo_atm = self.tempo_atm;
+        // Vk do observador por sol no centro do mundo, declarado:
+        // o feixe crepuscular de cada sol respeita o morro entre
+        // o centro e ele. No 3D quem chama passa a celula da
+        // camera em textura_ceu_observador.
+        pedido.vis_feixe = self.vis_feixe_centro()?;
         // com astronomia, a efemeride posiciona sois e luas e a
         // chave completa do cache da Ishtar inclui a astronomia
         pedido.astronomia = self.astronomia;
+        Ok(self.mecanismo.atender(pedido)?.0)
+    }
+
+    /// Vk de cada sol numa celula da grade de lado dado, para o
+    /// feixe crepuscular do observador.
+    pub fn vis_feixe_celula(&mut self, lado: usize, i: usize, j: usize) -> Result<[f64; 4], String> {
+        let sombras = self.sombras_sois(lado)?;
+        let mut vk = [1.0f64; 4];
+        for (k, vis) in sombras.iter().enumerate().take(4) {
+            let idx = j.min(lado - 1) * lado + i.min(lado - 1);
+            vk[k] = vis.get(idx).copied().unwrap_or(1.0) as f64;
+        }
+        Ok(vk)
+    }
+
+    fn vis_feixe_centro(&mut self) -> Result<[f64; 4], String> {
+        self.vis_feixe_celula(256, 128, 128)
+    }
+
+    /// Panorama de ceu com Vk do observador dado, celula da
+    /// camera no 3D: mesmo caminho de textura_ceu, feixe de cada
+    /// sol atras do morro apagado.
+    pub fn textura_ceu_observador(
+        &mut self,
+        largura: u32,
+        altura: u32,
+        vis_feixe: [f64; 4],
+    ) -> Result<Textura, String> {
+        let (elev, azim, _) = self.sol_atual()?;
+        let mut pedido = Pedido::novo(Tipo::Ceu, self.semente, largura, altura);
+        pedido.sol_elev = elev;
+        pedido.sol_azim = azim;
+        pedido.genero_nuvem = self.genero_nuvem;
+        if self.tempo_atm_pendente_s > 0.0 {
+            if let Some(atm) = &mut self.tempo_atm {
+                atm.dt_sim = self.tempo_atm_pendente_s;
+                atm.reiniciar = false;
+            }
+            self.tempo_atm_pendente_s = 0.0;
+        }
+        pedido.tempo_atm = self.tempo_atm;
+        pedido.astronomia = self.astronomia;
+        pedido.vis_feixe = vis_feixe;
         Ok(self.mecanismo.atender(pedido)?.0)
     }
 
@@ -1189,64 +1454,46 @@ impl Servidor {
     /// textura devolvida tem 1024 de lado e o render 3D a reamostra.
     pub fn textura_terreno_ishtar(&mut self) -> Result<Textura, String> {
         const LADO_TERRENO_MAX: usize = 1024;
-        let (elev, azim, intensidade) = self.sol_atual()?;
+        let (elev, azim, _) = self.sol_atual()?;
         let n = self.mundo.n;
-        if n <= LADO_TERRENO_MAX {
-            let n32 = n as u32;
-            let mut base = ishtar::gerar_campos_sem_sombra(&self.campos(), elev, azim)?;
-            let vis = self.sombra(n)?;
-            aplicar_vis_luz(&mut base, &vis, intensidade);
-            let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n32, n32);
-            pedido.sol_elev = elev;
-            pedido.sol_azim = azim;
-            pedido.astronomia = self.astronomia;
-            pedido.tempo = self.hora;
-            let agua = self.mecanismo.atender(pedido)?.0;
-            return Ok(self.misturar_sobre(base, &agua));
-        }
-        let lado = LADO_TERRENO_MAX;
-        let semente = self.semente;
-        let mundo_m = self.mundo.mundo_m as f64;
-        let mar_m = self.mundo.mar_m as f64;
-        let mut pedido = Pedido::novo(Tipo::Agua, semente, lado as u32, lado as u32);
+        let lado = n.min(LADO_TERRENO_MAX);
+        let lado32 = lado as u32;
+        // Terreno somando a direta de cada sol com o Vk dele.
+        let mut base = self.terreno_iluminado(lado)?;
+        let vis = self.sombra(lado)?;
+        let mut pedido = Pedido::novo(Tipo::Agua, self.semente, lado32, lado32);
         pedido.sol_elev = elev;
         pedido.sol_azim = azim;
         pedido.astronomia = self.astronomia;
-        pedido.tempo = (self.hora * 2.0).round() / 2.0;
-        let agua = self.mecanismo.atender(pedido)?.0;
-        let cp = self.campos_preview(lado);
-        let campos = CamposEnki {
-            n: cp.n,
-            mundo_m,
-            mar_m,
-            height: &cp.height,
-            river: &cp.river,
-            temp: &cp.temp,
-            humid: &cp.humid,
-            mask: &cp.mask,
+        pedido.tempo = if n <= LADO_TERRENO_MAX {
+            self.hora
+        } else {
+            (self.hora * 2.0).round() / 2.0
         };
-        let mut base = ishtar::gerar_campos_sem_sombra(&campos, elev, azim)?;
-        drop(campos);
-        let vis = self.sombra(lado)?;
-        aplicar_vis_luz(&mut base, &vis, intensidade);
+        let agua = self.mecanismo.atender(pedido)?.0;
+        if n <= LADO_TERRENO_MAX {
+            return Ok(self.misturar_sobre(base, &agua, Some(&vis)));
+        }
         let cp = self.campos_preview(lado);
         for k in 0..lado * lado {
             if cp.mask[k] == 1 && cp.profundidade[k] > 0.05 {
                 let profundidade = cp.profundidade[k].clamp(0.0, 60.0) / 60.0;
                 let peso = 0.55 + profundidade * 0.45;
+                let vk = vis.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+                let fator_agua = 0.35 + 0.65 * vk;
                 for canal in 0..3 {
-                    let a = agua.rgba[k * 4 + canal] as f32;
+                    let a = agua.rgba[k * 4 + canal] as f32 * fator_agua;
                     let b = base.rgba[k * 4 + canal] as f32;
-                    base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)) as u8;
+                    base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)).min(255.0) as u8;
                 }
             }
         }
         Ok(base)
     }
 
-    fn misturar_agua(&self, agua: Textura) -> Textura {
+    fn misturar_agua(&self, agua: Textura, vis: Option<&[f32]>) -> Textura {
         let base = self.textura_cor_enki();
-        self.misturar_sobre(base, &agua)
+        self.misturar_sobre(base, &agua, vis)
     }
 
     fn textura_cor_enki(&self) -> Textura {
@@ -1270,16 +1517,21 @@ impl Servidor {
 
     /// Agua da Ishtar so onde a superficie dela tem profundidade.
     /// O campo `water` do Enki nao participa, e gabarito de teste.
-    fn misturar_sobre(&self, mut base: Textura, agua: &Textura) -> Textura {
+    fn misturar_sobre(&self, mut base: Textura, agua: &Textura, vis: Option<&[f32]>) -> Textura {
         let nn = self.mundo.n * self.mundo.n;
         for k in 0..nn {
             if self.mundo.mask[k] == 1 && self.superficie.profundidade[k] > 0.05 {
                 let profundidade = self.superficie.profundidade[k].clamp(0.0, 60.0) / 60.0;
                 let peso = 0.55 + profundidade * 0.45;
+                let vk = vis
+                    .map(|v| v.get(k).copied().unwrap_or(1.0))
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+                let fator_agua = 0.35 + 0.65 * vk;
                 for canal in 0..3 {
-                    let a = agua.rgba[k * 4 + canal] as f32;
+                    let a = agua.rgba[k * 4 + canal] as f32 * fator_agua;
                     let b = base.rgba[k * 4 + canal] as f32;
-                    base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)) as u8;
+                    base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)).min(255.0) as u8;
                 }
             }
         }
@@ -1686,6 +1938,98 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             ceu_depois == ceu_antigo,
             "astronomia desligada devolve o ceu antigo exato".to_string(),
         )?;
+    }
+
+
+    // Sombra por sol, relogio do simulador e editor de ceu.
+    {
+        servidor.astronomia = Astronomia::preset("dois-sois");
+        let sois = servidor.sois_atuais()?;
+        let sombras = servidor.sombras_sois(192)?;
+        let combinada = servidor.sombra(192)?;
+        let difere = sombras.len() == 2
+            && sombras[0].iter().zip(&sombras[1])
+                .any(|(a, b)| (a - b).abs() > 0.05);
+        conferir(
+            sois.len() == 2 && difere
+                && combinada.iter().all(|v| (0.0..=1.0).contains(v)),
+            format!(
+                "sombra por sol dois-sois: Vk dos dois diferem, combinada valida, pesos {:.3} e {:.3}",
+                sois[0].peso(), sois[1].peso()
+            ),
+        )?;
+        // Cache por 0,25 grau: mover 0,1 grau reusa o mapa exato,
+        // mover 1 grau recalcula.
+        let a = servidor.sombra_sol(192, 0.50, 0.70)?;
+        let b = servidor.sombra_sol(192, 0.50 + 0.1f32.to_radians(), 0.70)?;
+        conferir(
+            a == b,
+            "cache de sombra reusa mapa dentro de 0,25 grau".to_string(),
+        )?;
+        // Custo linear medido: 1, 2 e 4 sois em direcoes novas.
+        let mut tempos = Vec::new();
+        for n_sois in [1usize, 2, 4] {
+            let t = Instant::now();
+            for k in 0..n_sois {
+                let _ = servidor.sombra_sol(
+                    256,
+                    0.40 + 0.05 * k as f32 + 0.01 * n_sois as f32,
+                    0.30 + 0.70 * k as f32,
+                )?;
+            }
+            tempos.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "custo sombra por sol 256: 1 sol {:.1} ms, 2 sois {:.1} ms, 4 sois {:.1} ms",
+            tempos[0], tempos[1], tempos[2]
+        );
+        conferir(
+            tempos[2] < tempos[0] * 8.0 + 50.0,
+            format!(
+                "custo de sombra linear no numero de sois: {:.1} {:.1} {:.1} ms",
+                tempos[0], tempos[1], tempos[2]
+            ),
+        )?;
+        // Editor de ceu: quantidades e limites.
+        let mut editor = Astronomia::preset("galaxia").unwrap()
+            .com_quantidades(4, 3);
+        editor.ganho_galaxia = 5.0;
+        editor.cor_forte = 2.0;
+        editor.validar_editor();
+        servidor.astronomia = Some(editor);
+        let estado = servidor.estado_astronomia()?.expect("estado").clone();
+        conferir(
+            estado.sois.len() == 4 && estado.luas.len() == 3
+                && editor.ganho_galaxia <= 1.0 && editor.cor_forte <= 1.0,
+            "editor de ceu 4 sois 3 luas com limites validados".to_string(),
+        )?;
+        // Relogio: pausa nao anda, passo anda, velocidade multiplica.
+        servidor.astronomia = Astronomia::preset("dois-sois");
+        servidor.genero_nuvem = GeneroNuvem::Tempo;
+        servidor.tempo_atm = TempoAtmosferico::preset("convectivo");
+        servidor.hora = 10.0;
+        servidor.relogio_pausado = true;
+        servidor.relogio_velocidade = 3600.0;
+        let parado = servidor.avancar_relogio(10.0);
+        servidor.relogio_pausado = false;
+        let andou = servidor.avancar_relogio(1.0);
+        let hora_depois = servidor.hora;
+        servidor.passo_relogio(1800.0);
+        let ceu = servidor.textura_ceu(192, 96)?;
+        conferir(
+            parado == 0.0 && andou == 3600.0
+                && (hora_depois - 11.0).abs() < 0.01
+                && (servidor.hora - 11.5).abs() < 0.01
+                && !ceu.rgba.is_empty(),
+            format!(
+                "relogio do simulador pausa passo e velocidade: hora {:.2} simulado {:.0} s",
+                servidor.hora, servidor.tempo_simulado_s
+            ),
+        )?;
+        servidor.genero_nuvem = GeneroNuvem::Cumulus;
+        servidor.tempo_atm = None;
+        servidor.astronomia = None;
+        servidor.hora = 10.5;
     }
 
     // TCP em loopback, servidor e cliente juntos de verdade

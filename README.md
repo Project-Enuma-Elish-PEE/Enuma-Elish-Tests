@@ -610,7 +610,7 @@ GPU.
 
 ## Astronomia 0.11.0
 
-Ceu astronomico da Ishtar 0.10.0 no EET, receita dos amigos
+Ceu astronomico da Ishtar 0.11.0 no EET, receita dos amigos
 especialistas trazida por Mateus, credito generico: efemeride
 de Kepler posiciona sois e luas, rotacao do planeta com
 inclinacao de eixo e latitude, estrelas de magnitude e cor de
@@ -624,13 +624,14 @@ mudam.
 
 Presets `noite-limpa`, `dois-sois`, `lua-cheia`, `galaxia` e
 `por-do-sol-lua`, mais `desligada` na interface. Com preset
-ativo, a efemeride manda no panorama e o sol principal, maior
-intensidade ja descontado o eclipse, alimenta sombra do
-terreno, sombra de copas, iluminacao do composto e do terreno
-do 3D e o pedido de agua, com a direta escalada pela
-intensidade relativa ao sol de referencia. O segundo sol entra
-no ceu e na atmosfera da Ishtar; a sombra do terreno segue uma
-direcao so, a do principal, declarado. Sem preset, o caminho
+ativo, a efemeride manda no panorama e todos os sois somam:
+sombra calculada por sol com varredura no azimute de cada um,
+Vk fracao do disco visivel entrando em terreno, copas, agua
+2D e 3D, brilho e raios crepusculares, luz direta somada por
+sol com cor e intensidade relativas. Limite antigo de sombra
+so do sol principal removido em 2026-12-29 pela correcao dos
+amigos. Cache de sombra recalcula so quando o sol move mais
+de 0,25 grau. Sem preset, o caminho
 antigo fica intacto: hora do sol esferico declarado, e o smoke
 cobra o ceu desligado igual ao de antes, byte a byte no hash.
 
@@ -651,7 +652,7 @@ jogar3d. CLI em todos os comandos do EET:
 valor absoluto. Render, preview, shot3d, jogar3d, regiao em
 streaming e visao geral de mundo grande consomem o mesmo ceu
 astronomico. No 3D o panorama 1024x512 entra pelo `ENKI_SKY`
-como antes, com o cache de ceu subindo para v7 e o hash da
+como antes, com o cache de ceu subindo para v8 e o hash da
 astronomia inteira na chave, t e fase incluidos: preset ou
 tempo novo nunca reusa panorama velho, e o que a Haruna tinha
 fica preservado, resolucao cheia, LOD de props e janela de voo
@@ -660,9 +661,9 @@ a astronomia, e o cache de sombra do EET chaveia pela
 astronomia com t e fase quantizados.
 
 Dependencia: a Ishtar continua git com patch para o clone ao
-lado, padrao do repo. Enquanto a 0.10.0 nao sobe, o patch
+lado, padrao do repo. Enquanto a 0.11.0 nao sobe, o patch
 consome o working tree ao lado; depois do push dela, a
-dependencia git resolve a 0.10.0 e o patch so mantem o clone
+dependencia git resolve a 0.11.0 e o patch so mantem o clone
 ao lado como fonte, com o `run.sh` clonando se faltar.
 
 Medido nesta VM, fixture grade 384: smoke com 58 checagens em
@@ -683,10 +684,28 @@ escuras sobre horizonte laranja, terreno composto mais escuro
 e azulado; dois sois de dia com azul forte, brilho dos sois
 atras da nuvem e agua mais clara. Janela e quadro 3D nao
 verificados aqui, sem display nem adapter de GPU nesta VM: o
-shot3d preparou mundo, astronomia e panorama v7 dos dois
-presets e parou em erro limpo de adapter. No jogar3d o tempo
-astronomico fica parado no preset escolhido, sem avancar com
-o relogio do jogo, declarado.
+shot3d preparou mundo, astronomia e panorama v8 dos dois
+presets e parou em erro limpo de adapter. Relogio do simulador, nao do jogo: pausa, velocidade de 1 a
+86400 e passo, nas interfaces persistido e na CLI com
+--relogio-velocidade, --relogio-pausado e --passo-tempo.
+Tempo simulado alimenta hora do sol, efemeride, clima com
+vento acumulado e transicao de cobertura, agua e sombra por
+sol, com cache por chave de tempo. No jogar3d o ceu regenera
+em segundo plano a cada 600 s simulados e troca panorama e
+sois da agua sem travar o quadro, teclas P pausa, colchetes
+mudam a velocidade e ponto avanca 10 min; declarado: cor e
+sombra do terreno no voo seguem do preparo inicial. Comando
+tempo renderiza ceu e composto a cada passo acelerado.
+Editor de ceu completo nas interfaces da Ishtar e do EET,
+persistido: quantidade de sois e luas, intensidade de
+galaxia, nebulosa, estrelas e luar, exposicao, cor forte
+artistica, clima e tempo acelerado, padroes dos presets,
+limites validados, CLI equivalente e hash de cache incluindo
+tudo. Olhar para cima corrigido com passe de ceu proprio do
+EET usando a base verdadeira da camera, sem alterar o repo
+do Enki; polo do panorama sem leque na Ishtar. Janela e
+quadro 3D nao verificados aqui, sem display nem adapter de
+GPU nesta VM.
 
 ## Licenca
 

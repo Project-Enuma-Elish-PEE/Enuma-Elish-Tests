@@ -569,28 +569,40 @@ pub fn render_regiao(stream: &MundoStream, op: &OpcoesStream) -> Result<Vec<Path
     let chunk = op.chunk.clamp(64, 1024).min(lado);
     let i_ini = centro_i - lado as i64 / 2;
     let j_ini = centro_j - lado as i64 / 2;
-    // sol principal da efemeride quando ha astronomia, sol da
-    // hora no caminho antigo
-    let (elev, azim) = match &op.astronomia {
+    // Todos os sois da efemeride somando, sol da hora no caminho
+    // antigo: sombra por sol tambem na regiao em streaming.
+    let sois: Vec<crate::SolAtual> = match &op.astronomia {
         Some(astro) => {
             let estado = ishtar::definir_astronomia(astro)?;
-            let principal = estado
+            println!(
+                "astronomia na regiao: {} sois {} luas somando sombra e luz",
+                estado.sois.len(),
+                estado.luas.len()
+            );
+            estado
                 .sois
                 .iter()
-                .max_by(|a, b| a.intensidade.total_cmp(&b.intensidade))
-                .ok_or("efemeride sem sol")?;
-            println!(
-                "astronomia na regiao: {} sois {} luas, sol principal elev {:.2} rad azim {:.2} rad intensidade {:.3}",
-                estado.sois.len(),
-                estado.luas.len(),
-                principal.elevacao_rad,
-                principal.azimute_rad,
-                principal.intensidade
-            );
-            (principal.elevacao_rad as f32, principal.azimute_rad as f32)
+                .map(|sol| crate::SolAtual {
+                    elevacao_rad: sol.elevacao_rad as f32,
+                    azimute_rad: sol.azimute_rad as f32,
+                    intensidade_relativa: (sol.intensidade / 20.0) as f32,
+                    cor: [sol.cor[0] as f32, sol.cor[1] as f32, sol.cor[2] as f32],
+                    direcao: sol.direcao,
+                })
+                .collect()
         }
-        None => sol_da_hora(op.hora),
+        None => {
+            let (elev, azim) = sol_da_hora(op.hora);
+            vec![crate::SolAtual {
+                elevacao_rad: elev,
+                azimute_rad: azim,
+                intensidade_relativa: 1.0,
+                cor: [1.0, 1.0, 1.0],
+                direcao: [0.0, 1.0, 0.0],
+            }]
+        }
     };
+    let (elev, azim) = (sois[0].elevacao_rad, sois[0].azimute_rad);
     let celula = stream.cab.celula_m() as f64;
 
     let mut cache = CacheChunks::novo(op.cache_bytes);
@@ -632,7 +644,15 @@ pub fn render_regiao(stream: &MundoStream, op: &OpcoesStream) -> Result<Vec<Path
         let mundo_m = celula * (lado_chunk as f64 - 1.0);
         let campos = regiao.campos(mundo_m, stream.cab.mar_m as f64);
         let tex_tipo = ishtar::gerar_campos(&campos, false, elev, azim)?;
-        let tex_luz = ishtar::gerar_campos(&campos, true, elev, azim)?;
+        let sombras: Vec<Vec<f32>> = sois
+            .iter()
+            .map(|sol| ishtar::sombra_solar(&campos, sol.elevacao_rad, sol.azimute_rad))
+            .collect::<Result<_, _>>()?;
+        let iluminacoes: Vec<ishtar::SolIluminacao> =
+            sois.iter().map(|sol| sol.iluminacao()).collect();
+        let tex_luz = ishtar::gerar_campos_sois(&campos, &iluminacoes, &sombras)?;
+        let vis_combinada =
+            crate::combinar_sombras(&sois, &sombras, lado_chunk * lado_chunk);
         let superficie = ishtar::superficie_agua(&campos)?;
         let mut pedido_agua = Pedido::novo(Tipo::Agua, op.semente, lado_chunk as u32, lado_chunk as u32);
         pedido_agua.sol_elev = elev;
@@ -645,10 +665,12 @@ pub fn render_regiao(stream: &MundoStream, op: &OpcoesStream) -> Result<Vec<Path
             if regiao.mask[k] == 1 && superficie.profundidade[k] > 0.05 {
                 let profundidade = superficie.profundidade[k].clamp(0.0, 60.0) / 60.0;
                 let peso = 0.55 + profundidade * 0.45;
+                let vk = vis_combinada.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+                let fator_agua = 0.35 + 0.65 * vk;
                 for canal in 0..3 {
-                    let a = agua.rgba[k * 4 + canal] as f32;
+                    let a = agua.rgba[k * 4 + canal] as f32 * fator_agua;
                     let b = base.rgba[k * 4 + canal] as f32;
-                    base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)) as u8;
+                    base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)).min(255.0) as u8;
                 }
             }
         }

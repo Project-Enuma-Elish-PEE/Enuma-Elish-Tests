@@ -54,12 +54,22 @@ fn fresnel_agua(cos_theta: f32) -> f32 {
 
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
-  // Adveccao: a normal e a espuma andam com a velocidade do fluxo,
-  // tempo modulado para o padrao nao esticar sem fim.
-  let tempo = cam.sun.w % 32.0;
-  let uv = (i.wp.xz - i.fluxo * tempo) / cam.params.y;
-  let cor_tex = textureSample(tex_cor, amost, uv).rgb;
-  let n_enc = textureSample(tex_normal, amost, uv).rgb;
+  // Adveccao em duas fases com mistura, estilo flow map: a normal
+  // e a espuma andam com a velocidade do fluxo sem salto quando o
+  // tempo fecha o ciclo. Lago quase parado ganha deriva de vento,
+  // rio corre na direcao da vazao.
+  let vel_fluxo = length(i.fluxo);
+  let vento = vec2<f32>(0.9, 0.4) * (1.0 - clamp(vel_fluxo / 1.5, 0.0, 1.0));
+  let deriva = i.fluxo + vento;
+  let ciclo = 16.0;
+  let fase = fract(cam.sun.w / ciclo);
+  let uv0 = (i.wp.xz - deriva * (fase * ciclo)) / cam.params.y;
+  let uv1 = (i.wp.xz - deriva * ((fase - 1.0) * ciclo)) / cam.params.y;
+  let uv = uv0;
+  let cor_tex = mix(textureSample(tex_cor, amost, uv0).rgb,
+                    textureSample(tex_cor, amost, uv1).rgb, fase);
+  let n_enc = mix(textureSample(tex_normal, amost, uv0).rgb,
+                  textureSample(tex_normal, amost, uv1).rgb, fase);
   let dcam = distance(i.wp, cam.eye.xyz);
   let n_bruta = normalize(n_enc * 2.0 - vec3<f32>(1.0));
   let n = normalize(mix(vec3<f32>(0.0, 1.0, 0.0), n_bruta, exp(-dcam / 1500.0)));

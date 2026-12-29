@@ -483,6 +483,11 @@ pub struct Servidor {
     pub superficie: SuperficieAgua,
     /// Fluxo da agua da Ishtar em m/s por celula, calculado uma vez.
     pub fluxo: ishtar::FluxoAgua,
+    /// Quedas dagua detectadas pela Ishtar, maior vazao primeiro.
+    pub quedas: Vec<ishtar::Queda>,
+    /// Tempo de animacao da agua em segundos, avanca na interface
+    /// e no 3D sem recalcular superficie nem fluxo.
+    pub tempo_animacao: f32,
     /// Cache de sombra por (lado, hora quantizada em 0,1 h).
     sombra_cache: HashMap<(usize, i32), Vec<f32>>,
     /// Campos amostrados por lado de preview, montados uma vez e
@@ -545,6 +550,16 @@ impl Servidor {
             fluxo.media_molhada(&superficie.profundidade),
             t_fluxo.elapsed().as_secs_f64() * 1000.0
         );
+        let t_quedas = Instant::now();
+        let quedas = ishtar::detectar_quedas(&campos, &superficie, &fluxo, 4096)
+            .expect("quedas da Ishtar sobre o mundo carregado");
+        println!(
+            "quedas dagua Ishtar: {} bordas, vazao total {:.1} m3/s, maior {:.1} m3/s, {:.1} ms",
+            quedas.len(),
+            quedas.iter().map(|q| q.vazao as f64).sum::<f64>(),
+            quedas.first().map(|q| q.vazao).unwrap_or(0.0),
+            t_quedas.elapsed().as_secs_f64() * 1000.0
+        );
         println!(
             "tempo servidor: clone campos {:.1} ms, scatter {} props {:.1} ms, superficie agua {:.1} ms",
             t_clone.as_secs_f64() * 1000.0,
@@ -562,6 +577,8 @@ impl Servidor {
             props,
             superficie,
             fluxo,
+            quedas,
+            tempo_animacao: 0.0,
             sombra_cache: HashMap::new(),
             preview_cache: HashMap::new(),
             overlay_cache: HashMap::new(),
@@ -743,13 +760,19 @@ impl Servidor {
         Ok(tex)
     }
 
-    fn textura_fluxo(semente: i64, lado: usize, vx: &[f32], vy: &[f32], prof: &[f32]) -> Textura {
+    fn textura_fluxo(semente: i64, lado: usize, vx: &[f32], vy: &[f32], prof: &[f32], tempo: f32) -> Textura {
         let mut rgba = vec![0u8; lado * lado * 4];
         for k in 0..lado * lado {
             let (mut r, mut g, mut b) = (24u8, 28u8, 34u8);
             if prof.get(k).copied().unwrap_or(0.0) > 0.05 {
                 let (x, y) = (vx[k], vy[k]);
                 let vel = (x * x + y * y).sqrt();
+                // Listra de espuma advectada: fase anda com a
+                // velocidade local, rio rapido corre, lago parado
+                // quase nao mexe. Posicao em celulas da camada.
+                let (px, py) = ((k % lado) as f32, (k / lado) as f32);
+                let fase = (px * x + py * y) * 0.35 - tempo * vel * 2.2;
+                let listra = (fase.sin() * 0.5 + 0.5).powf(3.0);
                 // direcao em cor, magnitude em brilho: leste vermelho,
                 // sul verde, velocidade satura em 3 m/s
                 let t = (vel / 3.0).clamp(0.0, 1.0);
@@ -759,6 +782,10 @@ impl Servidor {
                 if vel < 0.02 {
                     r = 30; g = 70; b = 110;
                 }
+                let espuma = (listra * (vel / 1.5).clamp(0.0, 1.0) * 150.0) as u8;
+                r = r.saturating_add(espuma);
+                g = g.saturating_add(espuma);
+                b = b.saturating_add(espuma);
             }
             rgba[k * 4] = r; rgba[k * 4 + 1] = g; rgba[k * 4 + 2] = b;
             rgba[k * 4 + 3] = 255;
@@ -774,6 +801,13 @@ impl Servidor {
     /// em `lado`, ceu em metade disso, marcas escaladas. E o caminho
     /// da interface ao vivo; `camada` continua grade cheia.
     pub fn camada_preview(&mut self, camada: Camada, lado: usize) -> Result<Textura, String> {
+        self.camada_preview_tempo(camada, lado, self.tempo_animacao)
+    }
+
+    /// Camada de preview num tempo de animacao dado: agua e fluxo
+    /// andam com a vazao, o resto nao muda. E o caminho da
+    /// sequencia de quadros e do timer da interface.
+    pub fn camada_preview_tempo(&mut self, camada: Camada, lado: usize, tempo: f32) -> Result<Textura, String> {
         let lado = lado.clamp(64, 2048);
         if camada == Camada::Ceu {
             return self.textura_ceu(192, 96);
@@ -788,7 +822,9 @@ impl Servidor {
             let (elev_q, azim_q) = sol_da_hora(hora_q);
             pedido.sol_elev = elev_q;
             pedido.sol_azim = azim_q;
-            pedido.tempo = hora_q;
+            // tempo de animacao, nao a hora: a textura de agua anda
+            // a cada quadro do timer sem regenerar superficie.
+            pedido.tempo = tempo;
             Some(self.mecanismo.atender(pedido)?.0)
         } else {
             None
@@ -893,6 +929,7 @@ impl Servidor {
                 &cp.fluxo_vx.clone(),
                 &cp.fluxo_vy.clone(),
                 &cp.profundidade.clone(),
+                tempo,
             )),
             Camada::Ceu => unreachable!(),
         }
@@ -983,7 +1020,7 @@ impl Servidor {
                 let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n, n);
                 pedido.sol_elev = elev;
                 pedido.sol_azim = azim;
-                pedido.tempo = self.hora;
+                pedido.tempo = self.tempo_animacao;
                 let agua = self.mecanismo.atender(pedido)?.0;
                 Ok(self.misturar_agua(agua))
             }
@@ -1006,6 +1043,7 @@ impl Servidor {
                 &self.fluxo.vx.clone(),
                 &self.fluxo.vy.clone(),
                 &self.superficie.profundidade.clone(),
+                self.tempo_animacao,
             )),
         }
     }
@@ -1298,6 +1336,54 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             servidor.fluxo.media_molhada(&servidor.superficie.profundidade)
         ),
     )?;
+    conferir(
+        servidor.quedas.iter().all(|q| q.altura > 1.0 && q.vazao > 0.0
+            && q.topo > q.fundo),
+        format!(
+            "quedas dagua {} bordas, vazao total {:.1} m3/s, maior {:.1} m3/s",
+            servidor.quedas.len(),
+            servidor.quedas.iter().map(|q| q.vazao as f64).sum::<f64>(),
+            servidor.quedas.first().map(|q| q.vazao).unwrap_or(0.0)
+        ),
+    )?;
+    // Movimento visivel: mesma camada em dois tempos de animacao
+    // difere onde ha vazao, sem recalcular superficie nem fluxo.
+    {
+        let a = servidor.camada_preview_tempo(Camada::Fluxo, 384, 0.0)?;
+        let b = servidor.camada_preview_tempo(Camada::Fluxo, 384, 1.0)?;
+        let dif: f64 = a.rgba.iter().zip(&b.rgba)
+            .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as f64)
+            .sum::<f64>() / a.rgba.len() as f64;
+        conferir(
+            dif > 0.01,
+            format!("fluxo visivelmente se movendo, diferenca media t0 para t1 {dif:.3} por canal"),
+        )?;
+        let a = servidor.camada_preview_tempo(Camada::Agua, 384, 0.0)?;
+        let b = servidor.camada_preview_tempo(Camada::Agua, 384, 1.0)?;
+        let dif: f64 = a.rgba.iter().zip(&b.rgba)
+            .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as f64)
+            .sum::<f64>() / a.rgba.len() as f64;
+        conferir(
+            dif > 0.001,
+            format!("agua visivelmente se movendo, diferenca media t0 para t1 {dif:.3} por canal"),
+        )?;
+    }
+    {
+        let t = Instant::now();
+        let (lamina, goticulas, bordas) =
+            crate::render3d::geometria_quedas(&servidor.quedas, crate::render3d::TETO_GOTICULAS);
+        conferir(
+            goticulas.len() <= crate::render3d::TETO_GOTICULAS
+                && (servidor.quedas.is_empty() || (!lamina.is_empty() && bordas > 0)),
+            format!(
+                "queda com lamina e goticulas: {} bordas agrupadas, {} goticulas de teto {}, geometria {:.1} ms",
+                bordas,
+                goticulas.len(),
+                crate::render3d::TETO_GOTICULAS,
+                t.elapsed().as_secs_f64() * 1000.0
+            ),
+        )?;
+    }
     conferir(
         servidor.marcas_arvores().len() == servidor.total_arvores(),
         "marcas da Ishtar so das arvores, uma por arvore".to_string(),

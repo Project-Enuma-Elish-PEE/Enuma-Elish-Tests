@@ -96,6 +96,17 @@ public final class Eet extends JFrame {
     private final JSpinner width = spin(1600, 640, 7680, 80, "0");
     private final JSpinner height = spin(900, 360, 4320, 60, "0");
     private final JCheckBox walk = new JCheckBox("Começar andando no chão (F alterna voar/andar)", false);
+    private final JCheckBox animacaoAgua = new JCheckBox("Água se movendo (vazão visível)", true);
+    private final JSpinner velocidadeTempo = spin(1.0, 0.1, 8.0, 0.1, "0.0");
+    private final JCheckBox goticulas = new JCheckBox("Gotículas nas quedas dágua", true);
+    private double tempoAgua = 0.0;
+    private final Timer aguaTimer = new Timer(180, e -> {
+        if (!animacaoAgua.isSelected()) return;
+        String c = String.valueOf(camada.getSelectedItem());
+        if (!c.equals("agua") && !c.equals("composto") && !c.equals("fluxo")) return;
+        tempoAgua += 0.18 * num(velocidadeTempo).doubleValue();
+        renderizar();
+    });
 
     // ---- ações e saída ----
     private final JButton play = new JButton("Jogar 3D");
@@ -185,6 +196,9 @@ public final class Eet extends JFrame {
         width.setValue((int) longCfg("width", 1600));
         height.setValue((int) longCfg("height", 900));
         walk.setSelected(Boolean.parseBoolean(cfg.getProperty("walk", "false")));
+        animacaoAgua.setSelected(Boolean.parseBoolean(cfg.getProperty("animacaoAgua", "true")));
+        velocidadeTempo.setValue(doubleCfg("velocidadeTempo", 1.0));
+        goticulas.setSelected(Boolean.parseBoolean(cfg.getProperty("goticulas", "true")));
         logFont = (int) longCfg("logFont", 12);
         for (String k : cfg.stringPropertyNames()) {
             if (k.startsWith("tune.")) tuning.put(k.substring(5), cfg.getProperty(k));
@@ -204,6 +218,8 @@ public final class Eet extends JFrame {
         log.setFont(new Font(Font.MONOSPACED, Font.PLAIN, logFont));
         horaValor.setText((hora.getValue() / 10.0) + "h");
         liveTimer.setRepeats(false);
+        aguaTimer.setRepeats(true);
+        aguaTimer.start();
         logTimer.setRepeats(true);
         validateTimer.setRepeats(false);
         refreshTimer.setRepeats(false);
@@ -288,6 +304,9 @@ public final class Eet extends JFrame {
         cfg.setProperty("width", String.valueOf(num(width).intValue()));
         cfg.setProperty("height", String.valueOf(num(height).intValue()));
         cfg.setProperty("walk", String.valueOf(walk.isSelected()));
+        cfg.setProperty("animacaoAgua", String.valueOf(animacaoAgua.isSelected()));
+        cfg.setProperty("velocidadeTempo", String.valueOf(num(velocidadeTempo).doubleValue()));
+        cfg.setProperty("goticulas", String.valueOf(goticulas.isSelected()));
         cfg.setProperty("logFont", String.valueOf(logFont));
         cfg.stringPropertyNames().stream().filter(k -> k.startsWith("tune.")).toList()
             .forEach(cfg::remove);
@@ -425,6 +444,9 @@ public final class Eet extends JFrame {
         y = row(p, "Camada", camada, y);
         y = row(p, "Gênero de nuvem (céu)", genero, y);
         y = row(p, "", aoVivo, y);
+        y = row(p, "", animacaoAgua, y);
+        y = row(p, "Velocidade do tempo da água", velocidadeTempo, y);
+        y = row(p, "", goticulas, y);
         y = section(p, "Visualização 3D", y);
         y = row(p, "Malha máxima (vértices)", mesh, y);
         y = row(p, "Distância de vista (m, 0 = auto)", view, y);
@@ -999,6 +1021,10 @@ public final class Eet extends JFrame {
         comando.add("--h");
         comando.add(String.valueOf(num(height).intValue()));
         if (walk.isSelected()) comando.add("--walk");
+        comando.add(animacaoAgua.isSelected() ? "--animacao" : "--sem-animacao");
+        comando.add("--velocidade-tempo");
+        comando.add(String.format(Locale.ROOT, "%.2f", num(velocidadeTempo).doubleValue()));
+        comando.add(goticulas.isSelected() ? "--goticulas" : "--sem-goticulas");
         tuning.forEach((k, v) -> {
             comando.add("--set");
             comando.add(k + "=" + v);
@@ -1035,7 +1061,8 @@ public final class Eet extends JFrame {
         String pedido = "render " + (++previewSeq) + " " + camadaAtual + " "
             + num(seed).longValue() + " "
             + String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0) + " "
-            + genero.getSelectedItem() + " 384 " + pastaRender;
+            + genero.getSelectedItem() + " 384 " + pastaRender + " "
+            + String.format(Locale.ROOT, "%.3f", tempoAgua);
         if (previewBusy) {
             previewPending = pedido;
             status.setText(" preview pendente, vale o ultimo pedido");

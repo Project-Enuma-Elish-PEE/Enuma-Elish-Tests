@@ -47,6 +47,11 @@ struct Opcoes {
     cache_mb: usize,
     fila: usize,
     stream: bool,
+    animacao: bool,
+    velocidade_tempo: f32,
+    goticulas: bool,
+    tempo: f32,
+    sequencia: usize,
 }
 
 impl Default for Opcoes {
@@ -74,6 +79,11 @@ impl Default for Opcoes {
             cache_mb: 256,
             fila: 8,
             stream: false,
+            animacao: true,
+            velocidade_tempo: 1.0,
+            goticulas: true,
+            tempo: 0.0,
+            sequencia: 0,
         }
     }
 }
@@ -119,6 +129,13 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
             "--cache-mb" | "--memoria-mb" => op.cache_mb = valor(&mut i)?.parse().map_err(|_| "cache-mb invalido")?,
             "--fila" => op.fila = valor(&mut i)?.parse().map_err(|_| "fila invalida")?,
             "--stream" => op.stream = true,
+            "--animacao" => op.animacao = true,
+            "--sem-animacao" => op.animacao = false,
+            "--goticulas" => op.goticulas = true,
+            "--sem-goticulas" => op.goticulas = false,
+            "--velocidade-tempo" => op.velocidade_tempo = valor(&mut i)?.parse().map_err(|_| "velocidade-tempo invalida")?,
+            "--tempo" => op.tempo = valor(&mut i)?.parse().map_err(|_| "tempo invalido")?,
+            "--sequencia" => op.sequencia = valor(&mut i)?.parse().map_err(|_| "sequencia invalida")?,
             outro => return Err(format!("opcao desconhecida {outro}")),
         }
         i += 1;
@@ -272,6 +289,39 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             }
             Ok(())
         }
+        "animacao" => {
+            let mut servidor = servidor_de(op)?;
+            std::fs::create_dir_all(&op.saida).map_err(|e| e.to_string())?;
+            let camada = Camada::de_nome(&op.camada)
+                .ok_or_else(|| format!("camada desconhecida {}", op.camada))?;
+            let passos = if op.sequencia == 0 { 4 } else { op.sequencia };
+            let lado = op.lado.min(1024);
+            let mut anterior: Option<Vec<u8>> = None;
+            for passo in 0..=passos {
+                let tempo = op.tempo + passo as f32 * 0.5;
+                let t = Instant::now();
+                let textura = servidor.camada_preview_tempo(camada, lado, tempo)?;
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                let dif = anterior.as_ref().map(|a| {
+                    textura.rgba.iter().zip(a)
+                        .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as f64)
+                        .sum::<f64>() / textura.rgba.len() as f64
+                }).unwrap_or(0.0);
+                let caminho = op.saida.join(format!("{}-tempo-{}.png", camada.nome(), passo));
+                ishtar::escrever_png(&textura, &caminho).map_err(|e| e.to_string())?;
+                println!(
+                    "animacao {} t {:.1} s diferenca do quadro anterior {:.3} por canal, camada {:.1} ms -> {}",
+                    camada.nome(), tempo, dif, ms, caminho.display()
+                );
+                anterior = Some(textura.rgba);
+            }
+            println!(
+                "quedas dagua: {} bordas, vazao total {:.1} m3/s",
+                servidor.quedas.len(),
+                servidor.quedas.iter().map(|q| q.vazao as f64).sum::<f64>()
+            );
+            Ok(())
+        }
         "preview-server" => preview_server(op),
         "smoke" => {
             let relatorio = smoke(op.semente)?;
@@ -350,6 +400,11 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 width: op.width,
                 height: op.height,
                 genero_nuvem: op.genero,
+                animacao: op.animacao,
+                velocidade_tempo: op.velocidade_tempo,
+                goticulas: op.goticulas,
+                tempo_animacao: op.tempo,
+                sequencia: op.sequencia,
             };
             if let Some(stream) = streaming_ativo(op)? {
                 // 3D sobre a regiao pedida, extraida por leitura
@@ -377,7 +432,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             Ok(())
         }
         outro => Err(format!(
-            "comando desconhecido {outro}. Use fixture, fixture-stream, render, stream, smoke, serve, cliente, shot3d ou jogar3d."
+            "comando desconhecido {outro}. Use fixture, fixture-stream, render, animacao, stream, smoke, serve, cliente, shot3d ou jogar3d."
         )),
     }
 }
@@ -385,7 +440,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
-        eprintln!("uso: eet <fixture|fixture-stream|render|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--walk] [--speed N] [--mesh N]");
+        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--walk] [--speed N] [--mesh N]");
         eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };
@@ -444,6 +499,8 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
             let genero = ishtar::GeneroNuvem::de_nome(f[5]).ok_or_else(|| "genero".to_string())?;
             let lado: usize = f[6].parse().map_err(|_| "lado")?;
             let pasta = PathBuf::from(f[7]);
+            let tempo: f32 = f.get(8).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            servidor.tempo_animacao = tempo;
             let t = Instant::now();
             let t_scatter = servidor.atualizar(seed, hora, genero);
             if t_scatter > 0.0 {

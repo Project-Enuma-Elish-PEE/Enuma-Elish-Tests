@@ -71,6 +71,16 @@ pub struct Opcoes3d {
     pub width: u32,
     pub height: u32,
     pub genero_nuvem: ishtar::GeneroNuvem,
+    /// Agua visivelmente se movendo: tempo de animacao avanca.
+    pub animacao: bool,
+    /// Velocidade do tempo da agua, 1 e tempo real.
+    pub velocidade_tempo: f32,
+    /// Goticulas das quedas dagua ligadas.
+    pub goticulas: bool,
+    /// Tempo de animacao inicial do shot3d, em segundos.
+    pub tempo_animacao: f32,
+    /// Quadros extras da sequencia de movimento no shot3d.
+    pub sequencia: usize,
 }
 
 impl Default for Opcoes3d {
@@ -88,6 +98,11 @@ impl Default for Opcoes3d {
             width: 1600,
             height: 900,
             genero_nuvem: ishtar::GeneroNuvem::Cumulus,
+            animacao: true,
+            velocidade_tempo: 1.0,
+            goticulas: true,
+            tempo_animacao: 3.0,
+            sequencia: 0,
         }
     }
 }
@@ -114,6 +129,8 @@ pub struct Preparado {
     pub textura_normal: ishtar::Textura,
     /// Elevacao e azimute do sol da hora escolhida.
     pub sol: (f32, f32),
+    /// Quedas dagua da Ishtar, maior vazao primeiro.
+    pub quedas: Vec<ishtar::Queda>,
 }
 
 /// Carrega o mundo, roda o scatter real dela dentro do `Servidor` e
@@ -273,6 +290,7 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         textura_agua,
         textura_normal,
         sol: (elev, azim),
+        quedas: servidor.quedas.clone(),
     };
     Ok((servidor, preparado))
 }
@@ -379,6 +397,139 @@ pub struct AguaIshtar {
     ib: wgpu::Buffer,
     icount: u32,
     sol: (f32, f32),
+    lamina_pipe: wgpu::RenderPipeline,
+    goticula_pipe: wgpu::RenderPipeline,
+    queda_bind: wgpu::BindGroup,
+    queda_uniform: wgpu::Buffer,
+    lamina_vb: wgpu::Buffer,
+    lamina_count: u32,
+    goticula_vb: wgpu::Buffer,
+    goticula_count: u32,
+    pub quedas_desenhadas: usize,
+}
+
+/// Teto de goticulas por quadro, nascimento proporcional a vazao.
+pub const TETO_GOTICULAS: usize = 20_000;
+/// Teto de bordas de queda com lamina desenhada.
+pub const TETO_QUEDAS: usize = 512;
+
+fn hash01(mut x: u64) -> f32 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    ((x >> 40) as f32) / 16_777_216.0
+}
+
+/// Geometria da queda: lamina curva do topo ao pe e instancias de
+/// goticula com origem, velocidade inicial, semente, vida, tamanho
+/// e y de impacto. Gerado uma vez na CPU; por quadro a GPU avalia
+/// a balistica do Fortran. Devolve lamina, goticulas e bordas.
+pub fn geometria_quedas(
+    quedas: &[ishtar::Queda],
+    teto_goticulas: usize,
+) -> (Vec<[f32; 7]>, Vec<[f32; 10]>, usize) {
+    // Agrupa bordas vizinhas da mesma queda: vale a de maior vazao
+    // num raio de duas larguras, senao cada celula da corredeira
+    // vira uma lamina sobreposta.
+    let mut bordas: Vec<&ishtar::Queda> = Vec::new();
+    for q in quedas {
+        let perto = bordas.iter().any(|b: &&ishtar::Queda| {
+            let dx = q.x - b.x;
+            let dz = q.z - b.z;
+            let raio = 2.0 * q.largura.max(b.largura);
+            dx * dx + dz * dz < raio * raio
+        });
+        if !perto {
+            bordas.push(q);
+            if bordas.len() >= TETO_QUEDAS {
+                break;
+            }
+        }
+    }
+    let mut lamina: Vec<[f32; 7]> = Vec::new();
+    let vazao_max = bordas.iter().map(|q| q.vazao).fold(0.0f32, f32::max).max(1e-6);
+    for q in &bordas {
+        let (px, pz) = (-q.dir_z, q.dir_x);
+        let meia = q.largura * 0.55;
+        // tres faixas: labio, meio afastado e pe avancado, curva
+        // de projetil simplificada da lamina
+        let faixas = [
+            (0.0f32, q.topo, 0.0f32),
+            (0.45, q.topo - q.altura * 0.45, 0.35),
+            (1.0, q.fundo + 0.15, 0.8),
+        ];
+        let mut pontos: Vec<[f32; 7]> = Vec::new();
+        for (v, y, avanco) in faixas {
+            for lado in [-1.0f32, 1.0] {
+                pontos.push([
+                    q.x + px * meia * lado + q.dir_x * avanco * q.largura * 0.3,
+                    y,
+                    q.z + pz * meia * lado + q.dir_z * avanco * q.largura * 0.3,
+                    (lado + 1.0) / 2.0,
+                    v,
+                    (q.vazao / vazao_max).sqrt(),
+                    q.altura,
+                ]);
+            }
+        }
+        for f in 0..2 {
+            let (a, b, c, d) = (pontos[f * 2], pontos[f * 2 + 1], pontos[f * 2 + 2], pontos[f * 2 + 3]);
+            lamina.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+    // Nascimento proporcional a raiz da vazao: queda grande ganha
+    // mais goticulas sem estourar o teto nem apagar a pequena.
+    let pesos: Vec<f32> = bordas.iter().map(|q| q.vazao.max(0.01).sqrt()).collect();
+    let peso_total: f32 = pesos.iter().sum();
+    let mut goticulas: Vec<[f32; 10]> = Vec::new();
+    for (qi, q) in bordas.iter().enumerate() {
+        if peso_total <= 0.0 || teto_goticulas == 0 {
+            break;
+        }
+        let conta = ((teto_goticulas as f32 * pesos[qi] / peso_total) as usize)
+            .clamp(6, 600)
+            .min(teto_goticulas.saturating_sub(goticulas.len()));
+        let (px, pz) = (-q.dir_z, q.dir_x);
+        let vida_queda = ((2.0 * q.altura.max(0.5) / 9.81).sqrt() * 1.15).clamp(0.35, 3.0);
+        for k in 0..conta {
+            let semente = hash01((qi as u64 + 1) * 1_000_003 + k as u64 * 97);
+            let lateral = (hash01(k as u64 * 131 + qi as u64) - 0.5) * q.largura;
+            if semente > 0.82 {
+                // respingo no pe: nasce no impacto e sobe pouco,
+                // espuma viva onde a lamina bate
+                goticulas.push([
+                    q.x + px * lateral + q.dir_x * q.largura * 0.25,
+                    q.fundo + 0.2,
+                    q.z + pz * lateral + q.dir_z * q.largura * 0.25,
+                    q.dir_x * (0.5 + semente) + px * (semente - 0.5),
+                    1.2 + 2.2 * hash01(k as u64 * 17 + 3),
+                    q.dir_z * (0.5 + semente) + pz * (semente - 0.5),
+                    semente,
+                    0.45 + 0.4 * hash01(k as u64 * 29 + 5),
+                    0.10 + 0.16 * hash01(k as u64 * 41 + 7),
+                    q.fundo,
+                ]);
+            } else {
+                let vel = q.velocidade.clamp(0.3, 4.0);
+                goticulas.push([
+                    q.x + px * lateral,
+                    q.topo + 0.05,
+                    q.z + pz * lateral,
+                    q.dir_x * vel + px * (semente - 0.5) * 0.6,
+                    0.25 * hash01(k as u64 * 53 + 11),
+                    q.dir_z * vel + pz * (semente - 0.5) * 0.6,
+                    semente,
+                    vida_queda,
+                    0.07 + 0.13 * hash01(k as u64 * 67 + 13),
+                    q.fundo,
+                ]);
+            }
+        }
+        if goticulas.len() >= teto_goticulas {
+            break;
+        }
+    }
+    (lamina, goticulas, bordas.len())
 }
 
 fn subir_textura(r: &Renderer, textura: &ishtar::Textura, rotulo: &str) -> wgpu::TextureView {
@@ -620,6 +771,142 @@ impl AguaIshtar {
             multiview_mask: None,
             cache: None,
         });
+        // Queda dagua: lamina e goticulas, geometria uma vez e
+        // balistica na GPU por quadro, sem upload nem passo de CPU.
+        let t_queda = Instant::now();
+        let (lamina, goticulas, bordas) = geometria_quedas(&prep.quedas, TETO_GOTICULAS);
+        println!(
+            "queda dagua Ishtar: {} bordas com lamina, {} goticulas (teto {}), geometria {:.1} ms",
+            bordas,
+            goticulas.len(),
+            TETO_GOTICULAS,
+            t_queda.elapsed().as_secs_f64() * 1000.0
+        );
+        let buffer_f32 = |rotulo: &str, dados: &[[f32; 7]]| -> wgpu::Buffer {
+            let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(rotulo),
+                size: (dados.len().max(1) * 28) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bytes: Vec<u8> = dados.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+            if !bytes.is_empty() {
+                r.queue.write_buffer(&buf, 0, &bytes);
+            }
+            buf
+        };
+        let lamina_vb = buffer_f32("queda-lamina-vb", &lamina);
+        let goticula_vb = {
+            let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("queda-goticula-vb"),
+                size: (goticulas.len().max(1) * 40) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bytes: Vec<u8> = goticulas.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+            if !bytes.is_empty() {
+                r.queue.write_buffer(&buf, 0, &bytes);
+            }
+            buf
+        };
+        let queda_uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("queda-uniform"),
+            size: 144,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let queda_bgl = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("queda-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let queda_bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("queda-bind"),
+            layout: &queda_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: queda_uniform.as_entire_binding(),
+            }],
+        });
+        let queda_layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("queda-layout"),
+            bind_group_layouts: &[Some(&queda_bgl)],
+            immediate_size: 0,
+        });
+        let queda_sh = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("queda-ishtar"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("queda_ishtar.wgsl").into()),
+        });
+        let alvo = [Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let profundidade = Some(wgpu::DepthStencilState {
+            format: enki::render::DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        });
+        let lamina_pipe = r.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("queda-lamina-pipe"),
+            layout: Some(&queda_layout),
+            vertex: wgpu::VertexState {
+                module: &queda_sh,
+                entry_point: Some("vs_lamina"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 28,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x2],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &queda_sh,
+                entry_point: Some("fs_lamina"),
+                targets: &alvo,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: profundidade.clone(),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let goticula_pipe = r.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("queda-goticula-pipe"),
+            layout: Some(&queda_layout),
+            vertex: wgpu::VertexState {
+                module: &queda_sh,
+                entry_point: Some("vs_goticula"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 40,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &queda_sh,
+                entry_point: Some("fs_goticula"),
+                targets: &alvo,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: profundidade,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         AguaIshtar {
             pipe,
             bind,
@@ -628,6 +915,15 @@ impl AguaIshtar {
             ib,
             icount: idx.len() as u32,
             sol: prep.sol,
+            lamina_pipe,
+            goticula_pipe,
+            queda_bind,
+            queda_uniform,
+            lamina_vb,
+            lamina_count: lamina.len() as u32,
+            goticula_vb,
+            goticula_count: goticulas.len() as u32,
+            quedas_desenhadas: bordas,
         }
     }
 
@@ -641,8 +937,9 @@ impl AguaIshtar {
         aspect: f32,
         far: f32,
         tempo: f32,
+        goticulas: bool,
     ) {
-        if self.icount == 0 {
+        if self.icount == 0 && self.lamina_count == 0 {
             return;
         }
         let vp = cam.view_proj(aspect, far);
@@ -685,8 +982,46 @@ impl AguaIshtar {
             pass.set_pipeline(&self.pipe);
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_vertex_buffer(0, self.vb.slice(..));
-            pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.icount, 0, 0..1);
+            if self.icount > 0 {
+                pass.set_pipeline(&self.pipe);
+                pass.set_bind_group(0, &self.bind, &[]);
+                pass.set_vertex_buffer(0, self.vb.slice(..));
+                pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.icount, 0, 0..1);
+            }
+            // lamina e goticulas da queda, mesmo passe e profundidade
+            let d = cam.dir();
+            let right_raw = [-d[2], 0.0, d[0]];
+            let rl = (right_raw[0] * right_raw[0] + right_raw[2] * right_raw[2]).sqrt().max(1e-4);
+            let right = [right_raw[0] / rl, 0.0, right_raw[2] / rl];
+            let up = [
+                right[1] * d[2] - right[2] * d[1],
+                right[2] * d[0] - right[0] * d[2],
+                right[0] * d[1] - right[1] * d[0],
+            ];
+            let mut qdados = [0f32; 36];
+            qdados[..16].copy_from_slice(&vp);
+            qdados[16..19].copy_from_slice(&cam.eye);
+            qdados[19] = tempo;
+            qdados[20..23].copy_from_slice(&sun);
+            qdados[23] = if goticulas { 1.0 } else { 0.0 };
+            qdados[24] = 0.00016;
+            qdados[28..31].copy_from_slice(&right);
+            qdados[32..35].copy_from_slice(&up);
+            let qbytes: Vec<u8> = qdados.iter().flat_map(|f| f.to_le_bytes()).collect();
+            r.queue.write_buffer(&self.queda_uniform, 0, &qbytes);
+            if self.lamina_count > 0 {
+                pass.set_pipeline(&self.lamina_pipe);
+                pass.set_bind_group(0, &self.queda_bind, &[]);
+                pass.set_vertex_buffer(0, self.lamina_vb.slice(..));
+                pass.draw(0..self.lamina_count, 0..1);
+            }
+            if goticulas && self.goticula_count > 0 {
+                pass.set_pipeline(&self.goticula_pipe);
+                pass.set_bind_group(0, &self.queda_bind, &[]);
+                pass.set_vertex_buffer(0, self.goticula_vb.slice(..));
+                pass.draw(0..6, 0..self.goticula_count);
+            }
         }
         r.queue.submit([enc.finish()]);
     }
@@ -700,6 +1035,8 @@ fn quadro(
     altura: u32,
     far: f32,
     agua: Option<&AguaIshtar>,
+    tempo: f32,
+    goticulas: bool,
 ) -> Result<(Vec<u8>, usize, usize), String> {
     let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
     let alvo = r.device.create_texture(&wgpu::TextureDescriptor {
@@ -723,7 +1060,7 @@ fn quadro(
     r.prefetch(cam, aspect, far);
     r.render(&tview, &dview, cam, aspect, far);
     if let Some(agua) = agua {
-        agua.desenhar(r, &tview, &dview, cam, aspect, far, 3.0);
+        agua.desenhar(r, &tview, &dview, cam, aspect, far, tempo, goticulas);
     }
     let (desenhados, residentes) = r.stats();
 
@@ -905,7 +1242,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     let mut sem = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
     sem.set_world(prep.mundo_original.clone(), op.mesh, view);
     sem.set_props(&cameras[0].2);
-    let (rgba_sem, chunks_sem, _) = quadro(&mut sem, &cameras[0].1, largura, altura, far, None)?;
+    let (rgba_sem, chunks_sem, _) = quadro(&mut sem, &cameras[0].1, largura, altura, far, None, op.tempo_animacao, false)?;
     println!("sem Ishtar, visao geral: {chunks_sem} chunks desenhados");
     drop(sem);
 
@@ -919,7 +1256,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     for (nome, cam, props_quadro) in &cameras {
         r.set_props(props_quadro);
         let t = Instant::now();
-        let (rgba, desenhados, residentes) = quadro(&mut r, cam, largura, altura, far, Some(&agua))?;
+        let (rgba, desenhados, residentes) = quadro(&mut r, cam, largura, altura, far, Some(&agua), op.tempo_animacao, op.goticulas)?;
         let caminho = op.saida.join(format!("{nome}.png"));
         if *nome == "3d-ishtar-visao-geral" {
             println!(
@@ -943,6 +1280,24 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
             caminho.display()
         );
         caminhos.push(caminho);
+    }
+    if op.sequencia > 0 {
+        r.set_props(&cameras[2].2);
+        let mut anterior: Option<Vec<u8>> = None;
+        for passo in 0..=op.sequencia {
+            let tempo = op.tempo_animacao + passo as f32 * 0.5;
+            let t = Instant::now();
+            let (rgba, _, _) = quadro(&mut r, &cameras[2].1, largura, altura, far, Some(&agua), tempo, op.goticulas)?;
+            let dif = anterior.as_ref().map(|a| diferenca_media(&rgba, a)).unwrap_or(0.0);
+            let caminho = op.saida.join(format!("agua-tempo-{passo}.png"));
+            gravar_png(rgba.clone(), largura, altura, &caminho)?;
+            println!(
+                "sequencia agua t {:.1} s diferenca do quadro anterior {:.3} por canal, {:.1} ms -> {}",
+                tempo, dif, t.elapsed().as_secs_f64() * 1000.0, caminho.display()
+            );
+            anterior = Some(rgba);
+            caminhos.push(caminho);
+        }
     }
     println!(
         "shot3d inteiro em {:.1} ms, props {} no scatter completo dela, arvores {}",
@@ -975,6 +1330,11 @@ struct Jogo {
     sombra_vis: Vec<f32>,
     sol: (f32, f32),
     agua_gpu: Option<AguaIshtar>,
+    animacao: bool,
+    velocidade_tempo: f32,
+    goticulas: bool,
+    tempo_agua: f32,
+    quedas: Vec<ishtar::Queda>,
     /// Scatter completo dela convertido; o quadro recebe a janela.
     props: Vec<PropInst>,
     props_centro: Option<(f32, f32)>,
@@ -1222,6 +1582,7 @@ impl ApplicationHandler for Jogo {
                 tempo_geracao: std::time::Duration::ZERO,
             },
             sol: self.sol,
+            quedas: self.quedas.clone(),
         };
         self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua, self.mesh));
         self.gpu = Some(renderer);
@@ -1398,8 +1759,11 @@ impl ApplicationHandler for Jogo {
                     let aspect = cfg.width as f32 / cfg.height as f32;
                     let far = self.world_size * 1.8;
                     g.render(&view, depth, &self.cam, aspect, far);
+                    if self.animacao {
+                        self.tempo_agua += dt * self.velocidade_tempo;
+                    }
                     if let Some(agua) = self.agua_gpu.as_ref() {
-                        agua.desenhar(g, &view, depth, &self.cam, aspect, far, g.start.elapsed().as_secs_f32());
+                        agua.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua, self.goticulas);
                     }
                     g.queue.present(frame);
                 }
@@ -1452,6 +1816,11 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado) -> Result<(), String> {
         fluxo_vy: prep.fluxo_vy,
         sombra_vis: prep.sombra_vis,
         sol: prep.sol,
+        quedas: prep.quedas,
+        animacao: op.animacao,
+        velocidade_tempo: op.velocidade_tempo,
+        goticulas: op.goticulas,
+        tempo_agua: op.tempo_animacao,
         agua_gpu: None,
         props: prep.props,
         props_centro: None,

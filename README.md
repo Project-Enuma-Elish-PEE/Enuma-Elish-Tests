@@ -455,6 +455,37 @@ validada nao mudam; o exagero entra depois do mapeamento de cor.
 Amostras antes e depois no EET, `amostras/ceu-17h-antes.png` e
 `amostras/ceu-17h-depois.png`.
 
+## Agua se movendo e quedas 0.6.0
+
+Vazao visivel, correcao de Mateus: superficie do 3D advecta
+normal, espuma e cor pelo campo de fluxo em duas fases com
+mistura, sem salto de ciclo, e lago quase parado ganha deriva de
+vento. Tempo de animacao avanca no laco do `jogar3d` sem
+recalcular superficie nem fluxo. Quedas detectadas pela Ishtar
+ganham lamina curva com listras descendo na velocidade de
+Torricelli do pe, goticulas balisticas por instancia com
+nascimento proporcional a raiz da vazao, respingo e espuma no pe,
+morte no impacto, teto de 20000 goticulas e 512 bordas agrupadas,
+LOD por distancia na GPU e desligavel. Controles na interface:
+animacao liga e desliga, velocidade do tempo e goticulas, tudo
+persistido em `eet.properties` e passado ao `jogar3d`. Camadas
+`agua`, `composto` e `fluxo` animam pelo timer da interface e
+pelo comando `animacao`, sequencia de quadros com diferenca
+medida entre tempos.
+
+Medido nesta VM sem GPU, fixture grade 384: 634 bordas de queda,
+133 agrupadas com lamina, 19932 goticulas do teto de 20000,
+geometria gerada uma vez em 0,3 ms e custo por quadro so de GPU,
+sem passo de CPU nem upload. Sequencia de 0,5 s em 0,5 s:
+camada `fluxo` diferenca media de 1,30 por canal entre quadros e
+1,7 ms por camada, `composto` 2,59 por canal e 23 a 85 ms por
+camada no preview 384. Amostras em `amostras/animacao/`. Regiao
+1024 de mundo sintetico grade 3000 por streaming preparou em
+pico de 162 MiB e parou em erro limpo de adapter, sem GPU aqui:
+janela, quadro 3D e custo de GPU por quadro nao verificados
+nesta maquina, WGSL validado com naga. `shot3d --sequencia N`
+grava a sequencia 3D com diferenca medida onde houver GPU.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

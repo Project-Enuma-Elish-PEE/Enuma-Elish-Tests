@@ -58,6 +58,26 @@ const EYE_H: f32 = 1.75;
 /// cento a 10 m, 58 por cento a 50 m e 94 por cento a 100 m,
 /// teto de mistura 0,92 e cor com teto para nao lavar.
 pub const DENSIDADE_NEVOA: f32 = 0.01863;
+/// Tamanhos minimos que o WGSL exige mesmo quando a lista vem
+/// vazia. Array runtime em storage precisa caber um elemento:
+/// instancia de arvore tem quatro vec4 e matriz de tufo e uma
+/// mat4x4, 64 bytes cada. Especie sem tufo gerava buffer de 4
+/// bytes e a validacao do wgpu derrubava o 3D no desenho da
+/// malha, antes do modo tufo, porque o bind group inteiro e
+/// conferido contra o shader.
+pub const INSTANCIA_ARVORE_BYTES: u64 = 64;
+pub const MATRIZ_TUFO_BYTES: u64 = 64;
+pub const UNIFORM_ARVORE_BYTES: u64 = 240;
+pub const UNIFORM_CIDADE_BYTES: u64 = 240;
+pub const UNIFORM_CEU_BYTES: u64 = 80;
+pub const UNIFORM_AGUA_BYTES: u64 = 256;
+pub const UNIFORM_QUEDA_BYTES: u64 = 144;
+
+/// Tamanho de buffer GPU para uma lista possivelmente vazia,
+/// nunca abaixo de um elemento do layout do shader.
+pub fn tamanho_buffer(bytes: usize, minimo_elemento: u64) -> u64 {
+    (bytes as u64).max(minimo_elemento)
+}
 const GRAVITY: f32 = 22.0;
 const JUMP_V: f32 = 6.0;
 
@@ -1002,7 +1022,7 @@ impl ArvoresIshtar {
         });
         let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("arvore-ishtar-uniform"),
-            size: 240,
+            size: UNIFORM_ARVORE_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1025,7 +1045,7 @@ impl ArvoresIshtar {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: None,
+                        min_binding_size: std::num::NonZeroU64::new(UNIFORM_ARVORE_BYTES),
                     },
                     count: None,
                 },
@@ -1070,19 +1090,22 @@ impl ArvoresIshtar {
             layout: &bgl,
             entries: &entradas,
         });
-        let entrada_storage = |binding: u32| wgpu::BindGroupLayoutEntry {
+        let entrada_storage = |binding: u32, minimo: u64| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
-                min_binding_size: None,
+                min_binding_size: std::num::NonZeroU64::new(minimo),
             },
             count: None,
         };
         let bgl_instancias = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("arvore-ishtar-inst-bgl"),
-            entries: &[entrada_storage(0), entrada_storage(1)],
+            entries: &[
+                entrada_storage(0, INSTANCIA_ARVORE_BYTES),
+                entrada_storage(1, MATRIZ_TUFO_BYTES),
+            ],
         });
         let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("arvore-ishtar-layout"),
@@ -1157,10 +1180,10 @@ impl ArvoresIshtar {
         let variante = chave >> 16;
         let (crescida, tufo) = modelo_arvore_enki(especie, variante);
         let altura = crescida.mesh.height();
-        let buffer = |rotulo: &str, bytes: &[u8], uso: wgpu::BufferUsages| {
+        let buffer = |rotulo: &str, bytes: &[u8], uso: wgpu::BufferUsages, minimo: u64| {
             let b = r.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(rotulo),
-                size: bytes.len().max(4) as u64,
+                size: tamanho_buffer(bytes.len(), minimo),
                 usage: uso | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1181,23 +1204,40 @@ impl ArvoresIshtar {
             dados.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], parte_vertice[k]]);
         }
         let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
-        let vb = buffer("arvore-enki-vb", &bytes, wgpu::BufferUsages::VERTEX);
+        let vb = buffer("arvore-enki-vb", &bytes, wgpu::BufferUsages::VERTEX, 28);
         let bytes: Vec<u8> = crescida.mesh.idx.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let ib = buffer("arvore-enki-ib", &bytes, wgpu::BufferUsages::INDEX);
+        let ib = buffer("arvore-enki-ib", &bytes, wgpu::BufferUsages::INDEX, 4);
         let mut dados_tufo: Vec<f32> = Vec::with_capacity(tufo.pos.len() * 7);
         for (p, n) in tufo.pos.iter().zip(tufo.nrm.iter()) {
             dados_tufo.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], 2.0]);
         }
         let bytes: Vec<u8> = dados_tufo.iter().flat_map(|f| f.to_le_bytes()).collect();
-        let vb_tufo = buffer("arvore-enki-tufo-vb", &bytes, wgpu::BufferUsages::VERTEX);
+        let vb_tufo = buffer("arvore-enki-tufo-vb", &bytes, wgpu::BufferUsages::VERTEX, 28);
         let bytes: Vec<u8> = tufo.idx.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let ib_tufo = buffer("arvore-enki-tufo-ib", &bytes, wgpu::BufferUsages::INDEX);
-        let mats: Vec<[f32; 16]> = crescida.tufts.iter().map(matriz_tufo).collect();
+        let ib_tufo = buffer("arvore-enki-tufo-ib", &bytes, wgpu::BufferUsages::INDEX, 4);
+        let mut mats: Vec<[f32; 16]> = crescida.tufts.iter().map(matriz_tufo).collect();
+        if mats.is_empty() {
+            // Especie sem tufo: o shader declara array de mat4x4
+            // e a validacao exige um elemento mesmo sem desenhar
+            // tufo. Identidade de reserva, nunca lida no modo
+            // malha e o modo tufo e pulado com zero tufos.
+            mats.push([
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ]);
+        }
         let bytes: Vec<u8> = mats
             .iter()
             .flat_map(|m| m.iter().flat_map(|f| f.to_le_bytes()))
             .collect();
-        let mats_tufo = buffer("arvore-enki-tufo-mats", &bytes, wgpu::BufferUsages::STORAGE);
+        let mats_tufo = buffer(
+            "arvore-enki-tufo-mats",
+            &bytes,
+            wgpu::BufferUsages::STORAGE,
+            MATRIZ_TUFO_BYTES,
+        );
         println!(
             "modelo de arvore da Haruna {} variante {}: madeira {} triangulos, folhinha {} triangulos, {} tufos de {} triangulos, altura {:.1} m",
             enki::terrain::scatter::species_name(especie),
@@ -1264,7 +1304,7 @@ impl ArvoresIshtar {
                     .collect();
                 let ibuf = r.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("arvore-ishtar-instancias"),
-                    size: bytes.len().max(4) as u64,
+                    size: tamanho_buffer(bytes.len(), INSTANCIA_ARVORE_BYTES),
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -1551,7 +1591,7 @@ impl CidadeMarduk {
         });
         let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cidade-marduk-uniform"),
-            size: 240,
+            size: UNIFORM_CIDADE_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1574,7 +1614,7 @@ impl CidadeMarduk {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: None,
+                        min_binding_size: std::num::NonZeroU64::new(UNIFORM_CIDADE_BYTES),
                     },
                     count: None,
                 },
@@ -1676,10 +1716,10 @@ impl CidadeMarduk {
             multiview_mask: None,
             cache: None,
         });
-        let buffer = |rotulo: &str, bytes: &[u8], uso: wgpu::BufferUsages| {
+        let buffer = |rotulo: &str, bytes: &[u8], uso: wgpu::BufferUsages, minimo: u64| {
             let b = r.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(rotulo),
-                size: bytes.len().max(4) as u64,
+                size: tamanho_buffer(bytes.len(), minimo),
                 usage: uso | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1709,8 +1749,8 @@ impl CidadeMarduk {
             let bytes_i: Vec<u8> =
                 indices.iter().flat_map(|i| i.to_le_bytes()).collect();
             lods.push((
-                buffer("cidade-marduk-vb", &bytes_v, wgpu::BufferUsages::VERTEX),
-                buffer("cidade-marduk-ib", &bytes_i, wgpu::BufferUsages::INDEX),
+                buffer("cidade-marduk-vb", &bytes_v, wgpu::BufferUsages::VERTEX, 48),
+                buffer("cidade-marduk-ib", &bytes_i, wgpu::BufferUsages::INDEX, 4),
                 indices.len() as u32,
             ));
         }
@@ -1813,6 +1853,9 @@ impl CidadeMarduk {
         let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
         r.queue.write_buffer(&self.uniform, 0, &bytes);
         let (vb, ib, icount) = &self.lods[lod];
+        if *icount == 0 {
+            return;
+        }
         let mut enc = r.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2175,7 +2218,7 @@ impl CeuIshtar {
     pub fn novo(r: &Renderer, format: wgpu::TextureFormat, textura: &ishtar::Textura) -> CeuIshtar {
         let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ceu-ishtar-uniform"),
-            size: 80,
+            size: UNIFORM_CEU_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2198,7 +2241,7 @@ impl CeuIshtar {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: None,
+                        min_binding_size: std::num::NonZeroU64::new(UNIFORM_CEU_BYTES),
                     },
                     count: None,
                 },
@@ -2506,7 +2549,7 @@ impl AguaIshtar {
         );
         let vb = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("agua-ishtar-vb"),
-            size: (verts.len() * 40) as u64,
+            size: tamanho_buffer(verts.len() * 40, 40),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2514,7 +2557,7 @@ impl AguaIshtar {
         r.queue.write_buffer(&vb, 0, &verts_bytes);
         let ib = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("agua-ishtar-ib"),
-            size: (idx.len() * 4) as u64,
+            size: tamanho_buffer(idx.len() * 4, 4),
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2522,7 +2565,7 @@ impl AguaIshtar {
         r.queue.write_buffer(&ib, 0, &idx_bytes);
         let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("agua-ishtar-uniform"),
-            size: 256,
+            size: UNIFORM_AGUA_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2545,7 +2588,7 @@ impl AguaIshtar {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: None,
+                        min_binding_size: std::num::NonZeroU64::new(UNIFORM_AGUA_BYTES),
                     },
                     count: None,
                 },
@@ -2674,7 +2717,7 @@ impl AguaIshtar {
         };
         let queda_uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("queda-uniform"),
-            size: 144,
+            size: UNIFORM_QUEDA_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2686,7 +2729,7 @@ impl AguaIshtar {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: None,
+                    min_binding_size: std::num::NonZeroU64::new(UNIFORM_QUEDA_BYTES),
                 },
                 count: None,
             }],

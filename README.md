@@ -1064,6 +1064,21 @@ no adapter igual ao caminho sem cidade. Prova e a foto de
 Mateus com `--marduk` no `jogar3d`, cidade de perto e de
 longe para ver a troca de LOD.
 
+## Correcao wgpu 0.16.1
+
+Especie de arvore sem tufo gerava o buffer `mats_tufo` com
+4 bytes. O shader declara `array<mat4x4<f32>>` no group 1
+binding 1 e a validacao do wgpu exige um elemento de 64
+bytes mesmo no desenho da malha, derrubando o 3D. Agora
+lista vazia aloca um elemento do layout, matriz identidade
+de reserva para tufo, instancia vazia com 64 bytes, vertice
+e indice vazios pelo stride, e todo uniform dos passes de
+arvore, cidade, ceu, agua e queda declara
+`min_binding_size` igual ao tamanho do struct WGSL. Smoke
+confere todas as especies e variantes de arvore, contando
+as sem tufo, e os tamanhos minimos. Quadro visual nao
+verificado nesta VM sem GPU, prova e o jogar3d de Mateus.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

@@ -2521,7 +2521,10 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
     {
         use crate::render3d::{
             agrupar_arvores_enki, chave_modelo_arvore, modelo_arvore_enki,
-            parametros_especie, props_sem_arvores, DENSIDADE_NEVOA,
+            parametros_especie, props_sem_arvores, tamanho_buffer, DENSIDADE_NEVOA,
+            INSTANCIA_ARVORE_BYTES, MATRIZ_TUFO_BYTES, UNIFORM_AGUA_BYTES,
+            UNIFORM_ARVORE_BYTES, UNIFORM_CEU_BYTES, UNIFORM_CIDADE_BYTES,
+            UNIFORM_QUEDA_BYTES,
         };
         let folha = ishtar::gerar_material(ishtar::Material::Folha, 7, 128, 128, 2.0)?;
         let alfas: Vec<u8> = folha.cor.rgba.iter().skip(3).step_by(4).copied().collect();
@@ -2632,6 +2635,41 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         conferir(
             sementes.len() > 1500,
             format!("variacao por instancia {} sementes distintas em 2000 arvores", sementes.len()),
+        )?;
+        // Validacao wgpu de 2026-12-29: especie sem tufo gerava
+        // mats_tufo de 4 bytes e o shader espera um mat4x4 de
+        // 64 no group 1 binding 1, derrubando o 3D mesmo no
+        // modo malha. Conferir todas as especies e variantes e
+        // o tamanho minimo de cada buffer vazio e uniform.
+        let mut modelos_sem_tufo = 0usize;
+        let mut modelos_arvore = 0usize;
+        for especie in 0..enki::terrain::scatter::SPECIES.len() as u16 {
+            if enki::terrain::scatter::species_kind(especie)
+                != enki::terrain::scatter::Kind::Tree
+            {
+                continue;
+            }
+            for variante in 0..4 {
+                modelos_arvore += 1;
+                if modelo_arvore_enki(especie, variante).0.tufts.is_empty() {
+                    modelos_sem_tufo += 1;
+                }
+            }
+        }
+        conferir(
+            tamanho_buffer(0, MATRIZ_TUFO_BYTES) == 64
+                && tamanho_buffer(0, INSTANCIA_ARVORE_BYTES) == 64
+                && tamanho_buffer(128, MATRIZ_TUFO_BYTES) == 128
+                && UNIFORM_ARVORE_BYTES == 60 * 4
+                && UNIFORM_CIDADE_BYTES == 60 * 4
+                && UNIFORM_CEU_BYTES == 20 * 4
+                && UNIFORM_AGUA_BYTES == 64 * 4
+                && UNIFORM_QUEDA_BYTES == 36 * 4
+                && include_str!("arvore_ishtar.wgsl")
+                    .contains("@group(1) @binding(1) var<storage, read> mats_tufo: array<mat4x4<f32>>"),
+            format!(
+                "bind wgpu sem buffer curto: {modelos_sem_tufo} de {modelos_arvore} modelos de arvore sem tufo, mats e instancia vazias com 64 bytes, uniforms 240, 240, 80, 256 e 144"
+            ),
         )?;
     }
 

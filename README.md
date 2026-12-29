@@ -131,6 +131,10 @@ janela do EET e so um recorte de custo baixo em cima dele.
   um mundo especifico ja vem nas coordenadas dele e entra
   assentada, deslocamento zero. O passe e
   `src/cidade_marduk.wgsl`.
+- `src/minimapa.rs`: minimapa e bussola da area inferior do
+  `jogar3d`, raster CPU com terreno, assentamentos etiquetados,
+  jogador, norte, direcao e distancia das estruturas, clique
+  no marcador teleportando. Passe em `src/minimapa.wgsl`.
 - `src/streaming.rs`: mundo grande sem OOM. Abertura so pelo
   cabecalho de 36 bytes, regiao por leitura posicionada linha a
   linha, textura da Ishtar por chunk, scatter real dela por area
@@ -1276,3 +1280,44 @@ passou. Quadro GPU nao verificavel nesta VM, sem display nem
 adapter: prova e Mateus abrir o `jogar3d` com a cidade de
 varios assentamentos, camera ja na capital, T e 1..9
 passeando entre eles.
+
+## Minimapa, bussola e fluxo de um clique 0.17.0
+
+Pedido de Mateus em 2026-12-29: colocar cidade estava infernal
+e o 3D precisava de modulo inferior com minimapa e bussola
+mostrando direcao das estruturas com etiqueta. Achado no
+fluxo: o `comandoJogar3d` da interface nem passava `--marduk`,
+entao cidade escolhida no campo nao entrava no Jogar 3D.
+
+Fluxo de um clique na interface e na toolbar: botao Gerar
+cidades e jogar, estilo selecionavel entre mesopotamico, vila,
+deserto e costeiro. O EET acha o Marduk ao lado, por
+`MARDUK_HOME` ou pelo caminho da cidade, gera assentamentos
+para o mundo `.bin` selecionado com a semente e os nucleos da
+interface em `cache/marduk/<mundo>-seed<seed>-<estilo>`,
+preenche o campo da cidade sozinho, persiste e abre o Jogar
+3D em seguida. Sem mundo selecionado ou sem Marduk ao lado, o
+erro diz o que falta no log.
+
+Modulo `src/minimapa.rs` com passe `src/minimapa.wgsl`: area
+inferior da janela do `jogar3d` com minimapa do terreno
+amostrado da cor do mundo, agua azul, assentamentos com
+marcador por tipo e etiqueta numerada, jogador como seta na
+direcao do rumo e norte marcado. Ao lado, bussola de cento e
+oitenta graus centrada no rumo atual, cardeais N, NE, L, SE,
+S, SO, O e NO, marcadores numerados na direcao certa, seta na
+borda para estrutura fora da faixa e etiquetas das seis mais
+proximas com tipo, distancia e rumo. Norte e menos z, leste e
+mais x. Clique num assentamento do minimapa teleporta para
+perto dele olhando o centro, sem capturar o mouse; clique
+fora continua capturando. T e 1..9 seguem valendo. Raster CPU
+1400x260 no maximo a cada 100 ms, textura so sobe quando muda,
+quad sem profundidade por cima do 3D.
+
+Smoke com 96 checagens passou, nova sobre rumo cardinal,
+ordem por distancia, clique no marcador, clique fora sem
+teleporte e raster com screenshot headless olhada em
+`amostras/minimapa-bussola.png`. `javac` da interface passou.
+Quadro 3D visual nao verificado nesta VM sem GPU: prova e a
+foto de Mateus com o overlay na area inferior e o clique
+teleportando.

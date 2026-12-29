@@ -222,6 +222,12 @@ public final class Eet extends JFrame {
     // gerador, pasta saida, cidade.obj, cidade-lod1.obj,
     // cidade.bin ou manifesto.json. Vazio desliga.
     private final JTextField marduk = new JTextField(30);
+    // Fluxo de um clique, pedido de Mateus em 2026-12-29:
+    // gerar cidades para o mundo selecionado e abrir o 3D,
+    // sem cacar pasta, arquivo nem comando na mao.
+    private final JComboBox<String> mardukEstilo = new JComboBox<>(
+        new String[] {"mesopotamico", "vila", "deserto", "costeiro"});
+    private final JButton gerarCidades = new JButton("Gerar cidades e jogar");
     private final JLabel worldInfo = new JLabel(" ");
     private final JSpinner seed = spin(7L, 0L, 4_294_967_295L, 1L, "0");
     private final JButton rndSeed = new JButton("Aleatória");
@@ -384,6 +390,7 @@ public final class Eet extends JFrame {
         // pelo collect() normal ao fechar, igual a escolha a mao.
         marduk.setText(cidadeMarduk != null ? cidadeMarduk.toString()
             : cfg.getProperty("marduk", ""));
+        mardukEstilo.setSelectedItem(cfg.getProperty("mardukEstilo", "mesopotamico"));
         seed.setValue(longCfg("seed", 7L));
         hora.setValue((int) Math.round(doubleCfg("hora", 10.5) * 10));
         camada.setSelectedItem(cfg.getProperty("camada", "composto"));
@@ -520,6 +527,7 @@ public final class Eet extends JFrame {
         cfg.setProperty("worldFile", worldFile.getText().trim());
         cfg.setProperty("cacheDir", cacheDir.getText().trim().isEmpty() ? "cache" : cacheDir.getText().trim());
         cfg.setProperty("marduk", marduk.getText().trim());
+        cfg.setProperty("mardukEstilo", String.valueOf(mardukEstilo.getSelectedItem()));
         cfg.setProperty("seed", String.valueOf(num(seed).longValue()));
         cfg.setProperty("hora", String.valueOf(hora.getValue() / 10.0));
         Object c = camada.getSelectedItem();
@@ -589,6 +597,10 @@ public final class Eet extends JFrame {
         tb.setFloatable(false);
         tb.setBorder(new EmptyBorder(6, 8, 6, 8));
         tb.add(play);
+        gerarCidades.addActionListener(e -> gerarCidadesEJogar());
+        gerarCidades.setToolTipText("Um clique: gera assentamentos do Marduk para o mundo "
+            + "selecionado e abre o Jogar 3D ja com as cidades, minimapa e bussola");
+        tb.add(gerarCidades);
         tb.addSeparator(new Dimension(8, 0));
         tb.add(render);
         tb.add(maps);
@@ -782,6 +794,8 @@ public final class Eet extends JFrame {
         nucleosNota.setForeground(Color.GRAY);
         y = row(p, "", nucleosNota, y);
         y = section(p, "Cidade do Marduk", y);
+        y = row(p, "Estilo das cidades", mardukEstilo, y);
+        y = row(p, "", gerarCidadesRow(), y);
         y = row(p, "Pasta, OBJ, BIN ou JSON (vazio desliga)", mardukRow(), y);
         JLabel mardukNota = new JLabel("<html>Cidade gerada para este mundo, com<br>"
             + "--bin no Marduk, entra assentada no<br>"
@@ -792,8 +806,9 @@ public final class Eet extends JFrame {
             + "gerador, a pasta saida, cidade.obj,<br>"
             + "cidade-lod1.obj, cidade.bin e<br>"
             + "manifesto.json. Camera inicial na<br>"
-            + "capital: T cicla assentamentos,<br>"
-            + "teclas 1..9 vao direto.</html>");
+            + "capital: minimapa e bussola embaixo,<br>"
+            + "clique no assentamento teleporta,<br>"
+            + "T cicla e teclas 1..9 vao direto.</html>");
         mardukNota.setForeground(Color.GRAY);
         y = row(p, "", mardukNota, y);
         y = section(p, "Visualização 3D", y);
@@ -868,6 +883,88 @@ public final class Eet extends JFrame {
         btns.add(auto);
         p.add(btns, BorderLayout.EAST);
         return p;
+    }
+
+    private JPanel gerarCidadesRow() {
+        JButton b = new JButton("Gerar cidades e jogar");
+        b.setToolTipText("Gera assentamentos para o mundo selecionado e abre o 3D");
+        b.addActionListener(e -> gerarCidadesEJogar());
+        JPanel p = new JPanel(new BorderLayout());
+        p.add(b, BorderLayout.CENTER);
+        return p;
+    }
+
+    /** Acha o Marduk ao lado do EET, sem o usuario cacar pasta. */
+    private Path pastaMarduk() {
+        List<Path> candidatos = new ArrayList<>();
+        String env = System.getenv("MARDUK_HOME");
+        if (env != null && !env.isBlank()) candidatos.add(Path.of(env));
+        Path atual = Path.of("").toAbsolutePath();
+        candidatos.add(atual.resolveSibling("Marduk-Open-Structures-Generator"));
+        candidatos.add(atual.resolveSibling("marduk-structures"));
+        candidatos.add(atual.resolve("Marduk-Open-Structures-Generator"));
+        String cidade = marduk.getText().trim();
+        if (!cidade.isEmpty()) {
+            Path c = Path.of(cidade).toAbsolutePath();
+            for (Path q = c; q != null; q = q.getParent()) candidatos.add(q);
+        }
+        for (Path c : candidatos) {
+            if (Files.isRegularFile(c.resolve("run.sh"))
+                && Files.isRegularFile(c.resolve("dados/pesos.csv"))) return c;
+        }
+        return null;
+    }
+
+    /** Um clique: Marduk gera para o mundo selecionado, o campo
+     *  da cidade preenche sozinho e o Jogar 3D abre em seguida. */
+    private void gerarCidadesEJogar() {
+        if (rodando) {
+            append("ja tem processo rodando, pare antes de gerar cidades");
+            return;
+        }
+        if (!validateBinary() || !validateWorld()) return;
+        String mundo = worldFile.getText().trim();
+        if (mundo.isEmpty()) {
+            append("erro: escolha um mundo .bin na aba Mundos ou em Arquivo .bin antes de gerar cidades");
+            return;
+        }
+        Path pasta = pastaMarduk();
+        if (pasta == null) {
+            append("erro: Marduk nao encontrado ao lado do EET. Clone "
+                + "Marduk-Open-Structures-Generator ao lado ou aponte MARDUK_HOME");
+            return;
+        }
+        String nomeMundo = Path.of(mundo).getFileName().toString().replaceAll("[^A-Za-z0-9._-]", "_");
+        Path saida = cachePath().resolve("marduk")
+            .resolve(nomeMundo + "-seed" + num(seed).longValue()
+                + "-" + String.valueOf(mardukEstilo.getSelectedItem()));
+        try {
+            Files.createDirectories(saida);
+        } catch (IOException e) {
+            append("erro criando pasta das cidades: " + e.getMessage());
+            return;
+        }
+        List<String> comando = new ArrayList<>();
+        comando.add(pasta.resolve("run.sh").toString());
+        comando.add("gerar");
+        comando.add("--bin");
+        comando.add(Path.of(mundo).toAbsolutePath().toString());
+        comando.add("--semente");
+        comando.add(String.valueOf(num(seed).longValue()));
+        comando.add("--estilo");
+        comando.add(String.valueOf(mardukEstilo.getSelectedItem()));
+        comando.add("--nucleos");
+        comando.add(String.valueOf(nucleos.getSelectedItem()));
+        comando.add("--saida");
+        comando.add(saida.toAbsolutePath().toString());
+        append("gerando cidades do Marduk para " + nomeMundo + ", depois abro o 3D sozinho");
+        startEngine(comando, "cidades do Marduk", () -> {
+            marduk.setText(saida.toAbsolutePath().toString());
+            collect();
+            saveConfig();
+            append("cidades prontas em " + saida + ", abrindo o 3D com minimapa e bussola");
+            jogar3d();
+        });
     }
 
     private JPanel mardukRow() {
@@ -1486,6 +1583,11 @@ public final class Eet extends JFrame {
         comando.add("--velocidade-tempo");
         comando.add(String.format(Locale.ROOT, "%.2f", num(velocidadeTempo).doubleValue()));
         comando.add(goticulas.isSelected() ? "--goticulas" : "--sem-goticulas");
+        String cidadeMarduk = marduk.getText().trim();
+        if (!cidadeMarduk.isEmpty()) {
+            comando.add("--marduk");
+            comando.add(cidadeMarduk);
+        }
         comando.add("--vento-dir");
         comando.add(String.format(Locale.ROOT, "%.1f", num(ventoDir).doubleValue()));
         comando.add("--vento-forca");

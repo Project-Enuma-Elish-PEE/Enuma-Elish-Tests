@@ -94,6 +94,7 @@ pub fn aplicar_nucleos(escolha: &str) -> Result<(usize, usize), String> {
 }
 
 pub mod marduk;
+pub mod minimapa;
 pub mod render3d;
 pub mod streaming;
 
@@ -3119,6 +3120,71 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                     .iter()
                     .map(|a| (a.nome.as_str(), a.tipo.as_str()))
                     .collect::<Vec<_>>()
+            ),
+        )?;
+        // Minimapa e bussola: rumo cardinal, ordem por
+        // distancia, clique no marcador e raster nao vazio,
+        // com screenshot headless gravada para olhar.
+        let olho = [assentamentos[0].centro_x as f32, 80.0, assentamentos[0].centro_z as f32 + 500.0];
+        let ordenados = crate::minimapa::proximos(olho, &assentamentos);
+        let rgba = crate::minimapa::gerar_rgba(
+            &servidor.mundo_enki,
+            &assentamentos,
+            olho,
+            0.0,
+            Some(0),
+        );
+        let cores = rgba.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect::<std::collections::HashSet<_>>().len();
+        let (rx, ry, rw, rh) = crate::minimapa::retangulo_overlay((1600, 900));
+        let (tx, ty) = crate::minimapa::ponto_minimapa(
+            assentamentos[0].centro_x,
+            assentamentos[0].centro_z,
+            servidor.mundo_enki.world,
+        );
+        let clique = (
+            (rx + tx / crate::minimapa::LARGURA as f32 * rw) as f64,
+            (ry + ty / crate::minimapa::ALTURA as f32 * rh) as f64,
+        );
+        let textura = ishtar::Textura {
+            pedido: ishtar::Pedido::novo(
+                ishtar::Tipo::Classificacao,
+                0,
+                crate::minimapa::LARGURA,
+                crate::minimapa::ALTURA,
+            ),
+            rgba: rgba.clone(),
+            tempo_geracao: std::time::Duration::ZERO,
+        };
+        let caminho_minimapa = Path::new("amostras/minimapa-bussola.png");
+        if let Some(pai) = caminho_minimapa.parent() {
+            let _ = std::fs::create_dir_all(pai);
+        }
+        ishtar::escrever_png(&textura, caminho_minimapa).map_err(|e| e.to_string())?;
+        conferir(
+            (crate::minimapa::rumo_graus(0.0, -1.0)).abs() < 0.01
+                && (crate::minimapa::rumo_graus(1.0, 0.0) - 90.0).abs() < 0.01
+                && (crate::minimapa::diferenca_rumo(10.0, 350.0) - 20.0).abs() < 0.01
+                && ordenados.first().map(|v| v.0) == Some(0)
+                && rgba.len() == (crate::minimapa::LARGURA * crate::minimapa::ALTURA * 4) as usize
+                && cores > 40
+                && crate::minimapa::assentamento_do_clique(
+                    clique,
+                    (1600, 900),
+                    servidor.mundo_enki.world,
+                    &assentamentos,
+                ) == Some(0)
+                && crate::minimapa::assentamento_do_clique(
+                    (800.0, 100.0),
+                    (1600, 900),
+                    servidor.mundo_enki.world,
+                    &assentamentos,
+                ).is_none()
+                && include_str!("minimapa.wgsl").contains("textureSample"),
+            format!(
+                "minimapa e bussola: rumo norte e leste certos, mais perto primeiro, clique no marcador teleporta, raster {}x{} com {} cores em amostras/minimapa-bussola.png",
+                crate::minimapa::LARGURA,
+                crate::minimapa::ALTURA,
+                cores
             ),
         )?;
     }

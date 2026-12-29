@@ -3856,6 +3856,11 @@ struct Jogo {
     /// sem HUD novo.
     assentamentos: Vec<crate::marduk::Assentamento>,
     assentamento_atual: Option<usize>,
+    /// Minimapa e bussola na area inferior, modulo proprio.
+    minimapa_gpu: Option<crate::minimapa::MinimapaGpu>,
+    minimapa_rgba: Vec<u8>,
+    minimapa_ultima: Option<Instant>,
+    cursor: (f64, f64),
     semente: i64,
     animacao: bool,
     velocidade_tempo: f32,
@@ -4205,6 +4210,7 @@ impl ApplicationHandler for Jogo {
         self.ceu_gpu = Some(ceu_gpu);
         self.arvores_gpu = Some(ArvoresIshtar::novo(&renderer, config.format, &prep_agua));
         self.cidade_gpu = CidadeMarduk::novo(&renderer, config.format, &prep_agua);
+        self.minimapa_gpu = Some(crate::minimapa::MinimapaGpu::novo(&renderer, config.format));
         self.gpu = Some(renderer);
         self.refresh_props();
         let renderer = self.gpu.take().unwrap();
@@ -4343,12 +4349,30 @@ impl ApplicationHandler for Jogo {
                     win.set_cursor_visible(true);
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
-                if !self.grabbed {
+                // Clique num marcador do minimapa teleporta e
+                // nao captura o mouse; fora dele, clique captura
+                // como antes.
+                let alvo = if self.grabbed {
+                    None
+                } else {
+                    crate::minimapa::assentamento_do_clique(
+                        self.cursor,
+                        self.win,
+                        self.world_size,
+                        &self.assentamentos,
+                    )
+                };
+                if let Some(i) = alvo {
+                    self.teleportar_assentamento(i);
+                } else if !self.grabbed {
                     if let Some(win) = self.window.as_ref() {
                         let grab = win
                             .set_cursor_grab(CursorGrabMode::Locked)
@@ -4575,6 +4599,26 @@ impl ApplicationHandler for Jogo {
                     if let Some(agua) = self.agua_gpu.as_ref() {
                         agua.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua, self.goticulas, densidade_nevoa);
                     }
+                    // Minimapa e bussola por cima de tudo, na
+                    // area inferior. Raster no maximo a cada
+                    // 100 ms, textura so sobe quando muda.
+                    let atualizar_minimapa = self.minimapa_rgba.is_empty()
+                        || self.minimapa_ultima.map(|t| t.elapsed() >= Duration::from_millis(100)).unwrap_or(true);
+                    if atualizar_minimapa {
+                        self.minimapa_rgba = crate::minimapa::gerar_rgba(
+                            &self.mundo,
+                            &self.assentamentos,
+                            self.cam.eye,
+                            self.cam.yaw.to_degrees() as f64,
+                            self.assentamento_atual,
+                        );
+                        self.minimapa_ultima = Some(Instant::now());
+                    }
+                    if let Some(minimapa) = self.minimapa_gpu.as_mut() {
+                        let janela = (cfg.width, cfg.height);
+                        self.win = janela;
+                        minimapa.desenhar(g, &view, janela, &self.minimapa_rgba);
+                    }
                     g.queue.present(frame);
                 }
             }
@@ -4686,6 +4730,10 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         cidade_gpu: None,
         assentamentos,
         assentamento_atual,
+        minimapa_gpu: None,
+        minimapa_rgba: Vec::new(),
+        minimapa_ultima: None,
+        cursor: (0.0, 0.0),
         semente: prep.semente,
         props: prep.props,
         props_centro: None,

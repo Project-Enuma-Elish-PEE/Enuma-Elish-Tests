@@ -1361,3 +1361,10 @@ e `amostras/bussola.png`. Janela
 e quadro 3D visual nao verificados aqui, sem display nem GPU:
 prova e a foto de Mateus no mesmo mundo, cidade assentada no
 terreno, minimapa em cima e bussola pequena embaixo.
+
+## Escala, corrego e disco verde 0.17.2
+
+Cidade do Marduk em escala humana, assentamento perto de agua com
+corrego ligado a fonte do Enki e sem disco de grama sobre o terreno.
+Passe da cidade com vies de profundidade para rua, praca e cais nao
+brigarem com o terreno de longe.

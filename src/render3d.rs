@@ -2195,7 +2195,14 @@ impl CidadeMarduk {
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
-                bias: Default::default(),
+                // Vies de profundidade: rua, praca e cais da cidade
+                // nao brigam com o terreno dela de longe, sem disco
+                // piscando. Edificio ganha o mesmo vies pequeno.
+                bias: wgpu::DepthBiasState {
+                    constant: -2,
+                    slope_scale: -2.0,
+                    clamp: 0.0,
+                },
             }),
             multisample: Default::default(),
             multiview_mask: None,

@@ -36,8 +36,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use enki::render::{make_depth, Camera, PropInst, Renderer};
 use enki::terrain::scatter::species_height;
@@ -362,6 +363,273 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         quedas: servidor.quedas.clone(),
     };
     Ok((servidor, preparado))
+}
+
+/// Largura do panorama do 3D pela velocidade do relogio. Bug de
+/// Mateus em 2026-12-29: no preview 2D as nuvens mudavam e no 3D
+/// nao. Causa medida: panorama 1024x512 leva 4,7 a 5,6 s nesta
+/// VM, e a 86400 um segundo real e um dia simulado, entao cada
+/// troca voltava quase a mesma hora e a mesma nuvem, congelamento
+/// estroboscopico. No acelerado o panorama encolhe para trocar
+/// varias vezes por segundo real; lento ou pausado volta a
+/// 1024x512 cheio da Haruna, declarado.
+pub fn largura_ceu_3d(velocidade: f64, forcar_cheio: bool) -> u32 {
+    if forcar_cheio || velocidade <= 600.0 {
+        1024
+    } else if velocidade <= 3600.0 {
+        512
+    } else if velocidade <= 21600.0 {
+        384
+    } else {
+        256
+    }
+}
+
+/// Lado da textura de terreno e sombra que acompanha o relogio
+/// no 3D, mesma ideia adaptativa do panorama.
+pub fn lado_terreno_3d(velocidade: f64, forcar_cheio: bool) -> usize {
+    if forcar_cheio || velocidade <= 600.0 {
+        512
+    } else if velocidade <= 3600.0 {
+        384
+    } else {
+        256
+    }
+}
+
+/// Comando da janela para o trabalhador do relogio 3D. O dt ja
+/// vem em segundos simulados, calculado na janela com a
+/// velocidade e a pausa vigentes no intervalo.
+pub enum ComandoRelogio3d {
+    Avancar {
+        dt_simulado_s: f64,
+        velocidade: f64,
+        pausado: bool,
+        forcar: bool,
+    },
+    Encerrar,
+}
+
+/// Troca atomica do relogio 3D: panorama, sois e, quando vence o
+/// balde do terreno, mundo com cor e sombra novas, tudo do mesmo
+/// instante simulado. A janela so troca bind e mundo, sem gerar
+/// nada no quadro.
+pub struct AtualizacaoRelogio3d {
+    pub ceu: ishtar::Textura,
+    pub sois: Vec<SolAtual>,
+    pub sol: (f32, f32),
+    pub hora: f32,
+    pub tempo_simulado_s: f64,
+    pub largura_ceu: u32,
+    pub geracao_ms: f64,
+    pub terreno: Option<Arc<World>>,
+}
+
+/// Mundo dela com a cor da textura de terreno dada, reamostrada
+/// bilinear quando a textura e menor que a grade, e `water`
+/// igual a `height` para a superficie dela nao desenhar.
+fn mundo_com_terreno(servidor: &Servidor, textura: &ishtar::Textura) -> Arc<World> {
+    let mut mundo = crate::mundo_enki(&servidor.mundo);
+    let n = mundo.n;
+    let lado = textura.pedido.largura as usize;
+    if lado == n {
+        for (k, cor) in mundo.color.iter_mut().enumerate() {
+            *cor = [
+                textura.rgba[k * 4],
+                textura.rgba[k * 4 + 1],
+                textura.rgba[k * 4 + 2],
+            ];
+        }
+    } else {
+        let max = (lado - 1) as f32;
+        let escala = max / (n - 1).max(1) as f32;
+        for j in 0..n {
+            let fy = j as f32 * escala;
+            let y0 = (fy.floor() as usize).min(lado - 1);
+            let y1 = (y0 + 1).min(lado - 1);
+            let vy = fy - y0 as f32;
+            for i in 0..n {
+                let fx = i as f32 * escala;
+                let x0 = (fx.floor() as usize).min(lado - 1);
+                let x1 = (x0 + 1).min(lado - 1);
+                let vx = fx - x0 as f32;
+                let k00 = (y0 * lado + x0) * 4;
+                let k10 = (y0 * lado + x1) * 4;
+                let k01 = (y1 * lado + x0) * 4;
+                let k11 = (y1 * lado + x1) * 4;
+                let mut cor = [0u8; 3];
+                for c in 0..3 {
+                    let a = textura.rgba[k00 + c] as f32 * (1.0 - vx)
+                        + textura.rgba[k10 + c] as f32 * vx;
+                    let b = textura.rgba[k01 + c] as f32 * (1.0 - vx)
+                        + textura.rgba[k11 + c] as f32 * vx;
+                    cor[c] = (a * (1.0 - vy) + b * vy).round().clamp(0.0, 255.0) as u8;
+                }
+                mundo.color[j * n + i] = cor;
+            }
+        }
+    }
+    mundo.water = mundo.height.clone();
+    Arc::new(mundo)
+}
+
+/// Trabalhador permanente do relogio 3D: o servidor mora nele,
+/// o estado atmosferico persiste no processo, e a janela so
+/// manda dt simulado em lote e recebe trocas prontas. Geracao
+/// nunca roda no quadro e o relogio nao congela esperando o
+/// servidor voltar, que era metade do bug.
+fn trabalhador_relogio_3d(
+    mut servidor: Servidor,
+    rx: Receiver<ComandoRelogio3d>,
+    tx: Sender<AtualizacaoRelogio3d>,
+) {
+    let mut velocidade = servidor.relogio_velocidade;
+    let mut pausado = servidor.relogio_pausado;
+    let mut tempo_ultimo_ceu_s = servidor.tempo_simulado_s;
+    let mut tempo_ultimo_terreno_s = servidor.tempo_simulado_s;
+    loop {
+        let mut dt_lote = 0.0;
+        let mut forcar = false;
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(ComandoRelogio3d::Encerrar) => break,
+            Ok(ComandoRelogio3d::Avancar {
+                dt_simulado_s,
+                velocidade: v,
+                pausado: p,
+                forcar: f,
+            }) => {
+                dt_lote += dt_simulado_s;
+                velocidade = v;
+                pausado = p;
+                forcar |= f;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        // Drena o lote inteiro: quadro a quadro viraria fila
+        // crescendo atras da geracao.
+        loop {
+            match rx.try_recv() {
+                Ok(ComandoRelogio3d::Encerrar) => return,
+                Ok(ComandoRelogio3d::Avancar {
+                    dt_simulado_s,
+                    velocidade: v,
+                    pausado: p,
+                    forcar: f,
+                }) => {
+                    dt_lote += dt_simulado_s;
+                    velocidade = v;
+                    pausado = p;
+                    forcar |= f;
+                }
+                Err(_) => break,
+            }
+        }
+        if dt_lote > 0.0 {
+            servidor.passo_relogio(dt_lote);
+        }
+        let balde_ceu = 600.0f64.max(velocidade * 0.2);
+        let vence_ceu = forcar
+            || (!pausado && servidor.tempo_simulado_s - tempo_ultimo_ceu_s >= balde_ceu);
+        if !vence_ceu {
+            continue;
+        }
+        let tempo_snapshot = servidor.tempo_simulado_s;
+        let hora_snapshot = servidor.hora;
+        let largura = largura_ceu_3d(velocidade, forcar);
+        let balde_terreno = 3600.0f64.max(velocidade);
+        let vence_terreno = forcar
+            || tempo_snapshot - tempo_ultimo_terreno_s >= balde_terreno;
+        let inicio = Instant::now();
+        let gerado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ceu = servidor.textura_ceu(largura, largura / 2)?;
+            let sois = servidor.sois_atuais()?;
+            let (elev, azim, _) = servidor.sol_atual()?;
+            let terreno = if vence_terreno {
+                let textura =
+                    servidor.textura_terreno_ishtar_lado(lado_terreno_3d(velocidade, forcar))?;
+                Some(mundo_com_terreno(&servidor, &textura))
+            } else {
+                None
+            };
+            Ok::<_, String>((ceu, sois, (elev, azim), terreno))
+        }));
+        // Mesmo com erro, o balde anda: sem isso o trabalhador
+        // tentaria gerar em laco apertado comendo CPU.
+        tempo_ultimo_ceu_s = tempo_snapshot;
+        if vence_terreno {
+            tempo_ultimo_terreno_s = tempo_snapshot;
+        }
+        match gerado {
+            Ok(Ok((ceu, sois, sol, terreno))) => {
+                let atualizacao = AtualizacaoRelogio3d {
+                    ceu,
+                    sois,
+                    sol,
+                    hora: hora_snapshot,
+                    tempo_simulado_s: tempo_snapshot,
+                    largura_ceu: largura,
+                    geracao_ms: inicio.elapsed().as_secs_f64() * 1000.0,
+                    terreno,
+                };
+                if tx.send(atualizacao).is_err() {
+                    break;
+                }
+            }
+            Ok(Err(erro)) => {
+                eprintln!("[simulador] ceu do relogio falhou: {erro}");
+            }
+            Err(_) => {
+                eprintln!("[simulador] ceu do relogio panico contido, seguindo");
+            }
+        }
+    }
+}
+
+/// Sobe o trabalhador do relogio 3D com o servidor vivo.
+pub fn iniciar_relogio_3d(
+    servidor: Servidor,
+) -> (Sender<ComandoRelogio3d>, Receiver<AtualizacaoRelogio3d>) {
+    let (tx_cmd, rx_cmd) = std::sync::mpsc::channel();
+    let (tx_atual, rx_atual) = std::sync::mpsc::channel();
+    std::thread::spawn(move || trabalhador_relogio_3d(servidor, rx_cmd, tx_atual));
+    (tx_cmd, rx_atual)
+}
+
+/// Simulacao headless do caminho do `jogar3d`: quadros de 20 ms
+/// reais mandando dt simulado ao trabalhador, coletando as
+/// trocas pelo tempo real dado. E a reproducao do bug das
+/// nuvens paradas no 3D sem precisar de GPU.
+pub fn simular_relogio_3d(
+    servidor: Servidor,
+    velocidade: f64,
+    segundos_reais: f64,
+) -> Vec<AtualizacaoRelogio3d> {
+    let (tx, rx) = iniciar_relogio_3d(servidor);
+    let inicio = Instant::now();
+    let mut atualizacoes = Vec::new();
+    while inicio.elapsed().as_secs_f64() < segundos_reais {
+        let _ = tx.send(ComandoRelogio3d::Avancar {
+            dt_simulado_s: 0.02 * velocidade,
+            velocidade,
+            pausado: false,
+            forcar: false,
+        });
+        while let Ok(atualizacao) = rx.try_recv() {
+            atualizacoes.push(atualizacao);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Colhe a geracao que estava em andamento no fim da janela.
+    let fim = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < fim {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(atualizacao) => atualizacoes.push(atualizacao),
+            Err(_) => break,
+        }
+    }
+    let _ = tx.send(ComandoRelogio3d::Encerrar);
+    atualizacoes
 }
 
 fn init_gpu(
@@ -1246,6 +1514,13 @@ impl AguaIshtar {
         }
     }
 
+    /// Sois atuais do relogio: Esol e brilho da agua acompanham
+    /// a troca de ceu, sem ficar nos sois do preparo inicial.
+    pub fn atualizar_sois(&mut self, sol: (f32, f32), sois: Vec<SolAtual>) {
+        self.sol = sol;
+        self.sois = sois;
+    }
+
     /// Desenha a superficie sobre o quadro ja renderizado por ela.
     pub fn desenhar(
         &self,
@@ -1700,23 +1975,23 @@ struct Jogo {
     sombras_sois: Vec<Vec<f32>>,
     ceu_textura: ishtar::Textura,
     ceu_gpu: Option<CeuIshtar>,
-    /// Servidor vivo do simulador: relogio acelerado alimenta
-    /// sol, astronomia, clima, nuvem, agua e sombra por sol.
-    /// Ceu e terreno regeneram em segundo plano por balde de
-    /// tempo simulado e trocam quando prontos, declarado.
-    servidor: Option<Servidor>,
-    ceu_pendente: Option<std::sync::mpsc::Receiver<(Servidor, ishtar::Textura, Vec<SolAtual>)>>,
-    tempo_ultimo_ceu_s: f64,
-    /// Tempo real decorrido enquanto o servidor esta na thread
-    /// do ceu: acumula e avanca em lote quando ele volta, para
-    /// o relogio nao congelar durante a regeneracao.
-    dt_real_pendente_s: f64,
-    /// Teclas do relogio apertadas com o servidor na thread do
-    /// ceu: pausa alternada, fator de velocidade e passo em
-    /// segundos simulados, aplicados quando ele volta.
-    relogio_pausa_pendente: bool,
-    relogio_fator_pendente: f64,
-    relogio_passo_pendente_s: f64,
+    /// Trabalhador permanente do relogio: o servidor mora nele
+    /// e a janela manda dt simulado em lote, recebendo trocas
+    /// atomicas de ceu, sois e terreno. O relogio nao congela
+    /// esperando geracao, bug das nuvens paradas no 3D.
+    relogio_tx: Option<Sender<ComandoRelogio3d>>,
+    relogio_rx: Option<Receiver<AtualizacaoRelogio3d>>,
+    relogio_velocidade: f64,
+    relogio_pausado: bool,
+    hora_simulada: f32,
+    /// dt real acumulado entre envios ao trabalhador, em lote
+    /// a cada 50 ms para nao encher o canal quadro a quadro.
+    dt_real_acumulado_s: f64,
+    /// Terreno novo esperando a troca limitada a uma por
+    /// segundo real, para nao reconstruir chunk sem parar.
+    terreno_pendente: Option<Arc<World>>,
+    ultima_troca_terreno: Instant,
+    relogio_morto: std::cell::Cell<bool>,
     agua_gpu: Option<AguaIshtar>,
     animacao: bool,
     velocidade_tempo: f32,
@@ -1809,6 +2084,22 @@ impl Jogo {
                 passo,
                 self.props.len()
             );
+        }
+    }
+
+    /// Manda dt simulado ao trabalhador do relogio, com a
+    /// velocidade e a pausa atuais. Canal morto avisa uma vez.
+    fn enviar_relogio(&self, dt_simulado_s: f64, forcar: bool) {
+        let Some(tx) = &self.relogio_tx else { return };
+        let comando = ComandoRelogio3d::Avancar {
+            dt_simulado_s,
+            velocidade: self.relogio_velocidade,
+            pausado: self.relogio_pausado,
+            forcar,
+        };
+        if tx.send(comando).is_err() && !self.relogio_morto.get() {
+            self.relogio_morto.set(true);
+            eprintln!("[simulador] trabalhador do relogio morreu, ceu parado no ultimo panorama");
         }
     }
 
@@ -2030,34 +2321,26 @@ impl ApplicationHandler for Jogo {
                                 self.toggle_walk();
                             }
                             if !event.repeat {
-                                // Servidor na thread do ceu nao some
-                                // com a tecla: vira acao pendente e
-                                // aplica quando ele volta.
+                                // Tecla manda no espelho do relogio
+                                // na janela e avisa o trabalhador.
+                                // Pausar e passo forcam panorama
+                                // cheio 1024x512 de volta.
                                 match code {
                                     KeyCode::KeyP => {
-                                        if let Some(servidor) = self.servidor.as_mut() {
-                                            servidor.relogio_pausado = !servidor.relogio_pausado;
-                                            eprintln!("[simulador] relogio {}", if servidor.relogio_pausado { "pausado" } else { "andando" });
-                                        } else {
-                                            self.relogio_pausa_pendente = !self.relogio_pausa_pendente;
-                                        }
+                                        self.relogio_pausado = !self.relogio_pausado;
+                                        eprintln!("[simulador] relogio {}", if self.relogio_pausado { "pausado" } else { "andando" });
+                                        self.enviar_relogio(0.0, self.relogio_pausado);
                                     }
                                     KeyCode::BracketRight | KeyCode::BracketLeft => {
                                         let fator = if code == KeyCode::BracketRight { 2.0 } else { 0.5 };
-                                        if let Some(servidor) = self.servidor.as_mut() {
-                                            servidor.relogio_velocidade = (servidor.relogio_velocidade * fator).clamp(1.0, 86400.0);
-                                            eprintln!("[simulador] velocidade do tempo x{:.0}", servidor.relogio_velocidade);
-                                        } else {
-                                            self.relogio_fator_pendente *= fator;
-                                        }
+                                        self.relogio_velocidade = (self.relogio_velocidade * fator).clamp(1.0, 86400.0);
+                                        eprintln!("[simulador] velocidade do tempo x{:.0}", self.relogio_velocidade);
+                                        self.enviar_relogio(0.0, false);
                                     }
                                     KeyCode::Period => {
-                                        if let Some(servidor) = self.servidor.as_mut() {
-                                            servidor.passo_relogio(600.0);
-                                            eprintln!("[simulador] passo de 10 min, hora {:.2}", servidor.hora);
-                                        } else {
-                                            self.relogio_passo_pendente_s += 600.0;
-                                        }
+                                        self.hora_simulada = (self.hora_simulada + 600.0 / 3600.0).rem_euclid(24.0);
+                                        eprintln!("[simulador] passo de 10 min, hora {:.2}", self.hora_simulada);
+                                        self.enviar_relogio(600.0, true);
                                     }
                                     _ => {}
                                 }
@@ -2188,74 +2471,101 @@ impl ApplicationHandler for Jogo {
                         }
                         _ => return,
                     };
-                    // Relogio do simulador: tempo simulado alimenta
-                    // hora, astronomia, clima e agua. Ceu regenera
-                    // em segundo plano por balde de tempo simulado
-                    // e troca quando pronto, sem travar o quadro.
-                    // Enquanto o servidor esta na thread do ceu, o
-                    // tempo real acumula e avanca em lote na volta.
-                    self.dt_real_pendente_s += dt as f64;
-                    if let Some(servidor) = self.servidor.as_mut() {
-                        servidor.avancar_relogio(self.dt_real_pendente_s);
-                        self.dt_real_pendente_s = 0.0;
-                        self.tempo_agua = servidor.tempo_animacao;
-                    } else if self.ceu_pendente.is_none() && self.animacao {
-                        self.tempo_agua += dt * self.velocidade_tempo;
-                    }
-                    if let Some(rx) = self.ceu_pendente.as_ref() {
-                        if let Ok((mut servidor, ceu, sois)) = rx.try_recv() {
-                            self.tempo_ultimo_ceu_s = servidor.tempo_simulado_s;
-                            if self.relogio_pausa_pendente {
-                                servidor.relogio_pausado = !servidor.relogio_pausado;
-                                self.relogio_pausa_pendente = false;
-                                eprintln!("[simulador] relogio {}", if servidor.relogio_pausado { "pausado" } else { "andando" });
-                            }
-                            if self.relogio_fator_pendente != 1.0 {
-                                servidor.relogio_velocidade = (servidor.relogio_velocidade
-                                    * self.relogio_fator_pendente).clamp(1.0, 86400.0);
-                                self.relogio_fator_pendente = 1.0;
-                                eprintln!("[simulador] velocidade do tempo x{:.0}", servidor.relogio_velocidade);
-                            }
-                            if self.relogio_passo_pendente_s > 0.0 {
-                                servidor.passo_relogio(self.relogio_passo_pendente_s);
-                                self.relogio_passo_pendente_s = 0.0;
-                                eprintln!("[simulador] passo pendente aplicado, hora {:.2}", servidor.hora);
-                            }
-                            self.servidor = Some(servidor);
-                            self.sois = sois;
-                            if let Some(ceu_gpu) = self.ceu_gpu.as_mut() {
-                                ceu_gpu.atualizar(g, &ceu);
-                            }
-                            self.ceu_textura = ceu;
-                            self.ceu_pendente = None;
-                            eprintln!("[simulador] ceu novo trocado, hora {:.2}", self.servidor.as_ref().map(|s| s.hora).unwrap_or(0.0));
+                    // Relogio do simulador: a janela manda dt
+                    // simulado em lote ao trabalhador permanente
+                    // e recebe trocas atomicas prontas. Geracao
+                    // nunca roda no quadro e o relogio nao
+                    // congela esperando panorama 1024, que a
+                    // 86400 voltava sempre a mesma hora.
+                    self.dt_real_acumulado_s += dt as f64;
+                    if self.dt_real_acumulado_s >= 0.05 {
+                        let dt_real = self.dt_real_acumulado_s;
+                        self.dt_real_acumulado_s = 0.0;
+                        let dt_simulado = if self.relogio_pausado {
+                            0.0
+                        } else {
+                            dt_real * self.relogio_velocidade
+                        };
+                        if dt_simulado > 0.0 {
+                            self.hora_simulada = (self.hora_simulada as f64
+                                + dt_simulado / 3600.0)
+                                .rem_euclid(24.0) as f32;
+                            self.tempo_agua = (self.tempo_agua as f64 + dt_simulado)
+                                .rem_euclid(3600.0) as f32;
+                        }
+                        if let Some(tx) = self.relogio_tx.clone() {
+                            let _ = tx.send(ComandoRelogio3d::Avancar {
+                                dt_simulado_s: dt_simulado,
+                                velocidade: self.relogio_velocidade,
+                                pausado: self.relogio_pausado,
+                                forcar: false,
+                            });
                         }
                     }
-                    // Balde do ceu em lote: 600 s simulados no
-                    // minimo, ou meio segundo real de relogio na
-                    // velocidade atual, o maior. A 86400 o ceu
-                    // regenera no maximo a cada meio segundo real
-                    // em segundo plano, nao a cada quadro.
-                    let precisa_ceu = self.ceu_pendente.is_none()
-                        && self.servidor.as_ref().map(|s| {
-                            !s.relogio_pausado
-                                && s.tempo_simulado_s - self.tempo_ultimo_ceu_s
-                                    >= 600.0f64.max(s.relogio_velocidade * 0.5)
-                        }).unwrap_or(false);
-                    if precisa_ceu {
-                        if let Some(mut servidor) = self.servidor.take() {
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            self.ceu_pendente = Some(rx);
-                            std::thread::spawn(move || {
-                                let ceu = servidor.textura_ceu(1024, 512)
-                                    .unwrap_or_else(|_| ishtar::Textura {
-                                        pedido: ishtar::Pedido::novo(ishtar::Tipo::Ceu, 0, 2, 1),
-                                        rgba: vec![0; 8],
-                                        tempo_geracao: std::time::Duration::ZERO,
-                                    });
-                                let sois = servidor.sois_atuais().unwrap_or_default();
-                                let _ = tx.send((servidor, ceu, sois));
-                            });
+                    if self.relogio_tx.is_none() && self.animacao {
+                        self.tempo_agua += dt * self.velocidade_tempo;
+                    }
+                    // Drena trocas e fica com a mais nova: ceu
+                    // atrasado nao entra depois do novo.
+                    let mut atualizacao: Option<AtualizacaoRelogio3d> = None;
+                    if let Some(rx) = self.relogio_rx.as_ref() {
+                        loop {
+                            match rx.try_recv() {
+                                Ok(nova) => {
+                                    if nova.terreno.is_some() {
+                                        self.terreno_pendente = nova.terreno.clone();
+                                    }
+                                    atualizacao = Some(nova);
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    if !self.relogio_morto.get() {
+                                        self.relogio_morto.set(true);
+                                        eprintln!("[simulador] trabalhador do relogio morreu, ceu parado no ultimo panorama");
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(atualizacao) = atualizacao {
+                        self.hora_simulada = atualizacao.hora;
+                        self.sol = atualizacao.sol;
+                        self.sois = atualizacao.sois.clone();
+                        if let Some(agua) = self.agua_gpu.as_mut() {
+                            agua.atualizar_sois(atualizacao.sol, atualizacao.sois.clone());
+                        }
+                        if let Some(ceu_gpu) = self.ceu_gpu.as_mut() {
+                            ceu_gpu.atualizar(g, &atualizacao.ceu);
+                        }
+                        eprintln!(
+                            "[simulador] ceu novo trocado hora {:.2} simulado {:.0} s panorama {}x{} geracao {:.0} ms",
+                            atualizacao.hora,
+                            atualizacao.tempo_simulado_s,
+                            atualizacao.largura_ceu,
+                            atualizacao.largura_ceu / 2,
+                            atualizacao.geracao_ms
+                        );
+                        self.ceu_textura = atualizacao.ceu;
+                    }
+                    // Terreno e sombra novos no maximo uma troca
+                    // por segundo real: set_world limpa o cache
+                    // de chunks dela e reconstruir sem parar
+                    // custaria o quadro. Chunks voltam pelo
+                    // orcamento dela, 24 por quadro.
+                    if self.terreno_pendente.is_some()
+                        && self.ultima_troca_terreno.elapsed() >= Duration::from_secs(1)
+                    {
+                        if let Some(mundo) = self.terreno_pendente.take() {
+                            self.mundo = mundo.clone();
+                            let vista = if self.walking { self.walk_view } else { self.fly_view };
+                            let mesh = self.mesh;
+                            g.set_world(mundo, mesh, vista);
+                            self.ultima_troca_terreno = Instant::now();
+                            // Props recarregam no proximo quadro
+                            // pelo caminho normal de janela.
+                            self.props_centro = None;
+                            eprintln!("[simulador] terreno e sombra novos, hora {:.2}", self.hora_simulada);
                         }
                     }
                     let view = frame.texture.create_view(&Default::default());
@@ -2309,6 +2619,13 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
     } else {
         world_size * 1.5
     };
+    let (relogio_tx, relogio_rx) = match servidor {
+        Some(servidor) => {
+            let (tx, rx) = iniciar_relogio_3d(servidor);
+            (Some(tx), Some(rx))
+        }
+        None => (None, None),
+    };
     let mut jogo = Jogo {
         mundo: prep.mundo_ishtar,
         superficie_nivel: prep.superficie_nivel,
@@ -2323,13 +2640,15 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         sombras_sois: prep.sombras_sois,
         ceu_textura: prep.ceu_textura,
         ceu_gpu: None,
-        servidor,
-        ceu_pendente: None,
-        tempo_ultimo_ceu_s: 0.0,
-        dt_real_pendente_s: 0.0,
-        relogio_pausa_pendente: false,
-        relogio_fator_pendente: 1.0,
-        relogio_passo_pendente_s: 0.0,
+        relogio_tx,
+        relogio_rx,
+        relogio_velocidade: op.relogio_velocidade,
+        relogio_pausado: op.relogio_pausado,
+        hora_simulada: op.hora,
+        dt_real_acumulado_s: 0.0,
+        terreno_pendente: None,
+        ultima_troca_terreno: Instant::now(),
+        relogio_morto: std::cell::Cell::new(false),
         quedas: prep.quedas,
         animacao: op.animacao,
         velocidade_tempo: op.velocidade_tempo,

@@ -803,6 +803,40 @@ por pedido nesta VM, assincrono na interface, entao a 86400 o
 quadro pula horas ou dias simulados entre pedidos, que e a
 velocidade pedida, sem travar a janela.
 
+## Relogio do simulador no 3D 0.12.3
+
+Bug relatado por Mateus em 2026-12-29: na imagem 2D de preview
+as nuvens mudavam, no 3D nao. Causa medida: o panorama do 3D
+era sempre 1024x512, geracao de 4,7 a 5,6 s nesta VM, com o
+servidor preso na thread do ceu e o relogio congelado durante
+a geracao, avancando em lote na volta. A 86400 um segundo real
+e um dia simulado, entao cada troca voltava quase a mesma
+hora e a mesma nuvem, congelamento estroboscopico. Os sois da
+agua e a cor e sombra do terreno tambem seguiam do preparo
+inicial, sem acompanhar a troca.
+
+Correcao: trabalhador permanente do relogio 3D. O servidor
+mora nele, o estado atmosferico persiste no processo, a
+janela manda dt simulado em lote a cada 50 ms e recebe trocas
+atomicas prontas, panorama, sois e terreno do mesmo instante
+simulado, sem gerar nada no quadro. Panorama adaptativo pela
+velocidade, declarado: ate 600 e 1024x512 cheio, ate 3600 e
+512x256, ate 21600 e 384x192, acima e 256x128. Pausar ou dar
+passo forca o panorama cheio de volta. Terreno e sombra
+acompanham em lado adaptativo, 512, 384 ou 256, com troca na
+janela limitada a uma por segundo real porque o set_world
+dela limpa o cache de chunks, que voltam pelo orcamento de
+24 por quadro. Sois da agua atualizam a cada troca, Esol e
+brilho junto. Erro ou panico de geracao e contido e o balde
+anda, sem laco apertado nem canal morto em silencio.
+
+Verificacao headless do caminho do jogar3d no smoke,
+simulacao com quadros de 20 ms a 86400 por 3 s reais, tempo
+convectivo: trocas frequentes com hashes e horas distintos,
+panorama 256x128 e terreno junto, numeros na linha do smoke.
+Janela e quadro 3D visual nao verificados aqui, sem display
+nem GPU nesta VM, prova visual e na maquina de Mateus.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

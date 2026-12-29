@@ -1584,10 +1584,17 @@ impl Servidor {
     /// amostrada de 1024 (campos do preview), nunca em `n x n`: a
     /// textura devolvida tem 1024 de lado e o render 3D a reamostra.
     pub fn textura_terreno_ishtar(&mut self) -> Result<Textura, String> {
-        const LADO_TERRENO_MAX: usize = 1024;
+        self.textura_terreno_ishtar_lado(1024)
+    }
+
+    /// Terreno e sombra num lado maximo dado: o relogio acelerado
+    /// do 3D pede lado menor para a sombra acompanhar o sol sem
+    /// travar o quadro, e o lado cheio volta com o relogio lento
+    /// ou pausado, declarado.
+    pub fn textura_terreno_ishtar_lado(&mut self, lado_max: usize) -> Result<Textura, String> {
         let (elev, azim, _) = self.sol_atual()?;
         let n = self.mundo.n;
-        let lado = n.min(LADO_TERRENO_MAX);
+        let lado = n.min(lado_max.max(64));
         let lado32 = lado as u32;
         // Terreno somando a direta de cada sol com o Vk dele.
         let mut base = self.terreno_iluminado(lado)?;
@@ -1596,13 +1603,13 @@ impl Servidor {
         pedido.sol_elev = elev;
         pedido.sol_azim = azim;
         pedido.astronomia = self.astronomia;
-        pedido.tempo = if n <= LADO_TERRENO_MAX {
+        pedido.tempo = if lado == n {
             self.hora
         } else {
             (self.hora * 2.0).round() / 2.0
         };
         let agua = self.mecanismo.atender(pedido)?.0;
-        if n <= LADO_TERRENO_MAX {
+        if lado == n {
             return Ok(self.misturar_sobre(base, &agua, Some(&vis)));
         }
         let cp = self.campos_preview(lado);
@@ -2230,6 +2237,56 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         servidor.hora_slider = 10.5;
         servidor.relogio_pausado = false;
         servidor.relogio_velocidade = 60.0;
+    }
+
+    // Relogio no 3D, bug de Mateus em 2026-12-29: preview 2D
+    // mudava e o 3D nao. Panorama 1024 leva segundos e a 86400
+    // cada troca voltava a mesma hora. Simulacao headless do
+    // caminho do jogar3d, trabalhador permanente e panorama
+    // adaptativo: trocas frequentes, hashes e horas distintos,
+    // terreno com sombra junto.
+    {
+        let mundo3d = fixture(semente, 128);
+        let mut servidor3d = Servidor::novo(mundo3d, semente, 12.0);
+        servidor3d.genero_nuvem = GeneroNuvem::Tempo;
+        servidor3d.tempo_atm = TempoAtmosferico::preset("convectivo");
+        servidor3d.relogio_velocidade = 86400.0;
+        let atualizacoes = crate::render3d::simular_relogio_3d(servidor3d, 86400.0, 3.0);
+        let mut hashes: Vec<u64> = atualizacoes
+            .iter()
+            .map(|a| ishtar::fnv1a64(&a.ceu.rgba))
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        let horas_distintas = {
+            let mut horas: Vec<i64> = atualizacoes
+                .iter()
+                .map(|a| (a.hora * 10.0).round() as i64)
+                .collect();
+            horas.sort_unstable();
+            horas.dedup();
+            horas.len()
+        };
+        let com_terreno = atualizacoes.iter().filter(|a| a.terreno.is_some()).count();
+        conferir(
+            atualizacoes.len() >= 3
+                && hashes.len() >= 3
+                && horas_distintas >= 3
+                && atualizacoes.iter().all(|a| a.largura_ceu <= 256)
+                && com_terreno >= 1
+                && atualizacoes.iter().all(|a| !a.sois.is_empty()),
+            format!(
+                "relogio 3d 86400 sem congelar: {} trocas, {} hashes, {} horas, panorama {}x{}, terreno {}x, geracao {:.0} a {:.0} ms",
+                atualizacoes.len(),
+                hashes.len(),
+                horas_distintas,
+                atualizacoes.first().map(|a| a.largura_ceu).unwrap_or(0),
+                atualizacoes.first().map(|a| a.largura_ceu / 2).unwrap_or(0),
+                com_terreno,
+                atualizacoes.iter().map(|a| a.geracao_ms).fold(f64::MAX, f64::min),
+                atualizacoes.iter().map(|a| a.geracao_ms).fold(0.0, f64::max),
+            ),
+        )?;
     }
 
     // TCP em loopback, servidor e cliente juntos de verdade

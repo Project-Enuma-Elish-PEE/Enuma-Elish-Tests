@@ -67,7 +67,7 @@ import java.util.stream.Stream;
  */
 public final class Eet extends JFrame {
     private static final String[] CAMADAS = {
-        "composto", "tipo", "iluminacao", "agua", "arvores", "ceu"
+        "composto", "tipo", "iluminacao", "sombra", "fluxo", "agua", "arvores", "ceu"
     };
     private static final String[] GENEROS = {"sem-nuvem", "cirrus", "cirrocumulus",
         "cirrostratus", "altocumulus", "altostratus", "nimbostratus", "stratocumulus",
@@ -1325,7 +1325,7 @@ public final class Eet extends JFrame {
     private void wireLive() {
         hora.addChangeListener(e -> {
             horaValor.setText((hora.getValue() / 10.0) + "h");
-            camadasValidas.removeAll(List.of("iluminacao", "agua", "ceu", "composto"));
+            camadasValidas.removeAll(List.of("iluminacao", "sombra", "agua", "ceu", "composto"));
             if (!hora.getValueIsAdjusting()) liveTimer.restart();
         });
         seed.addChangeListener(e -> {

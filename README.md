@@ -430,6 +430,31 @@ numero do `/usr/bin/time -v`, que nao existe nesta VM de 7,8 GiB:
 - Limiares de bioma e cores de copa da Ishtar sao escolha artistica
   declarada, para ajustar com a Haruna.
 
+## Sombra, fluxo e sol 0.5.0
+
+Camadas novas `sombra` e `fluxo` na interface e na CLI. Sol por
+latitude -20 e dia 80 declarados, sombra de montanha e de copas
+com cache por hora e lado, composto e terreno do 3D com a mesma
+visibilidade, agua do 3D com fluxo por vertice advectando normal
+e espuma, Fresnel, Snell, Beer-Lambert, caustica aproximada
+declarada e brilho do sol. Medido nesta VM, fixture grade 768 e
+preview 384: fluxo inicial 248 ms com maxima de 6,00 m/s pelo
+teto declarado e media molhada 0,116 m/s, composto primeiro
+109,6 ms, troca de hora 78,4 ms, composto em cache 21,4 ms,
+sombra 84,5 ms, fluxo 4,6 ms. Antes, composto preview sem sombra
+nem fluxo era 44,9 ms na mesma fixture. Regiao 1024 de mundo
+sintetico grade 3000 por streaming: pico de 97 MiB. Janela e
+quadro 3D nao verificados aqui, sem display nem GPU nesta VM.
+
+Apresentacao artistica do ceu, camada declarada sobre a fisica a
+pedido de Mateus por dica de amigo dele: saturacao e contraste
+exagerados, azul mais vivo, sol amarelo e vermelho fortes no
+nascer e por, gradiente colorido estilo No Game No Life, padrao
+ligado e desligavel com `ISHTAR_CEU_FISICO=1`. Fisica e radiancia
+validada nao mudam; o exagero entra depois do mapeamento de cor.
+Amostras antes e depois no EET, `amostras/ceu-17h-antes.png` e
+`amostras/ceu-17h-depois.png`.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

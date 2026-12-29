@@ -105,6 +105,10 @@ pub struct Preparado {
     /// Nivel e profundidade da superficie decidida pela Ishtar.
     pub superficie_nivel: Vec<f32>,
     pub superficie_profundidade: Vec<f32>,
+    /// Fluxo da agua em m/s e visibilidade do sol por celula.
+    pub fluxo_vx: Vec<f32>,
+    pub fluxo_vy: Vec<f32>,
+    pub sombra_vis: Vec<f32>,
     /// Textura de cor e mapa de normais da agua da Ishtar.
     pub textura_agua: ishtar::Textura,
     pub textura_normal: ishtar::Textura,
@@ -229,9 +233,9 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
 
     // ceu: panorama equiretangular 2:1 da Ishtar em 1024x512, resolucao
     // cheia (sem meia resolucao), PNG temporario reaproveitado por
-    // seed/hora/genero. v3 invalida o cache antigo de 512x256.
+    // seed/hora/genero. v4 invalida o cache anterior ao preset artistico.
     let ceu_png = std::env::temp_dir().join(format!(
-        "eet-ceu-ishtar-v3-seed{}-hora{}-{}.png",
+        "eet-ceu-ishtar-v4-seed{}-hora{}-{}.png",
         op.semente,
         op.hora.to_bits(),
         op.genero_nuvem.nome()
@@ -263,6 +267,9 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         ceu_png,
         superficie_nivel: servidor.superficie.nivel.clone(),
         superficie_profundidade: servidor.superficie.profundidade.clone(),
+        fluxo_vx: servidor.fluxo.vx.clone(),
+        fluxo_vy: servidor.fluxo.vy.clone(),
+        sombra_vis: servidor.sombra(n).unwrap_or_else(|_| vec![1.0; n * n]),
         textura_agua,
         textura_normal,
         sol: (elev, azim),
@@ -430,8 +437,8 @@ impl AguaIshtar {
         // vertices na grade amostrada, so onde a Ishtar tem agua ou na
         // borda dela, nivel dela onde molhado e chao onde seco
         let mut mapa = vec![-1i32; m * m];
-        let mut verts: Vec<[f32; 4]> = Vec::new();
-        let vertice = |si: usize, sj: usize, mapa: &mut Vec<i32>, verts: &mut Vec<[f32; 4]>| -> u32 {
+        let mut verts: Vec<[f32; 7]> = Vec::new();
+        let vertice = |si: usize, sj: usize, mapa: &mut Vec<i32>, verts: &mut Vec<[f32; 7]>| -> u32 {
             let sm = sj * m + si;
             if mapa[sm] < 0 {
                 mapa[sm] = verts.len() as i32;
@@ -439,7 +446,15 @@ impl AguaIshtar {
                 let j = amostras[sj];
                 let k = j * n + i;
                 let y = prep.superficie_nivel[k].max(w.height[k]) + 0.06;
-                verts.push([i as f32 * cs, y, j as f32 * cs, prep.superficie_profundidade[k]]);
+                verts.push([
+                    i as f32 * cs,
+                    y,
+                    j as f32 * cs,
+                    prep.superficie_profundidade[k],
+                    prep.fluxo_vx.get(k).copied().unwrap_or(0.0),
+                    prep.fluxo_vy.get(k).copied().unwrap_or(0.0),
+                    prep.sombra_vis.get(k).copied().unwrap_or(1.0),
+                ]);
             }
             mapa[sm] as u32
         };
@@ -477,7 +492,7 @@ impl AguaIshtar {
         );
         let vb = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("agua-ishtar-vb"),
-            size: (verts.len() * 16) as u64,
+            size: (verts.len() * 28) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -574,9 +589,9 @@ impl AguaIshtar {
                 module: &sh,
                 entry_point: Some("vs"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 16,
+                    array_stride: 28,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x2, 3 => Float32],
                 })],
                 compilation_options: Default::default(),
             },
@@ -955,6 +970,9 @@ struct Jogo {
     textura_agua: ishtar::Textura,
     textura_normal: ishtar::Textura,
     superficie_profundidade: Vec<f32>,
+    fluxo_vx: Vec<f32>,
+    fluxo_vy: Vec<f32>,
+    sombra_vis: Vec<f32>,
     sol: (f32, f32),
     agua_gpu: Option<AguaIshtar>,
     /// Scatter completo dela convertido; o quadro recebe a janela.
@@ -1190,6 +1208,9 @@ impl ApplicationHandler for Jogo {
             ceu_png: PathBuf::new(),
             superficie_nivel: self.superficie_nivel.clone(),
             superficie_profundidade: self.superficie_profundidade.clone(),
+            fluxo_vx: self.fluxo_vx.clone(),
+            fluxo_vy: self.fluxo_vy.clone(),
+            sombra_vis: self.sombra_vis.clone(),
             textura_agua: ishtar::Textura {
                 pedido: self.textura_agua.pedido.clone(),
                 rgba: self.textura_agua.rgba.clone(),
@@ -1427,6 +1448,9 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado) -> Result<(), String> {
         textura_agua: prep.textura_agua,
         textura_normal: prep.textura_normal,
         superficie_profundidade: prep.superficie_profundidade,
+        fluxo_vx: prep.fluxo_vx,
+        fluxo_vy: prep.fluxo_vy,
+        sombra_vis: prep.sombra_vis,
         sol: prep.sol,
         agua_gpu: None,
         props: prep.props,

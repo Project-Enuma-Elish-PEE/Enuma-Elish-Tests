@@ -26,7 +26,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Instant;
 
-use enki::terrain::scatter::{species_kind, species_name, Kind, Prop};
+use enki::terrain::scatter::{species_height, species_kind, species_name, Kind, Prop};
 use enki::terrain::{Params, World};
 use ishtar::{
     CamposEnki, GeneroNuvem, MarcaArvore, Mecanismo, Pedido, SuperficieAgua, Textura, Tipo,
@@ -351,6 +351,8 @@ pub enum Camada {
     Ceu,
     Arvores,
     Composto,
+    Sombra,
+    Fluxo,
 }
 
 impl Camada {
@@ -362,6 +364,8 @@ impl Camada {
             Camada::Ceu => "ceu",
             Camada::Arvores => "arvores",
             Camada::Composto => "composto",
+            Camada::Sombra => "sombra",
+            Camada::Fluxo => "fluxo",
         }
     }
     pub fn de_nome(nome: &str) -> Option<Camada> {
@@ -372,10 +376,12 @@ impl Camada {
             "ceu" => Some(Camada::Ceu),
             "arvores" => Some(Camada::Arvores),
             "composto" => Some(Camada::Composto),
+            "sombra" => Some(Camada::Sombra),
+            "fluxo" => Some(Camada::Fluxo),
             _ => None,
         }
     }
-    pub fn todas() -> [Camada; 6] {
+    pub fn todas() -> [Camada; 8] {
         [
             Camada::Tipo,
             Camada::Iluminacao,
@@ -383,17 +389,27 @@ impl Camada {
             Camada::Ceu,
             Camada::Arvores,
             Camada::Composto,
+            Camada::Sombra,
+            Camada::Fluxo,
         ]
     }
 }
 
-/// Hora do dia para elevacao e azimute do sol, proposta simples do
-/// EET: sol nasce as 6h, culmina ao meio-dia, se poe as 18h.
+/// Parametros declarados do sol do mundo, nao de um lugar real:
+/// latitude em graus e dia do ano para a conta esferica da Ishtar,
+/// declinacao pela formula do especialista. Dia 80 em latitude
+/// -20: nasce perto das 6h, culmina a 70,5 graus para o norte ao
+/// meio-dia e se poe perto das 18h, noite com elevacao negativa.
+/// Trocar o mundo e trocar estes dois numeros. Pergunta aberta
+/// para a Haruna: nivel de precisao que ela exige e o que sera
+/// avaliado, registrado nos docs.
+pub const LAT_SOL_GRAUS: f64 = -20.0;
+pub const DIA_SOL: i32 = 80;
+
+/// Hora solar para elevacao e azimute, angulo horario esferico no
+/// Fortran da Ishtar com os parametros declarados acima.
 pub fn sol_da_hora(hora: f32) -> (f32, f32) {
-    let fracao = ((hora - 6.0) / 12.0).clamp(0.0, 1.0);
-    let elev = (fracao * std::f32::consts::PI).sin() * 1.25 + 0.03;
-    let azim = fracao * std::f32::consts::PI;
-    (elev, azim)
+    ishtar::sol_posicao_dia(hora as f64, LAT_SOL_GRAUS, DIA_SOL, 0.0, 0.0, false)
 }
 
 /// Matriz de confusao da agua da Ishtar contra o gabarito de teste.
@@ -435,6 +451,22 @@ impl ConcordanciaAgua {
 /// pronto, igual ao desenho do Temenanki-Server futuro, so que no
 /// mesmo processo ou em loopback. Espalhamento nao mora aqui: quem
 /// decide onde cada prop nasce e o `scatter` dela.
+/// Escurece a textura pela visibilidade do sol, ambiente azulado
+/// na sombra. A direta ja vem multiplicada no Fortran; aqui entra
+/// a parte das copas que o gerar_campos nao conhece.
+fn aplicar_vis(tex: &mut Textura, vis: &[f32]) {
+    for (k, &v) in vis.iter().enumerate() {
+        if k * 4 + 2 >= tex.rgba.len() {
+            break;
+        }
+        let v = v.clamp(0.0, 1.0);
+        let f = 0.45 + 0.55 * v;
+        tex.rgba[k * 4] = (tex.rgba[k * 4] as f32 * f) as u8;
+        tex.rgba[k * 4 + 1] = (tex.rgba[k * 4 + 1] as f32 * f) as u8;
+        tex.rgba[k * 4 + 2] = (tex.rgba[k * 4 + 2] as f32 * (0.65 + 0.35 * v)) as u8;
+    }
+}
+
 pub struct Servidor {
     pub mundo: Mundo,
     pub semente: i64,
@@ -449,6 +481,10 @@ pub struct Servidor {
     pub props: Vec<Prop>,
     /// Superficie de agua decidida pela Ishtar, sem o campo `water`.
     pub superficie: SuperficieAgua,
+    /// Fluxo da agua da Ishtar em m/s por celula, calculado uma vez.
+    pub fluxo: ishtar::FluxoAgua,
+    /// Cache de sombra por (lado, hora quantizada em 0,1 h).
+    sombra_cache: HashMap<(usize, i32), Vec<f32>>,
     /// Campos amostrados por lado de preview, montados uma vez e
     /// reaproveitados a cada mudanca de hora, genero ou camada. E o
     /// que tira o preview ao vivo do caminho de grade cheia.
@@ -468,6 +504,8 @@ struct CamposPreview {
     mask: Vec<u8>,
     color: Vec<[u8; 3]>,
     profundidade: Vec<f32>,
+    fluxo_vx: Vec<f32>,
+    fluxo_vy: Vec<f32>,
 }
 
 impl Servidor {
@@ -498,6 +536,15 @@ impl Servidor {
         let t2 = Instant::now();
         let superficie = ishtar::superficie_agua(&campos)
             .expect("superficie de agua da Ishtar sobre o mundo carregado");
+        let t_fluxo = Instant::now();
+        let fluxo = ishtar::fluxo_agua(&campos, &superficie)
+            .expect("fluxo de agua da Ishtar sobre o mundo carregado");
+        println!(
+            "fluxo agua Ishtar: maxima {:.2} m/s, media molhada {:.3} m/s, {:.1} ms",
+            fluxo.maxima(),
+            fluxo.media_molhada(&superficie.profundidade),
+            t_fluxo.elapsed().as_secs_f64() * 1000.0
+        );
         println!(
             "tempo servidor: clone campos {:.1} ms, scatter {} props {:.1} ms, superficie agua {:.1} ms",
             t_clone.as_secs_f64() * 1000.0,
@@ -514,6 +561,8 @@ impl Servidor {
             mundo_enki,
             props,
             superficie,
+            fluxo,
+            sombra_cache: HashMap::new(),
             preview_cache: HashMap::new(),
             overlay_cache: HashMap::new(),
         }
@@ -574,6 +623,8 @@ impl Servidor {
                 mask,
                 color,
                 profundidade: amostra(&self.superficie.profundidade),
+                fluxo_vx: amostra(&self.fluxo.vx),
+                fluxo_vy: amostra(&self.fluxo.vy),
             };
             self.preview_cache.insert(lado, campos);
         }
@@ -606,6 +657,119 @@ impl Servidor {
         overlay
     }
 
+
+    /// Visibilidade do sol na grade pedida, com cache por lado e
+    /// hora quantizada em 0,1 h: arrastar o slider nao recalcula a
+    /// varredura a cada passo fino, e a sombra longa vem da regiao
+    /// inteira dos campos amostrados, nao de um raio curto.
+    pub fn sombra(&mut self, lado: usize) -> Result<Vec<f32>, String> {
+        let chave = (lado, (self.hora * 10.0).round() as i32);
+        if let Some(v) = self.sombra_cache.get(&chave) {
+            return Ok(v.clone());
+        }
+        let (elev, azim) = sol_da_hora(self.hora);
+        let mundo_m = self.mundo.mundo_m as f64;
+        let mar_m = self.mundo.mar_m as f64;
+        let vis = if lado == self.mundo.n {
+            ishtar::sombra_solar(&self.campos(), elev, azim)?
+        } else {
+            let cp = self.campos_preview(lado);
+            let campos = CamposEnki {
+                n: cp.n,
+                mundo_m,
+                mar_m,
+                height: &cp.height,
+                river: &cp.river,
+                temp: &cp.temp,
+                humid: &cp.humid,
+                mask: &cp.mask,
+            };
+            ishtar::sombra_solar(&campos, elev, azim)?
+        };
+        let mut vis = vis;
+        // Copas das arvores do scatter dela ocluem com transmitancia
+        // de folhagem, buckets de chunk no Fortran e cache por hora
+        // e lado aqui: voo nao recalcula sombra por quadro.
+        // M adaptativo: no maximo cerca de 12 mil copas por chamada,
+        // amostra deterministica pelo indice, para o voo nao pagar
+        // a floresta inteira a cada hora.
+        let total_arvores = self.total_arvores().max(1);
+        let passo_copa = (total_arvores / 12_000).max(1);
+        let copas: Vec<ishtar::Copa> = self
+            .arvores()
+            .step_by(passo_copa)
+            .map(|q| {
+                let altura = species_height(q.species) * q.scale;
+                ishtar::Copa {
+                    x: q.x,
+                    y: self.mundo_enki.ground_at(q.x, q.z) + altura * 0.75,
+                    z: q.z,
+                    raio: (altura * 0.32).max(1.5),
+                }
+            })
+            .collect();
+        if lado == self.mundo.n {
+            ishtar::sombra_copas(&self.campos(), &copas, elev, azim, &mut vis)?;
+        } else {
+            let cp = self.campos_preview(lado);
+            let campos = CamposEnki {
+                n: cp.n,
+                mundo_m,
+                mar_m,
+                height: &cp.height,
+                river: &cp.river,
+                temp: &cp.temp,
+                humid: &cp.humid,
+                mask: &cp.mask,
+            };
+            ishtar::sombra_copas(&campos, &copas, elev, azim, &mut vis)?;
+        }
+        self.sombra_cache.insert(chave, vis.clone());
+        Ok(vis)
+    }
+
+    fn textura_sombra(&mut self, lado: usize, base: Textura) -> Result<Textura, String> {
+        let vis = self.sombra(lado)?;
+        let mut tex = base;
+        for k in 0..lado * lado {
+            let v = vis.get(k).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            // sombra azulada de ambiente, sol pleno mantem a cor
+            let f = 0.25 + 0.75 * v;
+            tex.rgba[k * 4] = (tex.rgba[k * 4] as f32 * f) as u8;
+            tex.rgba[k * 4 + 1] = (tex.rgba[k * 4 + 1] as f32 * f) as u8;
+            tex.rgba[k * 4 + 2] =
+                (tex.rgba[k * 4 + 2] as f32 * (0.45 + 0.55 * v)).min(255.0) as u8;
+        }
+        Ok(tex)
+    }
+
+    fn textura_fluxo(semente: i64, lado: usize, vx: &[f32], vy: &[f32], prof: &[f32]) -> Textura {
+        let mut rgba = vec![0u8; lado * lado * 4];
+        for k in 0..lado * lado {
+            let (mut r, mut g, mut b) = (24u8, 28u8, 34u8);
+            if prof.get(k).copied().unwrap_or(0.0) > 0.05 {
+                let (x, y) = (vx[k], vy[k]);
+                let vel = (x * x + y * y).sqrt();
+                // direcao em cor, magnitude em brilho: leste vermelho,
+                // sul verde, velocidade satura em 3 m/s
+                let t = (vel / 3.0).clamp(0.0, 1.0);
+                r = (30.0 + 225.0 * t * (0.5 + 0.5 * x / vel.max(1e-6))) as u8;
+                g = (60.0 + 195.0 * t * (0.5 + 0.5 * y / vel.max(1e-6))) as u8;
+                b = (90.0 + 120.0 * (1.0 - t)) as u8;
+                if vel < 0.02 {
+                    r = 30; g = 70; b = 110;
+                }
+            }
+            rgba[k * 4] = r; rgba[k * 4 + 1] = g; rgba[k * 4 + 2] = b;
+            rgba[k * 4 + 3] = 255;
+        }
+        Textura {
+            pedido: Pedido::novo(Tipo::Agua, semente, lado as u32, lado as u32),
+            rgba,
+            tempo_geracao: std::time::Duration::ZERO,
+        }
+    }
+
     /// Camada de preview em resolucao adaptativa: campos amostrados
     /// em `lado`, ceu em metade disso, marcas escaladas. E o caminho
     /// da interface ao vivo; `camada` continua grade cheia.
@@ -618,11 +782,13 @@ impl Servidor {
         // agua de preview pelo mecanismo, com cache por seed e hora
         let agua = if matches!(camada, Camada::Agua | Camada::Composto) {
             let mut pedido = Pedido::novo(Tipo::Agua, self.semente, lado as u32, lado as u32);
-            pedido.sol_elev = elev;
-            pedido.sol_azim = azim;
-            // tempo quantizado em meia hora: arrastar o slider de
-            // hora nao regenera a agua a cada passo de 0,1 h
-            pedido.tempo = (self.hora * 2.0).round() / 2.0;
+            // sol e tempo quantizados em meia hora: arrastar o
+            // slider nao regenera a textura de agua a cada 0,1 h
+            let hora_q = (self.hora * 2.0).round() / 2.0;
+            let (elev_q, azim_q) = sol_da_hora(hora_q);
+            pedido.sol_elev = elev_q;
+            pedido.sol_azim = azim_q;
+            pedido.tempo = hora_q;
             Some(self.mecanismo.atender(pedido)?.0)
         } else {
             None
@@ -644,6 +810,13 @@ impl Servidor {
         let mundo_m = self.mundo.mundo_m as f64;
         let mar_m = self.mundo.mar_m as f64;
         let semente = self.semente;
+        // Sombra com copas em cache por hora e lado, aplicada ao
+        // composto e a iluminacao do preview sem custo por quadro.
+        let vis_sombra = if matches!(camada, Camada::Composto | Camada::Iluminacao) {
+            Some(self.sombra(lado)?)
+        } else {
+            None
+        };
         let cp = self.campos_preview(lado);
         let campos = CamposEnki {
             n: cp.n,
@@ -671,7 +844,13 @@ impl Servidor {
         };
         match camada {
             Camada::Tipo => ishtar::gerar_campos(&campos, false, elev, azim),
-            Camada::Iluminacao => ishtar::gerar_campos(&campos, true, elev, azim),
+            Camada::Iluminacao => {
+                let mut base = ishtar::gerar_campos_sem_sombra(&campos, elev, azim)?;
+                if let Some(vis) = &vis_sombra {
+                    aplicar_vis(&mut base, vis);
+                }
+                Ok(base)
+            }
             Camada::Agua => {
                 let mut rgba = vec![0u8; lado * lado * 4];
                 for k in 0..lado * lado {
@@ -696,10 +875,25 @@ impl Servidor {
                 Ok(aplicar_overlay(base, overlay.as_ref().unwrap()))
             }
             Camada::Composto => {
-                let base = ishtar::gerar_campos(&campos, true, elev, azim)?;
+                let mut base = ishtar::gerar_campos_sem_sombra(&campos, elev, azim)?;
+                if let Some(vis) = &vis_sombra {
+                    aplicar_vis(&mut base, vis);
+                }
                 let base = misturar(base, agua.as_ref().unwrap());
                 Ok(aplicar_overlay(base, overlay.as_ref().unwrap()))
             }
+            Camada::Sombra => {
+                let base = ishtar::gerar_campos(&campos, false, elev, azim)?;
+                drop(campos);
+                self.textura_sombra(lado, base)
+            }
+            Camada::Fluxo => Ok(Self::textura_fluxo(
+                semente,
+                lado,
+                &cp.fluxo_vx.clone(),
+                &cp.fluxo_vy.clone(),
+                &cp.profundidade.clone(),
+            )),
             Camada::Ceu => unreachable!(),
         }
     }
@@ -801,6 +995,18 @@ impl Servidor {
                 let base = self.textura_terreno_ishtar()?;
                 Ok(ishtar::desenhar_arvores(base, &self.marcas_arvores(), false))
             }
+            Camada::Sombra => {
+                let base = ishtar::gerar_campos(&self.campos(), false, elev, azim)?;
+                let lado = self.mundo.n;
+                self.textura_sombra(lado, base)
+            }
+            Camada::Fluxo => Ok(Self::textura_fluxo(
+                self.semente,
+                self.mundo.n,
+                &self.fluxo.vx.clone(),
+                &self.fluxo.vy.clone(),
+                &self.superficie.profundidade.clone(),
+            )),
         }
     }
 
@@ -830,7 +1036,9 @@ impl Servidor {
         let n = self.mundo.n;
         if n <= LADO_TERRENO_MAX {
             let n32 = n as u32;
-            let base = ishtar::gerar_campos(&self.campos(), true, elev, azim)?;
+            let mut base = ishtar::gerar_campos_sem_sombra(&self.campos(), elev, azim)?;
+            let vis = self.sombra(n)?;
+            aplicar_vis(&mut base, &vis);
             let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n32, n32);
             pedido.sol_elev = elev;
             pedido.sol_azim = azim;
@@ -858,7 +1066,11 @@ impl Servidor {
             humid: &cp.humid,
             mask: &cp.mask,
         };
-        let mut base = ishtar::gerar_campos(&campos, true, elev, azim)?;
+        let mut base = ishtar::gerar_campos_sem_sombra(&campos, elev, azim)?;
+        drop(campos);
+        let vis = self.sombra(lado)?;
+        aplicar_vis(&mut base, &vis);
+        let cp = self.campos_preview(lado);
         for k in 0..lado * lado {
             if cp.mask[k] == 1 && cp.profundidade[k] > 0.05 {
                 let profundidade = cp.profundidade[k].clamp(0.0, 60.0) / 60.0;
@@ -1062,6 +1274,28 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             conc.revocacao(),
             conc.acuracia(),
             conc.iou()
+        ),
+    )?;
+    let (elev_meio, _) = sol_da_hora(12.0);
+    let (elev_noite, _) = sol_da_hora(0.0);
+    conferir(
+        elev_meio > 1.0 && elev_noite < 0.0,
+        format!("sol esferico meio-dia {elev_meio:.2} rad noite {elev_noite:.2} rad"),
+    )?;
+    servidor.hora = 8.0;
+    let vis = servidor.sombra(384)?;
+    let fracao_sombra = vis.iter().filter(|&&v| v < 0.5).count() as f64 / vis.len() as f64;
+    conferir(
+        vis.iter().all(|v| (0.0..=1.0).contains(v)) && fracao_sombra > 0.001,
+        format!("sombra do terreno 8h fracao em sombra {fracao_sombra:.3}"),
+    )?;
+    servidor.hora = 10.5;
+    conferir(
+        servidor.fluxo.maxima() > 0.05 && servidor.fluxo.maxima() <= 6.01,
+        format!(
+            "fluxo agua maxima {:.2} m/s media molhada {:.3} m/s",
+            servidor.fluxo.maxima(),
+            servidor.fluxo.media_molhada(&servidor.superficie.profundidade)
         ),
     )?;
     conferir(

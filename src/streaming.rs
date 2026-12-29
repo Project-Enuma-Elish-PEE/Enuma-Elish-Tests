@@ -38,7 +38,9 @@ use std::os::unix::fs::FileExt;
 
 use enki::terrain::scatter::{species_kind, species_name, Kind};
 use enki::terrain::{Params, World};
-use ishtar::{CamposEnki, GeneroNuvem, MarcaArvore, Pedido, TempoAtmosferico, Textura, Tipo};
+use ishtar::{
+    Astronomia, CamposEnki, GeneroNuvem, MarcaArvore, Pedido, TempoAtmosferico, Textura, Tipo,
+};
 
 use crate::{sol_da_hora, Mundo, Servidor};
 
@@ -475,6 +477,9 @@ pub struct OpcoesStream {
     pub hora: f32,
     pub genero_nuvem: GeneroNuvem,
     pub tempo_atm: Option<TempoAtmosferico>,
+    /// Astronomia do ceu: sol principal da efemeride ilumina a
+    /// regiao e o pedido de agua leva a efemeride inteira.
+    pub astronomia: Option<Astronomia>,
     pub saida: PathBuf,
 }
 
@@ -491,6 +496,7 @@ impl Default for OpcoesStream {
             hora: 10.5,
             genero_nuvem: GeneroNuvem::Cumulus,
             tempo_atm: None,
+            astronomia: None,
             saida: PathBuf::from("amostras-stream"),
         }
     }
@@ -563,7 +569,28 @@ pub fn render_regiao(stream: &MundoStream, op: &OpcoesStream) -> Result<Vec<Path
     let chunk = op.chunk.clamp(64, 1024).min(lado);
     let i_ini = centro_i - lado as i64 / 2;
     let j_ini = centro_j - lado as i64 / 2;
-    let (elev, azim) = sol_da_hora(op.hora);
+    // sol principal da efemeride quando ha astronomia, sol da
+    // hora no caminho antigo
+    let (elev, azim) = match &op.astronomia {
+        Some(astro) => {
+            let estado = ishtar::definir_astronomia(astro)?;
+            let principal = estado
+                .sois
+                .iter()
+                .max_by(|a, b| a.intensidade.total_cmp(&b.intensidade))
+                .ok_or("efemeride sem sol")?;
+            println!(
+                "astronomia na regiao: {} sois {} luas, sol principal elev {:.2} rad azim {:.2} rad intensidade {:.3}",
+                estado.sois.len(),
+                estado.luas.len(),
+                principal.elevacao_rad,
+                principal.azimute_rad,
+                principal.intensidade
+            );
+            (principal.elevacao_rad as f32, principal.azimute_rad as f32)
+        }
+        None => sol_da_hora(op.hora),
+    };
     let celula = stream.cab.celula_m() as f64;
 
     let mut cache = CacheChunks::novo(op.cache_bytes);
@@ -610,6 +637,7 @@ pub fn render_regiao(stream: &MundoStream, op: &OpcoesStream) -> Result<Vec<Path
         let mut pedido_agua = Pedido::novo(Tipo::Agua, op.semente, lado_chunk as u32, lado_chunk as u32);
         pedido_agua.sol_elev = elev;
         pedido_agua.sol_azim = azim;
+        pedido_agua.astronomia = op.astronomia;
         pedido_agua.tempo = op.hora;
         let agua = ishtar::gerar(pedido_agua)?;
         let mut base = tex_luz;
@@ -694,6 +722,7 @@ pub fn render_visao_geral(
     hora: f32,
     genero: GeneroNuvem,
     tempo_atm: Option<TempoAtmosferico>,
+    astronomia: Option<Astronomia>,
     saida: &Path,
 ) -> Result<(), String> {
     progresso(0.02, "abrindo mundo grande por streaming", 0.0);
@@ -702,6 +731,7 @@ pub fn render_visao_geral(
     let mut servidor = Servidor::novo(amostra, semente, hora);
     servidor.genero_nuvem = genero;
     servidor.tempo_atm = tempo_atm;
+    servidor.astronomia = astronomia;
     println!(
         "visao geral amostrada 1024x1024 do mundo grade {}: props do scatter real sobre a amostra {}, arvores {}",
         stream.cab.n,

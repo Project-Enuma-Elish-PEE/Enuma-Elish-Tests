@@ -72,6 +72,10 @@ pub struct Opcoes3d {
     pub height: u32,
     pub genero_nuvem: ishtar::GeneroNuvem,
     pub tempo_atm: Option<ishtar::TempoAtmosferico>,
+    /// Astronomia do ceu: panorama com sois, luas, estrelas,
+    /// galaxia e nebulosa da efemeride, e sol principal dela
+    /// alimentando sombra e iluminacao do terreno.
+    pub astronomia: Option<ishtar::Astronomia>,
     /// Agua visivelmente se movendo: tempo de animacao avanca.
     pub animacao: bool,
     /// Velocidade do tempo da agua, 1 e tempo real.
@@ -104,6 +108,7 @@ impl Default for Opcoes3d {
             height: 900,
             genero_nuvem: ishtar::GeneroNuvem::Cumulus,
             tempo_atm: None,
+            astronomia: None,
             animacao: true,
             velocidade_tempo: 1.0,
             goticulas: true,
@@ -184,6 +189,35 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     let mut servidor = Servidor::novo(mundo, op.semente, op.hora);
     servidor.genero_nuvem = op.genero_nuvem;
     servidor.tempo_atm = op.tempo_atm;
+    servidor.astronomia = op.astronomia;
+    if op.astronomia.is_some() {
+        let estado = servidor.estado_astronomia()?.expect("estado").clone();
+        for (i, sol) in estado.sois.iter().enumerate() {
+            println!(
+                "astronomia sol {}: elev {:.1} graus azim {:.1} graus distancia {:.3} UA intensidade {:.3} eclipse {:.3}",
+                i + 1,
+                sol.elevacao_rad.to_degrees(),
+                sol.azimute_rad.to_degrees(),
+                sol.distancia_ua,
+                sol.intensidade,
+                sol.eclipse
+            );
+        }
+        for (i, lua) in estado.luas.iter().enumerate() {
+            println!(
+                "astronomia lua {}: elev {:.1} graus fase {:.3} sombra do planeta {:.3}",
+                i + 1,
+                lua.elevacao_rad.to_degrees(),
+                lua.fase,
+                lua.sombra_planeta
+            );
+        }
+        let (acertos, faltas) = ishtar::cache_panorama_astros();
+        println!(
+            "astronomia: exposicao do fundo {:.3}, cache panorama astros acertos {} faltas {}",
+            estado.exposicao_fundo, acertos, faltas
+        );
+    }
     println!(
         "props do scatter real do Enki: {} no total, {} arvores {:?}",
         servidor.props.len(),
@@ -250,25 +284,28 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     mundo_ishtar.water = mundo_ishtar.height.clone();
 
     // textura e normal da agua da Ishtar para o passe de superficie
-    let (elev, azim) = crate::sol_da_hora(op.hora);
+    let (elev, azim, _) = servidor.sol_atual()?;
     let mut pedido_agua = ishtar::Pedido::novo(ishtar::Tipo::Agua, op.semente, 512, 512);
     pedido_agua.sol_elev = elev;
     pedido_agua.sol_azim = azim;
+    pedido_agua.astronomia = op.astronomia;
     pedido_agua.tempo = op.hora;
     let textura_agua = ishtar::gerar(pedido_agua)?;
     let textura_normal = ishtar::mapa_normal_agua(op.semente, 512, 512, op.hora)?;
 
     // ceu: panorama equiretangular 2:1 da Ishtar em 1024x512, resolucao
     // cheia (sem meia resolucao), PNG temporario reaproveitado por
-    // seed/hora/genero/tempo. v6 invalida o cache anterior as
-    // correcoes de granulacao, fase por ordem e topo convectivo
-    // da Ishtar 0.9.0; o hash cobre todos os parametros do tempo.
+    // seed/hora/genero/tempo/astronomia. v7 invalida o cache
+    // anterior a astronomia da Ishtar 0.10.0; o hash cobre todos
+    // os parametros do tempo atmosferico e da astronomia, t e
+    // fase incluidos, entao preset ou tempo novo nunca reusa o
+    // panorama velho.
     let ceu_png = std::env::temp_dir().join(format!(
-        "eet-ceu-ishtar-v6-seed{}-hora{}-{}-{:016x}.png",
+        "eet-ceu-ishtar-v7-seed{}-hora{}-{}-{:016x}.png",
         op.semente,
         op.hora.to_bits(),
         op.genero_nuvem.nome(),
-        ishtar::fnv1a64(format!("{:?}", op.tempo_atm).as_bytes())
+        ishtar::fnv1a64(format!("{:?}|{:?}", op.tempo_atm, op.astronomia).as_bytes())
     ));
     if !ceu_png.is_file() {
         let ceu = servidor.textura_ceu(1024, 512)?;

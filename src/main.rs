@@ -41,6 +41,7 @@ struct Opcoes {
     sets: Vec<(String, String)>,
     genero: ishtar::GeneroNuvem,
     tempo_atm: Option<ishtar::TempoAtmosferico>,
+    astronomia: Option<ishtar::Astronomia>,
     centro_i: i64,
     centro_j: i64,
     lado: usize,
@@ -77,6 +78,7 @@ impl Default for Opcoes {
             sets: Vec::new(),
             genero: ishtar::GeneroNuvem::Cumulus,
             tempo_atm: None,
+            astronomia: None,
             centro_i: -1,
             centro_j: -1,
             lado: 1024,
@@ -137,6 +139,46 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
             "--ur-alta" => if let Some(t) = &mut op.tempo_atm { t.ur[2] = valor(&mut i)?.parse().map_err(|_| "ur invalida")?; },
             "--cape" => if let Some(t) = &mut op.tempo_atm { t.cape = valor(&mut i)?.parse().map_err(|_| "cape invalido")?; },
             "--dt-sim" => if let Some(t) = &mut op.tempo_atm { t.dt_sim = valor(&mut i)?.parse().map_err(|_| "dt-sim invalido")?; t.reiniciar = false; },
+            "--astronomia" => {
+                let v = valor(&mut i)?;
+                op.astronomia = if v == "desligada" || v == "-" {
+                    None
+                } else {
+                    Some(ishtar::Astronomia::preset(&v).ok_or_else(|| {
+                        format!(
+                            "preset de astronomia desconhecido {v}, use {} ou desligada",
+                            ishtar::Astronomia::presets().join(", ")
+                        )
+                    })?)
+                };
+            }
+            // tempo e fase somam ao preset: avancar dias muda a
+            // orbita e a fase da lua, avancar a fase gira o planeta
+            "--astro-dt" => if let Some(a) = &mut op.astronomia {
+                a.t_dias += valor(&mut i)?.parse::<f64>().map_err(|_| "astro-dt invalido")?;
+            },
+            "--astro-dfase" => if let Some(a) = &mut op.astronomia {
+                a.fase_rotacao_rad += valor(&mut i)?.parse::<f64>().map_err(|_| "astro-dfase invalida")?;
+            },
+            "--astro-t" => if let Some(a) = &mut op.astronomia {
+                a.t_dias = valor(&mut i)?.parse().map_err(|_| "astro-t invalido")?;
+            },
+            "--astro-fase" => if let Some(a) = &mut op.astronomia {
+                a.fase_rotacao_rad = valor(&mut i)?.parse().map_err(|_| "astro-fase invalida")?;
+            },
+            "--astro-lat" => if let Some(a) = &mut op.astronomia {
+                a.latitude_rad = valor(&mut i)?.parse::<f64>()
+                    .map_err(|_| "astro-lat invalida")?.to_radians();
+            },
+            "--astro-estrelas" => if let Some(a) = &mut op.astronomia {
+                a.n_estrelas = valor(&mut i)?.parse().map_err(|_| "astro-estrelas invalido")?;
+            },
+            "--astro-ganho-galaxia" => if let Some(a) = &mut op.astronomia {
+                a.ganho_galaxia = valor(&mut i)?.parse().map_err(|_| "astro-ganho-galaxia invalido")?;
+            },
+            "--astro-ganho-nebulosa" => if let Some(a) = &mut op.astronomia {
+                a.ganho_nebulosa = valor(&mut i)?.parse().map_err(|_| "astro-ganho-nebulosa invalido")?;
+            },
             "--hora" => op.hora = valor(&mut i)?.parse().map_err(|_| "hora invalida")?,
             "--grade" => op.grade = valor(&mut i)?.parse().map_err(|_| "grade invalida")?,
             "--out" => op.saida = PathBuf::from(valor(&mut i)?),
@@ -199,6 +241,7 @@ fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
     let mut servidor = Servidor::novo(mundo, op.semente, op.hora);
     servidor.genero_nuvem = op.genero;
     servidor.tempo_atm = op.tempo_atm;
+    servidor.astronomia = op.astronomia;
     servidor.vento_dir = op.vento_dir;
     servidor.vento_forca = op.vento_forca;
     servidor.altura_onda = op.altura_onda;
@@ -253,6 +296,7 @@ fn opcoes_stream(op: &Opcoes) -> OpcoesStream {
         hora: op.hora,
         genero_nuvem: op.genero,
         tempo_atm: op.tempo_atm,
+        astronomia: op.astronomia,
         saida: op.saida.clone(),
     }
 }
@@ -267,7 +311,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
         }
         "render" => {
             if let Some(stream) = streaming_ativo(op)? {
-                return render_visao_geral(&stream, op.semente, op.hora, op.genero, op.tempo_atm, &op.saida);
+                return render_visao_geral(&stream, op.semente, op.hora, op.genero, op.tempo_atm, op.astronomia, &op.saida);
             }
             let mut servidor = servidor_de(op)?;
             std::fs::create_dir_all(&op.saida).map_err(|e| e.to_string())?;
@@ -429,6 +473,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 height: op.height,
                 genero_nuvem: op.genero,
                 tempo_atm: op.tempo_atm,
+                astronomia: op.astronomia,
                 animacao: op.animacao,
                 velocidade_tempo: op.velocidade_tempo,
                 goticulas: op.goticulas,
@@ -472,7 +517,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
-        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--walk] [--speed N] [--mesh N]");
+        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-dt dias] [--astro-dfase rad] [--walk] [--speed N] [--mesh N]");
         eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };
@@ -534,13 +579,17 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
             let tempo: f32 = f.get(8).and_then(|v| v.parse().ok()).unwrap_or(0.0);
             servidor.tempo_animacao = tempo;
             // tempo atmosferico opcional: preset temp ur_b ur_m ur_a cape dt
+            // astronomia opcional depois: preset dt_dias dfase_rad,
+            // com "-" desligando cada um. A interface manda os dois
+            // blocos sempre, posicao fixa; cliente antigo que so
+            // manda "-" no tempo continua valendo.
+            let num = |i: usize, padrao: f64| {
+                f.get(i).and_then(|v| v.parse().ok()).unwrap_or(padrao)
+            };
             if let Some(preset) = f.get(9) {
                 if *preset != "-" {
                     let mut t = ishtar::TempoAtmosferico::preset(preset)
                         .ok_or_else(|| format!("preset {preset}"))?;
-                    let num = |i: usize, padrao: f64| {
-                        f.get(i).and_then(|v| v.parse().ok()).unwrap_or(padrao)
-                    };
                     t.temp_c = num(10, t.temp_c);
                     t.ur[0] = num(11, t.ur[0]);
                     t.ur[1] = num(12, t.ur[1]);
@@ -551,6 +600,18 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
                     servidor.tempo_atm = Some(t);
                 } else {
                     servidor.tempo_atm = None;
+                }
+            }
+            let base_astro = if f.len() > 16 { 16 } else { 10 };
+            if let Some(preset) = f.get(base_astro) {
+                if *preset != "-" && *preset != "desligada" {
+                    let mut a = ishtar::Astronomia::preset(preset)
+                        .ok_or_else(|| format!("preset astronomia {preset}"))?;
+                    a.t_dias += num(base_astro + 1, 0.0);
+                    a.fase_rotacao_rad += num(base_astro + 2, 0.0);
+                    servidor.astronomia = Some(a);
+                } else {
+                    servidor.astronomia = None;
                 }
             }
             let t = Instant::now();

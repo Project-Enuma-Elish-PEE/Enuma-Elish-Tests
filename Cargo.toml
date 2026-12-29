@@ -1,6 +1,6 @@
 [package]
 name = "eet"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 description = "Enuma Elish Tests (EET): servidor e cliente juntos para testar mundo do Enki com shaders da Ishtar"
 license = "AGPL-3.0-only"
@@ -28,7 +28,11 @@ winit = "0.30"
 pollster = "0.4"
 
 # usa o clone local da Ishtar ao lado quando presente (run.sh clona do
-# mesmo endereco se faltar), para o EET enxergar as otimizacoes dela
+# mesmo endereco se faltar), para o EET enxergar as otimizacoes dela.
+# A astronomia pede a Ishtar 0.10.0: enquanto ela nao sobe, o patch
+# consome o working tree ao lado; depois do push dela, a dependencia
+# git resolve a 0.10.0 e o patch so mantem o clone ao lado como
+# fonte, igual ja era com as otimizacoes de ceu.
 [patch."https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor"]
 ishtar = { path = "../Ishtar-Open-Shaders-Processor" }
 

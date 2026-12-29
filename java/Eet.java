@@ -74,6 +74,8 @@ public final class Eet extends JFrame {
         "stratus", "cumulus", "cumulonimbus", "tempo"};
     private static final String[] PRESETS_TEMPO = {"manual", "convectivo",
         "tempestade", "frente", "cirrus", "limpo"};
+    private static final String[] PRESETS_ASTRO = {"desligada", "noite-limpa",
+        "dois-sois", "lua-cheia", "galaxia", "por-do-sol-lua"};
     private static final Path CONFIG = Path.of("eet.properties");
 
     // ---- configurações persistidas, como o Settings do Enki ----
@@ -111,6 +113,11 @@ public final class Eet extends JFrame {
     private final JSpinner urAlta = spin(0.75, 0.0, 1.0, 0.01, "0.00");
     private final JSpinner cape = spin(600.0, 0.0, 5000.0, 50.0, "0");
     private final JSpinner dtSim = spin(0.0, 0.0, 86400.0, 60.0, "0");
+    private final JComboBox<String> presetAstro = new JComboBox<>(PRESETS_ASTRO);
+    // tempo e fase somam ao preset: dias avancam orbita e fase da
+    // lua, radianos giram o planeta sem trocar de cena
+    private final JSpinner astroDt = spin(0.0, -3650.0, 3650.0, 0.25, "0.00");
+    private final JSpinner astroDfase = spin(0.0, -12.57, 12.57, 0.05, "0.00");
     private double tempoAgua = 0.0;
     private final Timer aguaTimer = new Timer(180, e -> {
         if (!animacaoAgua.isSelected()) return;
@@ -221,6 +228,9 @@ public final class Eet extends JFrame {
         urAlta.setValue(doubleCfg("urAlta", 0.75));
         cape.setValue(doubleCfg("cape", 600.0));
         dtSim.setValue(doubleCfg("dtSim", 0.0));
+        presetAstro.setSelectedItem(cfg.getProperty("presetAstro", "desligada"));
+        astroDt.setValue(doubleCfg("astroDt", 0.0));
+        astroDfase.setValue(doubleCfg("astroDfase", 0.0));
         logFont = (int) longCfg("logFont", 12);
         for (String k : cfg.stringPropertyNames()) {
             if (k.startsWith("tune.")) tuning.put(k.substring(5), cfg.getProperty(k));
@@ -339,6 +349,9 @@ public final class Eet extends JFrame {
         cfg.setProperty("urAlta", String.valueOf(num(urAlta).doubleValue()));
         cfg.setProperty("cape", String.valueOf(num(cape).doubleValue()));
         cfg.setProperty("dtSim", String.valueOf(num(dtSim).doubleValue()));
+        cfg.setProperty("presetAstro", String.valueOf(presetAstro.getSelectedItem()));
+        cfg.setProperty("astroDt", String.valueOf(num(astroDt).doubleValue()));
+        cfg.setProperty("astroDfase", String.valueOf(num(astroDfase).doubleValue()));
         cfg.setProperty("logFont", String.valueOf(logFont));
         cfg.stringPropertyNames().stream().filter(k -> k.startsWith("tune.")).toList()
             .forEach(cfg::remove);
@@ -490,6 +503,14 @@ public final class Eet extends JFrame {
         y = row(p, "", urAlta, y);
         y = row(p, "CAPE (J/kg)", cape, y);
         y = row(p, "Avançar tempo simulado (s)", dtSim, y);
+        y = section(p, "Astronomia (céu da Ishtar)", y);
+        y = row(p, "Preset de astronomia", presetAstro, y);
+        y = row(p, "Tempo a mais no preset (dias)", astroDt, y);
+        y = row(p, "Fase de rotação a mais (rad)", astroDfase, y);
+        JLabel astroNota = new JLabel("<html>Com preset ativo, a efeméride manda<br>"
+            + "no céu e o sol principal ilumina e<br>sombreia. Desligada volta a hora do sol.</html>");
+        astroNota.setForeground(Color.GRAY);
+        y = row(p, "", astroNota, y);
         y = section(p, "Visualização 3D", y);
         y = row(p, "Malha máxima (vértices)", mesh, y);
         y = row(p, "Distância de vista (m, 0 = auto)", view, y);
@@ -1001,6 +1022,20 @@ public final class Eet extends JFrame {
         }
     }
 
+    private boolean astroAtivo() {
+        return !"desligada".equals(String.valueOf(presetAstro.getSelectedItem()));
+    }
+
+    private void adicionarAstro(List<String> comando) {
+        if (!astroAtivo()) return;
+        comando.add("--astronomia");
+        comando.add(String.valueOf(presetAstro.getSelectedItem()));
+        comando.add("--astro-dt");
+        comando.add(String.format(Locale.ROOT, "%.3f", num(astroDt).doubleValue()));
+        comando.add("--astro-dfase");
+        comando.add(String.format(Locale.ROOT, "%.4f", num(astroDfase).doubleValue()));
+    }
+
     private List<String> comandoRender(Path saida) {
         List<String> comando = new ArrayList<>();
         comando.add(binary.getText().trim());
@@ -1017,6 +1052,7 @@ public final class Eet extends JFrame {
         comando.add("--genero");
         comando.add(tempoAtivo() ? "tempo" : String.valueOf(genero.getSelectedItem()));
         adicionarTempo(comando);
+        adicionarAstro(comando);
         comando.add("--out");
         comando.add(saida.toString());
         return comando;
@@ -1077,6 +1113,7 @@ public final class Eet extends JFrame {
         comando.add("--genero");
         comando.add(tempoAtivo() ? "tempo" : String.valueOf(genero.getSelectedItem()));
         adicionarTempo(comando);
+        adicionarAstro(comando);
         comando.add("--mesh");
         comando.add(String.valueOf(num(mesh).intValue()));
         if (num(view).doubleValue() > 0) {
@@ -1139,13 +1176,14 @@ public final class Eet extends JFrame {
             + (tempoAtivo() ? "tempo" : genero.getSelectedItem())
             + " 384 " + pastaRender + " "
             + String.format(Locale.ROOT, "%.3f", tempoAgua)
-            + (tempoAtivo()
-                ? " " + presetTempo.getSelectedItem()
-                    + String.format(Locale.ROOT, " %.1f %.2f %.2f %.2f %.0f %.0f",
-                        num(tempAr).doubleValue(), num(urBaixa).doubleValue(),
-                        num(urMedia).doubleValue(), num(urAlta).doubleValue(),
-                        num(cape).doubleValue(), num(dtSim).doubleValue())
-                : " -");
+            + " " + (tempoAtivo() ? presetTempo.getSelectedItem() : "-")
+            + String.format(Locale.ROOT, " %.1f %.2f %.2f %.2f %.0f %.0f",
+                num(tempAr).doubleValue(), num(urBaixa).doubleValue(),
+                num(urMedia).doubleValue(), num(urAlta).doubleValue(),
+                num(cape).doubleValue(), num(dtSim).doubleValue())
+            + " " + (astroAtivo() ? presetAstro.getSelectedItem() : "-")
+            + String.format(Locale.ROOT, " %.3f %.4f",
+                num(astroDt).doubleValue(), num(astroDfase).doubleValue());
         if (previewBusy) {
             previewPending = pedido;
             status.setText(" preview pendente, vale o ultimo pedido");
@@ -1448,6 +1486,18 @@ public final class Eet extends JFrame {
         });
         presetTempo.addActionListener(e -> {
             camadasValidas.remove("ceu");
+            liveTimer.restart();
+        });
+        presetAstro.addActionListener(e -> {
+            camadasValidas.removeAll(List.of("iluminacao", "sombra", "agua", "ceu", "composto"));
+            liveTimer.restart();
+        });
+        astroDt.addChangeListener(e -> {
+            camadasValidas.removeAll(List.of("iluminacao", "sombra", "agua", "ceu", "composto"));
+            liveTimer.restart();
+        });
+        astroDfase.addChangeListener(e -> {
+            camadasValidas.removeAll(List.of("iluminacao", "sombra", "agua", "ceu", "composto"));
             liveTimer.restart();
         });
         worldFile.getDocument().addDocumentListener(new DocumentListener() {

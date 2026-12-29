@@ -29,8 +29,8 @@ use std::time::Instant;
 use enki::terrain::scatter::{species_height, species_kind, species_name, Kind, Prop};
 use enki::terrain::{Params, World};
 use ishtar::{
-    CamposEnki, GeneroNuvem, MarcaArvore, Mecanismo, Pedido, SuperficieAgua, TempoAtmosferico,
-    Textura, Tipo,
+    Astronomia, CamposEnki, EstadoAstronomia, GeneroNuvem, MarcaArvore, Mecanismo, Pedido,
+    SuperficieAgua, TempoAtmosferico, Textura, Tipo,
 };
 
 pub mod render3d;
@@ -455,16 +455,25 @@ impl ConcordanciaAgua {
 /// Escurece a textura pela visibilidade do sol, ambiente azulado
 /// na sombra. A direta ja vem multiplicada no Fortran; aqui entra
 /// a parte das copas que o gerar_campos nao conhece.
-fn aplicar_vis(tex: &mut Textura, vis: &[f32]) {
+/// Visibilidade com a intensidade do sol principal da efemeride:
+/// a direta escala pela intensidade ja descontado o eclipse, com
+/// piso de ambiente maior para a noite de lua e estrelas nao virar
+/// preto. Sem astronomia, os fatores sao os de antes, exatos.
+fn aplicar_vis_luz(tex: &mut Textura, vis: &[f32], intensidade: Option<f32>) {
+    let (ambiente, direta, amb_azul, dir_azul) = match intensidade {
+        None => (0.45, 0.55, 0.65, 0.35),
+        Some(i) => (0.32, 0.68 * i.clamp(0.0, 1.25), 0.55, 0.45 * i.clamp(0.0, 1.25)),
+    };
     for (k, &v) in vis.iter().enumerate() {
         if k * 4 + 2 >= tex.rgba.len() {
             break;
         }
         let v = v.clamp(0.0, 1.0);
-        let f = 0.45 + 0.55 * v;
+        let f = (ambiente + direta * v).min(1.0);
         tex.rgba[k * 4] = (tex.rgba[k * 4] as f32 * f) as u8;
         tex.rgba[k * 4 + 1] = (tex.rgba[k * 4 + 1] as f32 * f) as u8;
-        tex.rgba[k * 4 + 2] = (tex.rgba[k * 4 + 2] as f32 * (0.65 + 0.35 * v)) as u8;
+        tex.rgba[k * 4 + 2] =
+            (tex.rgba[k * 4 + 2] as f32 * (amb_azul + dir_azul * v).min(1.0)) as u8;
     }
 }
 
@@ -476,6 +485,14 @@ pub struct Servidor {
     pub genero_nuvem: GeneroNuvem,
     /// Tempo atmosferico do ceu, quando o genero e Tempo.
     pub tempo_atm: Option<TempoAtmosferico>,
+    /// Astronomia do ceu da Ishtar: com preset ativo, a efemeride
+    /// manda no panorama e o sol principal alimenta sombra e
+    /// iluminacao. Sem ela, o caminho e o de antes, hora e sol
+    /// esferico declarado.
+    pub astronomia: Option<Astronomia>,
+    /// Estado da efemeride em cache, chaveado pelo valor exato da
+    /// astronomia: trocar t ou fase invalida sozinho.
+    estado_astro: Option<(Astronomia, EstadoAstronomia)>,
     mecanismo: Mecanismo,
     /// Mundo no tipo dela, o mesmo que o scatter e o render consomem.
     pub mundo_enki: World,
@@ -494,8 +511,10 @@ pub struct Servidor {
     pub vento_dir: f32,
     pub vento_forca: f32,
     pub altura_onda: f32,
-    /// Cache de sombra por (lado, hora quantizada em 0,1 h).
-    sombra_cache: HashMap<(usize, i32), Vec<f32>>,
+    /// Cache de sombra por (lado, chave do sol): hora quantizada
+    /// em 0,1 h no caminho antigo, hash da astronomia com t e fase
+    /// quantizados no caminho da efemeride.
+    sombra_cache: HashMap<(usize, u64), Vec<f32>>,
     /// Campos amostrados por lado de preview, montados uma vez e
     /// reaproveitados a cada mudanca de hora, genero ou camada. E o
     /// que tira o preview ao vivo do caminho de grade cheia.
@@ -579,6 +598,8 @@ impl Servidor {
             hora,
             genero_nuvem: GeneroNuvem::Cumulus,
             tempo_atm: None,
+            astronomia: None,
+            estado_astro: None,
             mecanismo: Mecanismo::novo(),
             mundo_enki,
             props,
@@ -615,6 +636,47 @@ impl Servidor {
         };
         self.props = enki::terrain::scatter::scatter(&self.mundo_enki, &params);
         t.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Estado da efemeride, calculado uma vez por valor de
+    /// astronomia e reaproveitado por ceu, sombra e iluminacao.
+    pub fn estado_astronomia(&mut self) -> Result<Option<&EstadoAstronomia>, String> {
+        let Some(astro) = self.astronomia else {
+            return Ok(None);
+        };
+        let atual = matches!(&self.estado_astro, Some((a, _)) if *a == astro);
+        if !atual {
+            let estado = ishtar::definir_astronomia(&astro)?;
+            self.estado_astro = Some((astro, estado));
+        }
+        Ok(self.estado_astro.as_ref().map(|(_, e)| e))
+    }
+
+    /// Sol que ilumina e sombreia: sem astronomia, o sol esferico
+    /// da hora sem intensidade, caminho antigo intacto. Com
+    /// astronomia, o sol principal da efemeride, maior intensidade
+    /// ja descontado o eclipse, com elevacao e azimute dele e a
+    /// intensidade relativa ao sol de referencia da Ishtar
+    /// (E_SOL igual a 20 no nucleo, L igual a 1 a 1 UA vale 1
+    /// aqui). O segundo sol entra no ceu e na atmosfera da Ishtar;
+    /// a sombra do terreno segue uma direcao so, a do principal,
+    /// declarado.
+    pub fn sol_atual(&mut self) -> Result<(f32, f32, Option<f32>), String> {
+        if self.astronomia.is_none() {
+            let (elev, azim) = sol_da_hora(self.hora);
+            return Ok((elev, azim, None));
+        }
+        let estado = self.estado_astronomia()?.expect("astronomia ativa");
+        let principal = estado
+            .sois
+            .iter()
+            .max_by(|a, b| a.intensidade.total_cmp(&b.intensidade))
+            .ok_or("efemeride sem sol")?;
+        Ok((
+            principal.elevacao_rad as f32,
+            principal.azimute_rad as f32,
+            Some((principal.intensidade / 20.0) as f32),
+        ))
     }
 
     fn campos_preview(&mut self, lado: usize) -> &CamposPreview {
@@ -690,11 +752,24 @@ impl Servidor {
     /// varredura a cada passo fino, e a sombra longa vem da regiao
     /// inteira dos campos amostrados, nao de um raio curto.
     pub fn sombra(&mut self, lado: usize) -> Result<Vec<f32>, String> {
-        let chave = (lado, (self.hora * 10.0).round() as i32);
+        let chave_sol = match &self.astronomia {
+            // t em 0,001 dia e fase em 0,01 rad: arrastar o controle
+            // de tempo nao recalcula a varredura a cada passo fino
+            Some(a) => {
+                let mut q = *a;
+                q.t_dias = (q.t_dias * 1000.0).round() / 1000.0;
+                q.fase_rotacao_rad = (q.fase_rotacao_rad * 100.0).round() / 100.0;
+                ishtar::fnv1a64(format!("astro{q:?}").as_bytes())
+            }
+            None => ishtar::fnv1a64(
+                format!("hora{}", (self.hora * 10.0).round() as i32).as_bytes(),
+            ),
+        };
+        let chave = (lado, chave_sol);
         if let Some(v) = self.sombra_cache.get(&chave) {
             return Ok(v.clone());
         }
-        let (elev, azim) = sol_da_hora(self.hora);
+        let (elev, azim, _) = self.sol_atual()?;
         let mundo_m = self.mundo.mundo_m as f64;
         let mar_m = self.mundo.mar_m as f64;
         let vis = if lado == self.mundo.n {
@@ -840,16 +915,23 @@ impl Servidor {
         if camada == Camada::Ceu {
             return self.textura_ceu(192, 96);
         }
-        let (elev, azim) = sol_da_hora(self.hora);
+        let (elev, azim, intensidade) = self.sol_atual()?;
         // agua de preview pelo mecanismo, com cache por seed e hora
         let agua = if matches!(camada, Camada::Agua | Camada::Composto) {
             let mut pedido = Pedido::novo(Tipo::Agua, self.semente, lado as u32, lado as u32);
             // sol e tempo quantizados em meia hora: arrastar o
-            // slider nao regenera a textura de agua a cada 0,1 h
+            // slider nao regenera a textura de agua a cada 0,1 h.
+            // Com astronomia, o pedido leva a efemeride inteira e a
+            // chave do cache da Ishtar cobre t e fase exatos.
             let hora_q = (self.hora * 2.0).round() / 2.0;
-            let (elev_q, azim_q) = sol_da_hora(hora_q);
+            let (elev_q, azim_q) = if self.astronomia.is_some() {
+                (elev, azim)
+            } else {
+                sol_da_hora(hora_q)
+            };
             pedido.sol_elev = elev_q;
             pedido.sol_azim = azim_q;
+            pedido.astronomia = self.astronomia;
             // tempo de animacao, nao a hora: a textura de agua anda
             // a cada quadro do timer sem regenerar superficie.
             pedido.tempo = tempo;
@@ -911,7 +993,7 @@ impl Servidor {
             Camada::Iluminacao => {
                 let mut base = ishtar::gerar_campos_sem_sombra(&campos, elev, azim)?;
                 if let Some(vis) = &vis_sombra {
-                    aplicar_vis(&mut base, vis);
+                    aplicar_vis_luz(&mut base, vis, intensidade);
                 }
                 Ok(base)
             }
@@ -941,7 +1023,7 @@ impl Servidor {
             Camada::Composto => {
                 let mut base = ishtar::gerar_campos_sem_sombra(&campos, elev, azim)?;
                 if let Some(vis) = &vis_sombra {
-                    aplicar_vis(&mut base, vis);
+                    aplicar_vis_luz(&mut base, vis, intensidade);
                 }
                 let base = misturar(base, agua.as_ref().unwrap());
                 Ok(aplicar_overlay(base, overlay.as_ref().unwrap()))
@@ -1040,7 +1122,7 @@ impl Servidor {
 
     /// Textura da camada pedida, calculada no servidor.
     pub fn camada(&mut self, camada: Camada) -> Result<Textura, String> {
-        let (elev, azim) = sol_da_hora(self.hora);
+        let (elev, azim, _) = self.sol_atual()?;
         let n = self.mundo.n as u32;
         match camada {
             Camada::Tipo => ishtar::gerar_campos(&self.campos(), false, elev, azim),
@@ -1050,6 +1132,7 @@ impl Servidor {
                 let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n, n);
                 pedido.sol_elev = elev;
                 pedido.sol_azim = azim;
+                pedido.astronomia = self.astronomia;
                 pedido.tempo = self.tempo_animacao;
                 let agua = self.mecanismo.atender(pedido)?.0;
                 Ok(self.misturar_agua(agua))
@@ -1083,12 +1166,15 @@ impl Servidor {
     /// Panorama de ceu da Ishtar no tamanho pedido, com o sol da hora.
     /// No 3D sai 1024x512 e entra no pipeline de ceu dela via ENKI_SKY.
     pub fn textura_ceu(&mut self, largura: u32, altura: u32) -> Result<Textura, String> {
-        let (elev, azim) = sol_da_hora(self.hora);
+        let (elev, azim, _) = self.sol_atual()?;
         let mut pedido = Pedido::novo(Tipo::Ceu, self.semente, largura, altura);
         pedido.sol_elev = elev;
         pedido.sol_azim = azim;
         pedido.genero_nuvem = self.genero_nuvem;
         pedido.tempo_atm = self.tempo_atm;
+        // com astronomia, a efemeride posiciona sois e luas e a
+        // chave completa do cache da Ishtar inclui a astronomia
+        pedido.astronomia = self.astronomia;
         Ok(self.mecanismo.atender(pedido)?.0)
     }
 
@@ -1103,16 +1189,17 @@ impl Servidor {
     /// textura devolvida tem 1024 de lado e o render 3D a reamostra.
     pub fn textura_terreno_ishtar(&mut self) -> Result<Textura, String> {
         const LADO_TERRENO_MAX: usize = 1024;
-        let (elev, azim) = sol_da_hora(self.hora);
+        let (elev, azim, intensidade) = self.sol_atual()?;
         let n = self.mundo.n;
         if n <= LADO_TERRENO_MAX {
             let n32 = n as u32;
             let mut base = ishtar::gerar_campos_sem_sombra(&self.campos(), elev, azim)?;
             let vis = self.sombra(n)?;
-            aplicar_vis(&mut base, &vis);
+            aplicar_vis_luz(&mut base, &vis, intensidade);
             let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n32, n32);
             pedido.sol_elev = elev;
             pedido.sol_azim = azim;
+            pedido.astronomia = self.astronomia;
             pedido.tempo = self.hora;
             let agua = self.mecanismo.atender(pedido)?.0;
             return Ok(self.misturar_sobre(base, &agua));
@@ -1124,6 +1211,7 @@ impl Servidor {
         let mut pedido = Pedido::novo(Tipo::Agua, semente, lado as u32, lado as u32);
         pedido.sol_elev = elev;
         pedido.sol_azim = azim;
+        pedido.astronomia = self.astronomia;
         pedido.tempo = (self.hora * 2.0).round() / 2.0;
         let agua = self.mecanismo.atender(pedido)?.0;
         let cp = self.campos_preview(lado);
@@ -1140,7 +1228,7 @@ impl Servidor {
         let mut base = ishtar::gerar_campos_sem_sombra(&campos, elev, azim)?;
         drop(campos);
         let vis = self.sombra(lado)?;
-        aplicar_vis(&mut base, &vis);
+        aplicar_vis_luz(&mut base, &vis, intensidade);
         let cp = self.campos_preview(lado);
         for k in 0..lado * lado {
             if cp.mask[k] == 1 && cp.profundidade[k] > 0.05 {
@@ -1483,6 +1571,121 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         )?;
         servidor.genero_nuvem = GeneroNuvem::Cumulus;
         servidor.tempo_atm = None;
+    }
+
+    // Astronomia da Ishtar: presets distintos, efemeride coerente,
+    // cache do panorama, sol principal na sombra e caminho antigo
+    // intacto depois de desligar.
+    {
+        let ceu_antigo = ishtar::fnv1a64(&servidor.textura_ceu(192, 96)?.rgba);
+        let mut hashes = std::collections::HashSet::new();
+        let mut exposicoes = Vec::new();
+        for preset in Astronomia::presets() {
+            servidor.astronomia = Astronomia::preset(preset);
+            let t = Instant::now();
+            let ceu = servidor.textura_ceu(192, 96)?;
+            hashes.insert(ishtar::fnv1a64(&ceu.rgba));
+            let estado = servidor.estado_astronomia()?.expect("estado").clone();
+            exposicoes.push((preset, estado.exposicao_fundo));
+            conferir(
+                !estado.sois.is_empty()
+                    && estado.sois.iter().all(|sol| {
+                        let d = sol.direcao;
+                        ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() - 1.0).abs() < 1e-6
+                            && sol.intensidade >= 0.0
+                            && (0.0..=1.0).contains(&sol.eclipse)
+                    })
+                    && estado.luas.iter().all(|lua| {
+                        (0.0..=1.0).contains(&lua.fase)
+                            && (0.0..=1.0).contains(&lua.sombra_planeta)
+                    }),
+                format!(
+                    "astronomia {preset}: {} sois {} luas, exposicao fundo {:.3}, ceu 192x96 em {:.1} ms",
+                    estado.sois.len(),
+                    estado.luas.len(),
+                    estado.exposicao_fundo,
+                    t.elapsed().as_secs_f64() * 1000.0
+                ),
+            )?;
+        }
+        conferir(
+            hashes.len() == 5,
+            "astronomia, cinco presets de ceu distintos".to_string(),
+        )?;
+        let noite = exposicoes.iter().find(|(n, _)| *n == "noite-limpa").unwrap().1;
+        let dois = exposicoes.iter().find(|(n, _)| *n == "dois-sois").unwrap().1;
+        conferir(
+            noite > 0.5 && noite > dois,
+            format!("exposicao do fundo noite {noite:.3} maior que dois-sois {dois:.3}"),
+        )?;
+        // repetir o mesmo preset acerta o cache da Ishtar e o
+        // panorama inercial de estrelas, galaxia e nebulosa
+        servidor.astronomia = Astronomia::preset("noite-limpa");
+        let _ = servidor.textura_ceu(192, 96)?;
+        let acertos_antes = servidor.acertos_cache();
+        let t = Instant::now();
+        let _ = servidor.textura_ceu(192, 96)?;
+        let ms_cache = t.elapsed().as_secs_f64() * 1000.0;
+        // tamanho novo fura o cache de textura e cai no panorama
+        // inercial de estrelas, galaxia e nebulosa. Os cinco
+        // presets despejaram a noite dos 4 slots do panorama, entao
+        // o primeiro tamanho novo reintegra e o segundo acerta
+        let _ = servidor.textura_ceu(256, 128)?;
+        let (pan_antes, _) = ishtar::cache_panorama_astros();
+        let t = Instant::now();
+        let _ = servidor.textura_ceu(320, 160)?;
+        let (pan_depois, pan_faltas) = ishtar::cache_panorama_astros();
+        conferir(
+            servidor.acertos_cache() > acertos_antes && pan_depois > pan_antes,
+            format!(
+                "ceu astronomico repetido do cache em {ms_cache:.2} ms, tamanho novo acerta o panorama em {:.1} ms, panorama astros acertos {} faltas {}",
+                t.elapsed().as_secs_f64() * 1000.0,
+                pan_depois,
+                pan_faltas
+            ),
+        )?;
+        // sol principal alimenta sombra: noite sem direta, dois
+        // sois com visibilidade valida e composto diferente
+        let vis_noite = servidor.sombra(192)?;
+        servidor.astronomia = Astronomia::preset("dois-sois");
+        let (elev_dois, _, intens_dois) = servidor.sol_atual()?;
+        let vis_dois = servidor.sombra(192)?;
+        let composto_dois = servidor.camada_preview(Camada::Composto, 192)?;
+        servidor.astronomia = Astronomia::preset("noite-limpa");
+        let composto_noite = servidor.camada_preview(Camada::Composto, 192)?;
+        conferir(
+            vis_noite.iter().all(|&v| v == 0.0)
+                && vis_dois.iter().all(|v| (0.0..=1.0).contains(v))
+                && elev_dois > 0.0
+                && intens_dois.unwrap_or(0.0) > 0.0
+                && composto_dois.rgba != composto_noite.rgba,
+            format!(
+                "sol principal dois-sois elev {:.2} rad intensidade {:.3}, sombra noite zerada, composto noite difere do dia",
+                elev_dois,
+                intens_dois.unwrap_or(0.0)
+            ),
+        )?;
+        // tempo e fase mexem na efemeride sem trocar de preset
+        let mut avancado = Astronomia::preset("lua-cheia").unwrap();
+        servidor.astronomia = Some(avancado);
+        let fase_antes = servidor.estado_astronomia()?.unwrap().luas[0].fase;
+        avancado.t_dias += 7.0;
+        avancado.fase_rotacao_rad += 1.0;
+        servidor.astronomia = Some(avancado);
+        let estado = servidor.estado_astronomia()?.unwrap().clone();
+        conferir(
+            (estado.luas[0].fase - fase_antes).abs() > 0.05,
+            format!(
+                "tempo mais 7 dias muda a fase da lua de {fase_antes:.3} para {:.3}",
+                estado.luas[0].fase
+            ),
+        )?;
+        servidor.astronomia = None;
+        let ceu_depois = ishtar::fnv1a64(&servidor.textura_ceu(192, 96)?.rgba);
+        conferir(
+            ceu_depois == ceu_antigo,
+            "astronomia desligada devolve o ceu antigo exato".to_string(),
+        )?;
     }
 
     // TCP em loopback, servidor e cliente juntos de verdade

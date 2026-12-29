@@ -608,6 +608,86 @@ cache, amostras offscreen da Ishtar olhadas uma a uma.
 Janela e quadro 3D nao verificados aqui, sem display nem
 GPU.
 
+## Astronomia 0.11.0
+
+Ceu astronomico da Ishtar 0.10.0 no EET, receita dos amigos
+especialistas trazida por Mateus, credito generico: efemeride
+de Kepler posiciona sois e luas, rotacao do planeta com
+inclinacao de eixo e latitude, estrelas de magnitude e cor de
+Planck, galaxia e nebulosa em panorama inercial em cache,
+composicao atras da atmosfera e da nuvem. Cores fortes, claras
+e chamativas para a Haruna, com exagero artistico declarado
+na Ishtar: escala dos discos, fluxo das estrelas e ganhos de
+galaxia e nebulosa. `ISHTAR_CEU_FISICO=1` desliga a
+apresentacao exagerada. Fisica, cache e pacote exatos nao
+mudam.
+
+Presets `noite-limpa`, `dois-sois`, `lua-cheia`, `galaxia` e
+`por-do-sol-lua`, mais `desligada` na interface. Com preset
+ativo, a efemeride manda no panorama e o sol principal, maior
+intensidade ja descontado o eclipse, alimenta sombra do
+terreno, sombra de copas, iluminacao do composto e do terreno
+do 3D e o pedido de agua, com a direta escalada pela
+intensidade relativa ao sol de referencia. O segundo sol entra
+no ceu e na atmosfera da Ishtar; a sombra do terreno segue uma
+direcao so, a do principal, declarado. Sem preset, o caminho
+antigo fica intacto: hora do sol esferico declarado, e o smoke
+cobra o ceu desligado igual ao de antes, byte a byte no hash.
+
+Controles na interface Java, secao Astronomia, persistidos em
+`eet.properties`: combo de preset, tempo a mais em dias e fase
+de rotacao a mais em radianos, somando ao preset sem trocar de
+cena. Valem no preview persistente, no render de mapas e no
+jogar3d. CLI em todos os comandos do EET:
+
+    ./target/release/eet render --astronomia noite-limpa --camada ceu
+    ./target/release/eet render --astronomia dois-sois --astro-dt 1.5 --astro-dfase 0.3
+    ./target/release/eet shot3d --astronomia lua-cheia --out amostras
+    ./target/release/eet jogar3d --astronomia galaxia
+
+`--astro-dt` e `--astro-dfase` somam ao preset; `--astro-t`,
+`--astro-fase`, `--astro-lat` em graus, `--astro-estrelas`,
+`--astro-ganho-galaxia` e `--astro-ganho-nebulosa` ajustam o
+valor absoluto. Render, preview, shot3d, jogar3d, regiao em
+streaming e visao geral de mundo grande consomem o mesmo ceu
+astronomico. No 3D o panorama 1024x512 entra pelo `ENKI_SKY`
+como antes, com o cache de ceu subindo para v7 e o hash da
+astronomia inteira na chave, t e fase incluidos: preset ou
+tempo novo nunca reusa panorama velho, e o que a Haruna tinha
+fica preservado, resolucao cheia, LOD de props e janela de voo
+adaptativa. A chave completa do cache da Ishtar tambem inclui
+a astronomia, e o cache de sombra do EET chaveia pela
+astronomia com t e fase quantizados.
+
+Dependencia: a Ishtar continua git com patch para o clone ao
+lado, padrao do repo. Enquanto a 0.10.0 nao sobe, o patch
+consome o working tree ao lado; depois do push dela, a
+dependencia git resolve a 0.10.0 e o patch so mantem o clone
+ao lado como fonte, com o `run.sh` clonando se faltar.
+
+Medido nesta VM, fixture grade 384: smoke com 58 checagens em
+cerca de 8,0 s, cinco presets de ceu 192x96 distintos entre
+200 e 360 ms cada, repeticao do cache em 0,01 ms, tamanho novo
+acertando o panorama de astros, exposicao do fundo 1,000 na
+noite e 0,039 nos dois sois, sol principal dos dois sois a
+30,7 graus de elevacao com intensidade relativa 0,635, sombra
+da noite zerada e composto da noite diferente do dia. Render
+512x256: ceu noite-limpa em 952 ms e dois-sois em 2714 ms,
+composto em cerca de 110 ms nos dois. Preview persistente:
+ceu noite em 878 ms na primeira vez e composto dois-sois em
+37 ms. Regiao 256 em streaming com dois sois em 302 ms. As
+amostras `amostras/astronomia/noite-limpa/` e
+`amostras/astronomia/dois-sois/` foram olhadas: noite com
+estrelas, faixa azul da galaxia, nebulosa vermelha e nuvens
+escuras sobre horizonte laranja, terreno composto mais escuro
+e azulado; dois sois de dia com azul forte, brilho dos sois
+atras da nuvem e agua mais clara. Janela e quadro 3D nao
+verificados aqui, sem display nem adapter de GPU nesta VM: o
+shot3d preparou mundo, astronomia e panorama v7 dos dois
+presets e parou em erro limpo de adapter. No jogar3d o tempo
+astronomico fica parado no preset escolhido, sem avancar com
+o relogio do jogo, declarado.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

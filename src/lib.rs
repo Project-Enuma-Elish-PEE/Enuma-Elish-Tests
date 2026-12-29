@@ -449,11 +449,32 @@ pub struct Servidor {
     pub props: Vec<Prop>,
     /// Superficie de agua decidida pela Ishtar, sem o campo `water`.
     pub superficie: SuperficieAgua,
+    /// Campos amostrados por lado de preview, montados uma vez e
+    /// reaproveitados a cada mudanca de hora, genero ou camada. E o
+    /// que tira o preview ao vivo do caminho de grade cheia.
+    preview_cache: HashMap<usize, CamposPreview>,
+    /// Overlay de arvores por (lado, seed): desenhar 110 mil marcas
+    /// a cada mudanca de hora era custo repetido sem mudanca visual.
+    overlay_cache: HashMap<(usize, i64), Textura>,
+}
+
+/// Campos do mundo amostrados numa grade menor, para preview.
+struct CamposPreview {
+    n: usize,
+    height: Vec<f32>,
+    river: Vec<f32>,
+    temp: Vec<f32>,
+    humid: Vec<f32>,
+    mask: Vec<u8>,
+    color: Vec<[u8; 3]>,
+    profundidade: Vec<f32>,
 }
 
 impl Servidor {
     pub fn novo(mundo: Mundo, semente: i64, hora: f32) -> Servidor {
+        let t0 = Instant::now();
         let mundo_enki = mundo_enki(&mundo);
+        let t_clone = t0.elapsed();
         let params = Params {
             seed: semente as u32,
             n: mundo.n,
@@ -461,7 +482,9 @@ impl Servidor {
             sea: mundo.mar_m,
             ..Params::default()
         };
+        let t1 = Instant::now();
         let props = enki::terrain::scatter::scatter(&mundo_enki, &params);
+        let t_scatter = t1.elapsed();
         let campos = CamposEnki {
             n: mundo.n,
             mundo_m: mundo.mundo_m as f64,
@@ -472,8 +495,16 @@ impl Servidor {
             humid: &mundo.humid,
             mask: &mundo.mask,
         };
+        let t2 = Instant::now();
         let superficie = ishtar::superficie_agua(&campos)
             .expect("superficie de agua da Ishtar sobre o mundo carregado");
+        println!(
+            "tempo servidor: clone campos {:.1} ms, scatter {} props {:.1} ms, superficie agua {:.1} ms",
+            t_clone.as_secs_f64() * 1000.0,
+            props.len(),
+            t_scatter.as_secs_f64() * 1000.0,
+            t2.elapsed().as_secs_f64() * 1000.0
+        );
         Servidor {
             mundo,
             semente,
@@ -483,6 +514,193 @@ impl Servidor {
             mundo_enki,
             props,
             superficie,
+            preview_cache: HashMap::new(),
+            overlay_cache: HashMap::new(),
+        }
+    }
+
+    /// Troca seed, hora e genero sem recarregar o mundo. Seed nova
+    /// refaz so o scatter dela, que e a parte cara medida; hora e
+    /// genero sao so campos. Devolve o tempo do scatter, se houve.
+    pub fn atualizar(&mut self, semente: i64, hora: f32, genero: GeneroNuvem) -> f64 {
+        self.hora = hora;
+        self.genero_nuvem = genero;
+        if semente == self.semente {
+            return 0.0;
+        }
+        self.semente = semente;
+        let t = Instant::now();
+        let params = Params {
+            seed: semente as u32,
+            n: self.mundo.n,
+            world: self.mundo.mundo_m,
+            sea: self.mundo.mar_m,
+            ..Params::default()
+        };
+        self.props = enki::terrain::scatter::scatter(&self.mundo_enki, &params);
+        t.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn campos_preview(&mut self, lado: usize) -> &CamposPreview {
+        if !self.preview_cache.contains_key(&lado) {
+            let n = self.mundo.n;
+            let amostra = |campo: &[f32]| -> Vec<f32> {
+                let mut v = Vec::with_capacity(lado * lado);
+                for j in 0..lado {
+                    let jj = (j * n / lado).min(n - 1);
+                    for i in 0..lado {
+                        let ii = (i * n / lado).min(n - 1);
+                        v.push(campo[jj * n + ii]);
+                    }
+                }
+                v
+            };
+            let mut mask = Vec::with_capacity(lado * lado);
+            let mut color = Vec::with_capacity(lado * lado);
+            for j in 0..lado {
+                let jj = (j * n / lado).min(n - 1);
+                for i in 0..lado {
+                    let ii = (i * n / lado).min(n - 1);
+                    mask.push(self.mundo.mask[jj * n + ii]);
+                    color.push(self.mundo.color[jj * n + ii]);
+                }
+            }
+            let campos = CamposPreview {
+                n: lado,
+                height: amostra(&self.mundo.height),
+                river: amostra(&self.mundo.river),
+                temp: amostra(&self.mundo.temp),
+                humid: amostra(&self.mundo.humid),
+                mask,
+                color,
+                profundidade: amostra(&self.superficie.profundidade),
+            };
+            self.preview_cache.insert(lado, campos);
+        }
+        self.preview_cache.get(&lado).unwrap()
+    }
+
+    fn overlay_arvores(&mut self, lado: usize) -> Textura {
+        let chave = (lado, self.semente);
+        if let Some(t) = self.overlay_cache.get(&chave) {
+            return t.clone();
+        }
+        let escala = lado as f64 / self.mundo.n as f64;
+        let marcas: Vec<MarcaArvore> = self
+            .marcas_arvores()
+            .into_iter()
+            .map(|m| MarcaArvore {
+                i: ((m.i as f64 * escala) as usize).min(lado - 1),
+                j: ((m.j as f64 * escala) as usize).min(lado - 1),
+                especie: m.especie,
+                escala: m.escala,
+            })
+            .collect();
+        let base = Textura {
+            pedido: Pedido::novo(Tipo::Classificacao, self.semente, lado as u32, lado as u32),
+            rgba: vec![0u8; lado * lado * 4],
+            tempo_geracao: std::time::Duration::ZERO,
+        };
+        let overlay = ishtar::desenhar_arvores(base, &marcas, false);
+        self.overlay_cache.insert(chave, overlay.clone());
+        overlay
+    }
+
+    /// Camada de preview em resolucao adaptativa: campos amostrados
+    /// em `lado`, ceu em metade disso, marcas escaladas. E o caminho
+    /// da interface ao vivo; `camada` continua grade cheia.
+    pub fn camada_preview(&mut self, camada: Camada, lado: usize) -> Result<Textura, String> {
+        let lado = lado.clamp(64, 2048);
+        if camada == Camada::Ceu {
+            return self.textura_ceu(192, 96);
+        }
+        let (elev, azim) = sol_da_hora(self.hora);
+        // agua de preview pelo mecanismo, com cache por seed e hora
+        let agua = if matches!(camada, Camada::Agua | Camada::Composto) {
+            let mut pedido = Pedido::novo(Tipo::Agua, self.semente, lado as u32, lado as u32);
+            pedido.sol_elev = elev;
+            pedido.sol_azim = azim;
+            // tempo quantizado em meia hora: arrastar o slider de
+            // hora nao regenera a agua a cada passo de 0,1 h
+            pedido.tempo = (self.hora * 2.0).round() / 2.0;
+            Some(self.mecanismo.atender(pedido)?.0)
+        } else {
+            None
+        };
+        let overlay = if matches!(camada, Camada::Arvores | Camada::Composto) {
+            Some(self.overlay_arvores(lado))
+        } else {
+            None
+        };
+        let aplicar_overlay = |mut base: Textura, overlay: &Textura| -> Textura {
+            for k in 0..lado * lado {
+                if overlay.rgba[k * 4 + 3] > 0 {
+                    base.rgba[k * 4..k * 4 + 4]
+                        .copy_from_slice(&overlay.rgba[k * 4..k * 4 + 4]);
+                }
+            }
+            base
+        };
+        let mundo_m = self.mundo.mundo_m as f64;
+        let mar_m = self.mundo.mar_m as f64;
+        let semente = self.semente;
+        let cp = self.campos_preview(lado);
+        let campos = CamposEnki {
+            n: cp.n,
+            mundo_m,
+            mar_m,
+            height: &cp.height,
+            river: &cp.river,
+            temp: &cp.temp,
+            humid: &cp.humid,
+            mask: &cp.mask,
+        };
+        let misturar = |mut base: Textura, agua: &Textura| -> Textura {
+            for k in 0..lado * lado {
+                if cp.mask[k] == 1 && cp.profundidade[k] > 0.05 {
+                    let prof = cp.profundidade[k].clamp(0.0, 60.0) / 60.0;
+                    let peso = 0.55 + prof * 0.45;
+                    for canal in 0..3 {
+                        let a = agua.rgba[k * 4 + canal] as f32;
+                        let b = base.rgba[k * 4 + canal] as f32;
+                        base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)) as u8;
+                    }
+                }
+            }
+            base
+        };
+        match camada {
+            Camada::Tipo => ishtar::gerar_campos(&campos, false, elev, azim),
+            Camada::Iluminacao => ishtar::gerar_campos(&campos, true, elev, azim),
+            Camada::Agua => {
+                let mut rgba = vec![0u8; lado * lado * 4];
+                for k in 0..lado * lado {
+                    let c = if cp.mask[k] == 1 { cp.color[k] } else { [18, 24, 34] };
+                    rgba[k * 4..k * 4 + 3].copy_from_slice(&c);
+                    rgba[k * 4 + 3] = 255;
+                }
+                let base = Textura {
+                    pedido: Pedido::novo(Tipo::Classificacao, semente, lado as u32, lado as u32),
+                    rgba,
+                    tempo_geracao: std::time::Duration::ZERO,
+                };
+                Ok(misturar(base, agua.as_ref().unwrap()))
+            }
+            Camada::Arvores => {
+                let mut base = ishtar::gerar_campos(&campos, false, elev, azim)?;
+                for px in base.rgba.chunks_exact_mut(4) {
+                    px[0] = (px[0] as f32 * 0.55) as u8;
+                    px[1] = (px[1] as f32 * 0.55) as u8;
+                    px[2] = (px[2] as f32 * 0.55) as u8;
+                }
+                Ok(aplicar_overlay(base, overlay.as_ref().unwrap()))
+            }
+            Camada::Composto => {
+                let base = ishtar::gerar_campos(&campos, true, elev, azim)?;
+                let base = misturar(base, agua.as_ref().unwrap());
+                Ok(aplicar_overlay(base, overlay.as_ref().unwrap()))
+            }
+            Camada::Ceu => unreachable!(),
         }
     }
 

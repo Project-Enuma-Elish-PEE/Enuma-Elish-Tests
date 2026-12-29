@@ -166,7 +166,7 @@ nao foi alterado.
 Um comando so:
 
 ```
-./run.sh                      compila e abre a interface do EET
+./run.sh                      abre a interface, compila so se faltar ou fonte mudou
 ./run.sh mundo.bin            abre a interface ja com esse mundo
 ./run.sh --cache pasta        abre listando os .bin dessa pasta
 ./run.sh smoke                compila e roda o smoke headless
@@ -208,6 +208,35 @@ Quadro 3D dela sem janela sai pelo `shot` delegado, com
 Se o gfortran estiver fora do PATH, aponte `GFORTRAN` para o binario
 e garanta `libgfortran` e `libgomp` no caminho de bibliotecas ao
 rodar, como na Ishtar.
+
+## Desempenho da interface, medido
+
+Mundo de 51 MiB, grade 1493, nesta VM. Antes: abrir pelo run.sh
+pagava teste de gfortran, cargo build e javac a cada vez, cerca de
+3,1 s aqui, e cada render ao vivo era processo novo carregando o
+.bin, scatter inteiro de 637 mil props em 738 ms, superficie em
+252 ms, seis camadas em grade cheia, pacote regenerando cada
+camada e PNG de 8,6 MB por camada decodificado na EDT em 121 ms.
+Render completo: 5,7 s aqui, cerca do dobro no processador de
+Mateus em single-core, com os botoes desabilitados no caminho.
+
+Depois: run.sh pula cargo e javac quando binario e classe estao
+atuais e reaproveita o carimbo do teste de gfortran. A interface
+usa servidor de preview persistente, `eet preview-server`, que
+carrega mundo, scatter e superficie uma vez, cerca de 1,0 s aqui,
+e atende so a camada visivel em 384, ceu em 192x96, com campos
+amostrados e overlay de arvores em cache. Pedido durante outro
+vira pendente e so o ultimo vale. Composto ao vivo medido em
+27 a 79 ms por pedido aqui, tipo em 46 ms, ceu cumulus em
+132 ms. Seed nova refaz so o scatter, cerca de 650 ms aqui.
+Decode de imagem fora da EDT, escala cacheada por tamanho, log
+em lote e lista de mundos sem stat por pintura.
+
+Limite: janela nao abriu nesta maquina, sem display. Tempos sao
+de processo e de operacao headless, nao de quadro na tela dele.
+Jogar 3D continua pagando o preparo inteiro ao abrir, scatter,
+textura de terreno em grade cheia e ceu 1024x512, porque e o
+render dela com o mundo inteiro da regiao.
 
 ## Verificacao, numeros reais
 

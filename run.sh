@@ -60,10 +60,16 @@ fi
 # gfortran com OpenMP de verdade: compila e roda um programa minimo.
 gfortran_ok() {
     [ -n "$1" ] && [ -x "$1" ] || return 1
+    # carimbo: mesmo binario ja testado nao recompila o teste
+    carimbo="${XDG_CACHE_HOME:-$HOME/.cache}/enuma-elish/gfortran-ok"
+    if [ -f "$carimbo" ] && [ "$(cat "$carimbo" 2>/dev/null)" = "$1" ]; then
+        return 0
+    fi
     tmp=$(mktemp -d)
     printf 'program t\n  use omp_lib\n  print *, omp_get_max_threads()\nend program t\n' > "$tmp/t.f90"
     if "$1" -fopenmp "$tmp/t.f90" -o "$tmp/t" >/dev/null 2>&1 && "$tmp/t" >/dev/null 2>&1; then
         rm -rf "$tmp"
+        mkdir -p "$(dirname "$carimbo")" && printf '%s' "$1" > "$carimbo"
         return 0
     fi
     rm -rf "$tmp"
@@ -145,14 +151,22 @@ if [ ! -f ../Enki-Open-WorldGenerator/Cargo.toml ]; then
 fi
 
 echo "compilando o EET em release com $GFORTRAN_BIN"
-GFORTRAN="$GFORTRAN_BIN" cargo build --release
+# janela abre sem pagar build a cada vez: so compila se o binario
+# faltar ou alguma fonte for mais nova que ele
+if [ ! -x target/release/eet ] || [ -n "$(find src Cargo.toml Cargo.lock -newer target/release/eet -print -quit 2>/dev/null)" ]; then
+    GFORTRAN="$GFORTRAN_BIN" cargo build --release
+else
+    echo "binario atual, pulando cargo build"
+fi
 
 if [ "$MODO" = "smoke" ]; then
     exec ./target/release/eet smoke
 fi
 
 mkdir -p java/out
-"$JAVAC_BIN" -d java/out java/Eet.java
+if [ ! -f java/out/Eet.class ] || [ java/Eet.java -nt java/out/Eet.class ]; then
+    "$JAVAC_BIN" -d java/out java/Eet.java
+fi
 
 # Sem argumento e com o Enki clonado do lado, ja lista o cache dele.
 if [ "$#" -eq 0 ] && [ -d ../Enki-Open-WorldGenerator/cache ]; then

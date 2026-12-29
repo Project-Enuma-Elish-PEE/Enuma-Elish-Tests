@@ -19,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use eet::streaming::{fixture_stream, progresso, render_regiao, render_visao_geral, MundoStream, OpcoesStream, GRADE_STREAMING};
 use eet::{carregar_bin, cliente_receber, cliente_tcp, fixture, gravar_bin, servir_tcp, smoke, Camada, Servidor};
@@ -57,7 +58,7 @@ impl Default for Opcoes {
             grade: 384,
             saida: PathBuf::from("amostras"),
             endereco: "127.0.0.1:4711".to_string(),
-            camada: "composto".to_string(),
+            camada: "todas".to_string(),
             walk: false,
             speed: 8.0,
             mesh: 1024,
@@ -128,7 +129,9 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
 fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
     let mundo = match &op.bin {
         Some(caminho) => {
+            let t = Instant::now();
             let mundo = carregar_bin(caminho)?;
+            println!("tempo carregar .bin {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
             println!(
                 "mundo do Enki {}: grade {}x{}, {:.0} m de lado, mar {:.1} m, terra seca pelo gabarito {}, agua pelo gabarito {}",
                 caminho.display(),
@@ -161,7 +164,9 @@ fn servidor_de(op: &Opcoes) -> Result<Servidor, String> {
         servidor.total_arvores(),
         servidor.arvores_por_especie()
     );
+    let t = Instant::now();
     let conc = servidor.concordancia_agua_teste();
+    println!("tempo concordancia agua {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
     println!(
         "agua so da Ishtar: {} celulas, concordancia com o gabarito water precisao {:.3} revocacao {:.3} acuracia {:.3} IoU {:.3}",
         servidor.superficie.celulas_com_agua(),
@@ -221,11 +226,35 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             }
             let mut servidor = servidor_de(op)?;
             std::fs::create_dir_all(&op.saida).map_err(|e| e.to_string())?;
-            for camada in Camada::todas() {
-                let textura = servidor.camada(camada)?;
+            // camada pedida e so ela; sem pedido, todas, como antes.
+            // --lado menor que a grade e preview adaptativo.
+            let camadas: Vec<Camada> = if op.camada == "todas" {
+                Camada::todas().to_vec()
+            } else {
+                vec![Camada::de_nome(&op.camada)
+                    .ok_or_else(|| format!("camada desconhecida {}", op.camada))?]
+            };
+            for camada in camadas {
+                let t = Instant::now();
+                let textura = if op.lado > 0 && op.lado < servidor.mundo.n {
+                    servidor.camada_preview(camada, op.lado)?
+                } else {
+                    servidor.camada(camada)?
+                };
+                let t_camada = t.elapsed();
                 let caminho = op.saida.join(format!("{}.png", camada.nome()));
+                let t = Instant::now();
                 ishtar::escrever_png(&textura, &caminho).map_err(|e| e.to_string())?;
-                let pacote = servidor.pacote(camada)?;
+                let t_png = t.elapsed();
+                let t = Instant::now();
+                let pacote = textura.serializar_comprimido();
+                println!(
+                    "tempo {}: camada {:.1} ms, png {:.1} ms, pacote da mesma textura {:.1} ms",
+                    camada.nome(),
+                    t_camada.as_secs_f64() * 1000.0,
+                    t_png.as_secs_f64() * 1000.0,
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
                 println!(
                     "{} {}x{} geracao {:.1} ms pacote {} bytes -> {}",
                     camada.nome(),
@@ -238,6 +267,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             }
             Ok(())
         }
+        "preview-server" => preview_server(op),
         "smoke" => {
             let relatorio = smoke(op.semente)?;
             for linha in &relatorio.linhas {
@@ -367,4 +397,68 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Servidor de preview persistente para a interface: carrega o mundo,
+/// o scatter e a superficie uma vez e atende pedidos de camada em
+/// resolucao adaptativa pela entrada padrao, um por linha:
+/// `render <id> <camada> <seed> <hora> <genero> <lado> <pasta>`
+/// Responde `DONE <id> <camada> <ms> <arquivo>` ou `ERR <id> <msg>`.
+/// `sair` encerra. E o que tira o preview ao vivo do custo de
+/// processo novo, scatter inteiro e seis camadas a cada mudanca.
+fn preview_server(op: &Opcoes) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+    let t0 = Instant::now();
+    let mut servidor = servidor_de(op)?;
+    println!(
+        "PROGRESS 1.00 preview pronto em {:.1} ms, mundo grade {}",
+        t0.elapsed().as_secs_f64() * 1000.0,
+        servidor.mundo.n
+    );
+    std::io::stdout().flush().ok();
+    let stdin = std::io::stdin();
+    for linha in stdin.lock().lines() {
+        let linha = linha.map_err(|e| e.to_string())?;
+        let f: Vec<&str> = linha.split_whitespace().collect();
+        if f.is_empty() {
+            continue;
+        }
+        if f[0] == "sair" {
+            return Ok(());
+        }
+        if f[0] != "render" || f.len() < 8 {
+            println!("ERR 0 pedido invalido: {linha}");
+            std::io::stdout().flush().ok();
+            continue;
+        }
+        let id = f[1];
+        let resultado = (|| -> Result<(String, f64), String> {
+            let camada = Camada::de_nome(f[2]).ok_or_else(|| format!("camada {}", f[2]))?;
+            let seed: i64 = f[3].parse().map_err(|_| "seed")?;
+            let hora: f32 = f[4].parse().map_err(|_| "hora")?;
+            let genero = ishtar::GeneroNuvem::de_nome(f[5]).ok_or_else(|| "genero".to_string())?;
+            let lado: usize = f[6].parse().map_err(|_| "lado")?;
+            let pasta = PathBuf::from(f[7]);
+            let t = Instant::now();
+            let t_scatter = servidor.atualizar(seed, hora, genero);
+            if t_scatter > 0.0 {
+                println!("tempo scatter seed nova {t_scatter:.1} ms");
+            }
+            let textura = if lado > 0 && lado < servidor.mundo.n {
+                servidor.camada_preview(camada, lado)?
+            } else {
+                servidor.camada(camada)?
+            };
+            std::fs::create_dir_all(&pasta).map_err(|e| e.to_string())?;
+            let caminho = pasta.join(format!("{}.png", camada.nome()));
+            ishtar::escrever_png(&textura, &caminho).map_err(|e| e.to_string())?;
+            Ok((caminho.display().to_string(), t.elapsed().as_secs_f64() * 1000.0))
+        })();
+        match resultado {
+            Ok((caminho, ms)) => println!("DONE {id} {} {ms:.1} {caminho}", f[2]),
+            Err(e) => println!("ERR {id} {e}"),
+        }
+        std::io::stdout().flush().ok();
+    }
+    Ok(())
 }

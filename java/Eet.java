@@ -22,6 +22,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -106,6 +108,22 @@ public final class Eet extends JFrame {
     private final JProgressBar progressBar = new JProgressBar(0, 100);
     private volatile Process processo;
     private volatile boolean rodando;
+    // servidor de preview persistente: mundo, scatter e superficie
+    // carregam uma vez; pedido novo nao paga processo novo nem as
+    // seis camadas. Pedido durante outro vira pendente e so o
+    // ultimo vale, que e o cancelamento pratico do ao vivo.
+    private Process previewProcess;
+    private Writer previewIn;
+    private String previewWorld = null;
+    private volatile boolean previewBusy;
+    private volatile String previewPending;
+    private int previewSeq;
+    private final java.util.Set<String> camadasValidas = new java.util.HashSet<>();
+    private final Map<Path, String> worldInfoCache = new LinkedHashMap<>();
+    private final java.util.Queue<String> logQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final Timer logTimer = new Timer(100, e -> flushLog());
+    private final Timer validateTimer = new Timer(350, e -> validateWorld());
+    private final Timer refreshTimer = new Timer(400, e -> refreshWorlds());
 
     // ---- mapa ----
     private final ImageView mapView = new ImageView();
@@ -146,7 +164,7 @@ public final class Eet extends JFrame {
     private boolean tuneLoaded;
 
     private final Timer liveTimer = new Timer(600, e -> {
-        if (aoVivo.isSelected() && pastaRender != null && !rodando) renderizar();
+        if (aoVivo.isSelected() && !rodando) renderizar();
     });
 
     private Eet(Path binario, Path mundoBin, Path cache) {
@@ -186,6 +204,9 @@ public final class Eet extends JFrame {
         log.setFont(new Font(Font.MONOSPACED, Font.PLAIN, logFont));
         horaValor.setText((hora.getValue() / 10.0) + "h");
         liveTimer.setRepeats(false);
+        logTimer.setRepeats(true);
+        validateTimer.setRepeats(false);
+        refreshTimer.setRepeats(false);
 
         JTabbedPane tabs = new JTabbedPane();
         tabs.addTab("Mapa", mapTab());
@@ -195,7 +216,8 @@ public final class Eet extends JFrame {
         tabs.addChangeListener(e -> {
             String t = tabs.getTitleAt(tabs.getSelectedIndex());
             if ("Avançado".equals(t)) loadTuning(false);
-            if ("Natureza".equals(t)) loadSpecies();
+            if ("Natureza".equals(t)) { loadSpecies(); plantTimer.start(); }
+            else plantTimer.stop();
         });
 
         JSplitPane lower = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tabs, consolePanel());
@@ -362,7 +384,19 @@ public final class Eet extends JFrame {
     }
 
     private void append(String linha) {
-        log.append(linha + "\n");
+        // lote: linha do motor nao vira um invokeLater e um
+        // setCaretPosition por linha, que era layout a cada linha
+        logQueue.add(linha);
+        if (!logTimer.isRunning()) logTimer.start();
+    }
+
+    private void flushLog() {
+        StringBuilder sb = new StringBuilder();
+        String linha;
+        int n = 0;
+        while ((linha = logQueue.poll()) != null && n++ < 200) sb.append(linha).append('\n');
+        if (sb.length() == 0) { logTimer.stop(); return; }
+        log.append(sb.toString());
         if (log.getDocument().getLength() > 200_000) {
             try {
                 log.getDocument().remove(0, 100_000);
@@ -538,13 +572,15 @@ public final class Eet extends JFrame {
             public Component getListCellRendererComponent(JList<?> l, Object v, int i, boolean sel, boolean foc) {
                 super.getListCellRendererComponent(l, v, i, sel, foc);
                 Path f = (Path) v;
-                try {
-                    long mb = Files.size(f) / (1024 * 1024);
-                    setText(f.getFileName() + "   ·   " + mb + " MB   ·   "
-                        + Files.getLastModifiedTime(f).toString().replace('T', ' ').substring(0, 16));
-                } catch (IOException e) {
-                    setText(f.getFileName().toString());
-                }
+                setText(worldInfoCache.computeIfAbsent(f, k -> {
+                    try {
+                        long mb = Files.size(k) / (1024 * 1024);
+                        return k.getFileName() + "   ·   " + mb + " MB   ·   "
+                            + Files.getLastModifiedTime(k).toString().replace('T', ' ').substring(0, 16);
+                    } catch (IOException e) {
+                        return k.getFileName().toString();
+                    }
+                }));
                 return this;
             }
         });
@@ -624,7 +660,6 @@ public final class Eet extends JFrame {
         JPanel p = new JPanel(new BorderLayout());
         p.add(bar, BorderLayout.NORTH);
         p.add(plantView, BorderLayout.CENTER);
-        plantTimer.start();
         return p;
     }
 
@@ -689,6 +724,7 @@ public final class Eet extends JFrame {
     }
 
     private void refreshWorlds() {
+        worldInfoCache.clear();
         allWorlds = listarMundos(cachePath(), "");
         applyWorldFilter();
     }
@@ -807,6 +843,16 @@ public final class Eet extends JFrame {
             p.destroy();
             append("processo encerrado pelo botão Parar");
         }
+        if (previewProcess != null && previewProcess.isAlive()) {
+            previewProcess.destroy();
+            previewProcess = null;
+            previewIn = null;
+            previewWorld = null;
+            previewBusy = false;
+            previewPending = null;
+            append("preview encerrado pelo botão Parar, reinicia no próximo render");
+        }
+        stop.setEnabled(false);
     }
 
     /** Roda o motor sem travar a interface, como o ProcessEngine do Enki. */
@@ -971,18 +1017,111 @@ public final class Eet extends JFrame {
 
     private void renderizar() {
         if (!validateBinary() || !validateWorld()) return;
+        String camadaAtual = String.valueOf(camada.getSelectedItem());
+        pedirPreview(camadaAtual);
+    }
+
+    /** Preview sob demanda: so a camada visivel, em 512, pelo
+     *  servidor persistente. Mudanca durante um pedido vira
+     *  pendente e so a ultima vale. */
+    private void pedirPreview(String camadaAtual) {
         try {
-            pastaRender = Files.createTempDirectory("eet-render");
+            if (pastaRender == null) pastaRender = Files.createTempDirectory("eet-render");
+            ensurePreviewServer();
         } catch (IOException e) {
             append("erro: " + e.getMessage());
             return;
         }
-        Path saida = pastaRender;
-        startEngine(comandoRender(saida), "render", () -> {
-            refreshLayers();
-            mostrarCamada();
-            status.setText(" hora " + (hora.getValue() / 10.0) + "h, camada " + camada.getSelectedItem());
-        });
+        String pedido = "render " + (++previewSeq) + " " + camadaAtual + " "
+            + num(seed).longValue() + " "
+            + String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0) + " "
+            + genero.getSelectedItem() + " 384 " + pastaRender;
+        if (previewBusy) {
+            previewPending = pedido;
+            status.setText(" preview pendente, vale o ultimo pedido");
+            return;
+        }
+        enviarPreview(pedido);
+    }
+
+    private void enviarPreview(String pedido) {
+        previewBusy = true;
+        stop.setEnabled(true);
+        progressBar.setIndeterminate(true);
+        progressBar.setString("preview...");
+        try {
+            previewIn.write(pedido + "\n");
+            previewIn.flush();
+        } catch (IOException e) {
+            previewBusy = false;
+            append("erro no preview: " + e.getMessage());
+        }
+    }
+
+    private void ensurePreviewServer() throws IOException {
+        String mundo = worldFile.getText().trim();
+        if (previewProcess != null && previewProcess.isAlive() && mundo.equals(previewWorld)) return;
+        if (previewProcess != null) previewProcess.destroy();
+        List<String> comando = new ArrayList<>();
+        comando.add(binary.getText().trim());
+        comando.add("preview-server");
+        if (!mundo.isEmpty()) {
+            comando.add("--bin");
+            comando.add(mundo);
+        }
+        comando.add("--seed");
+        comando.add(String.valueOf(num(seed).longValue()));
+        comando.add("--hora");
+        comando.add(String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0));
+        append("$ " + String.join(" ", comando) + "  (persistente)");
+        Process proc = new ProcessBuilder(comando).redirectErrorStream(true).start();
+        previewProcess = proc;
+        previewWorld = mundo;
+        previewIn = new OutputStreamWriter(proc.getOutputStream(), StandardCharsets.UTF_8);
+        camadasValidas.clear();
+        Thread leitor = new Thread(() -> {
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String linha;
+                while ((linha = r.readLine()) != null) {
+                    String l = linha;
+                    if (l.startsWith("DONE ")) {
+                        String[] f = l.split(" ", 5);
+                        SwingUtilities.invokeLater(() -> previewDone(f));
+                    } else if (l.startsWith("ERR ")) {
+                        SwingUtilities.invokeLater(() -> {
+                            previewBusy = false;
+                            progressBar.setIndeterminate(false);
+                            progressBar.setString("");
+                            append("erro no preview: " + l);
+                        });
+                    } else if (l.startsWith("PROGRESS ")) {
+                        SwingUtilities.invokeLater(() -> showProgress(l));
+                    } else {
+                        append(l);
+                    }
+                }
+            } catch (IOException ignored) {
+                // processo encerrado pelo Parar ou ao fechar
+            }
+        }, "eet-preview");
+        leitor.setDaemon(true);
+        leitor.start();
+    }
+
+    private void previewDone(String[] f) {
+        previewBusy = false;
+        progressBar.setIndeterminate(false);
+        progressBar.setValue(100);
+        progressBar.setString("preview " + f[2] + " em " + f[3] + " ms");
+        camadasValidas.add(f[2]);
+        refreshLayers();
+        if (f[2].equals(String.valueOf(camada.getSelectedItem()))) mostrarCamada();
+        status.setText(" hora " + (hora.getValue() / 10.0) + "h, camada " + camada.getSelectedItem());
+        String pendente = previewPending;
+        previewPending = null;
+        if (pendente != null) enviarPreview(pendente);
+        else stop.setEnabled(rodando);
     }
 
     private void refreshLayers() {
@@ -1002,25 +1141,37 @@ public final class Eet extends JFrame {
     }
 
     private void mostrarCamada() {
-        if (pastaRender == null) return;
-        Path arquivo = pastaRender.resolve(camada.getSelectedItem() + ".png");
-        showImage(arquivo);
+        String atual = String.valueOf(camada.getSelectedItem());
+        if (pastaRender == null || !camadasValidas.contains(atual)) {
+            if (pastaRender != null || !worldFile.getText().trim().isEmpty()) pedirPreview(atual);
+            return;
+        }
+        showImage(pastaRender.resolve(atual + ".png"));
     }
 
     private void showImage(Path arquivo) {
-        try {
-            BufferedImage img = ImageIO.read(arquivo.toFile());
-            if (img == null) {
-                status.setText(" não consegui ler " + arquivo);
-                return;
+        // decode fora da EDT: PNG de grade cheia travava a janela
+        Thread t = new Thread(() -> {
+            try {
+                BufferedImage img = ImageIO.read(arquivo.toFile());
+                SwingUtilities.invokeLater(() -> {
+                    if (img == null) {
+                        status.setText(" não consegui ler " + arquivo);
+                        return;
+                    }
+                    mapView.setImage(img);
+                    mapWindowView.setImage(img);
+                    mapSummary.setText(arquivo.getFileName() + " " + img.getWidth() + "x" + img.getHeight());
+                });
+            } catch (IOException e) {
+                SwingUtilities.invokeLater(() -> {
+                    status.setText(" não consegui ler " + arquivo);
+                    append("erro lendo " + arquivo + ": " + e.getMessage());
+                });
             }
-            mapView.setImage(img);
-            mapWindowView.setImage(img);
-            mapSummary.setText(arquivo.getFileName() + " " + img.getWidth() + "x" + img.getHeight());
-        } catch (IOException e) {
-            status.setText(" não consegui ler " + arquivo);
-            append("erro lendo " + arquivo + ": " + e.getMessage());
-        }
+        }, "eet-imagem");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void openLayerFile() {
@@ -1174,18 +1325,25 @@ public final class Eet extends JFrame {
     private void wireLive() {
         hora.addChangeListener(e -> {
             horaValor.setText((hora.getValue() / 10.0) + "h");
+            camadasValidas.removeAll(List.of("iluminacao", "agua", "ceu", "composto"));
             if (!hora.getValueIsAdjusting()) liveTimer.restart();
         });
-        seed.addChangeListener(e -> liveTimer.restart());
-        genero.addActionListener(e -> liveTimer.restart());
+        seed.addChangeListener(e -> {
+            camadasValidas.clear();
+            liveTimer.restart();
+        });
+        genero.addActionListener(e -> {
+            camadasValidas.remove("ceu");
+            liveTimer.restart();
+        });
         worldFile.getDocument().addDocumentListener(new DocumentListener() {
-            private void apply() { validateWorld(); }
+            private void apply() { camadasValidas.clear(); validateTimer.restart(); }
             @Override public void insertUpdate(DocumentEvent e) { apply(); }
             @Override public void removeUpdate(DocumentEvent e) { apply(); }
             @Override public void changedUpdate(DocumentEvent e) { apply(); }
         });
         cacheDir.getDocument().addDocumentListener(new DocumentListener() {
-            private void apply() { refreshWorlds(); }
+            private void apply() { refreshTimer.restart(); }
             @Override public void insertUpdate(DocumentEvent e) { apply(); }
             @Override public void removeUpdate(DocumentEvent e) { apply(); }
             @Override public void changedUpdate(DocumentEvent e) { apply(); }
@@ -1305,6 +1463,9 @@ public final class Eet extends JFrame {
     /** Painel de imagem com escala proporcional e zoom, como o MapView do Enki. */
     private static final class ImageView extends JPanel {
         private BufferedImage img;
+        private BufferedImage scaled;
+        private int scaledW = -1;
+        private int scaledH = -1;
         private double zoom; // 0 = ajustar à janela
 
         ImageView() {
@@ -1319,6 +1480,7 @@ public final class Eet extends JFrame {
 
         void setImage(BufferedImage i) {
             img = i;
+            scaled = null;
             repaint();
         }
 
@@ -1347,7 +1509,18 @@ public final class Eet extends JFrame {
             double k = zoom == 0 ? fitScale() : zoom;
             int w = Math.max(1, (int) Math.round(img.getWidth() * k));
             int h = Math.max(1, (int) Math.round(img.getHeight() * k));
-            g.drawImage(img, (getWidth() - w) / 2, (getHeight() - h) / 2, w, h, null);
+            // escala uma vez por tamanho, nao a cada repaint e zoom
+            if (scaled == null || scaledW != w || scaledH != h) {
+                scaled = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+                Graphics2D sg = scaled.createGraphics();
+                sg.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                sg.drawImage(img, 0, 0, w, h, null);
+                sg.dispose();
+                scaledW = w;
+                scaledH = h;
+            }
+            g.drawImage(scaled, (getWidth() - w) / 2, (getHeight() - h) / 2, null);
         }
     }
 
@@ -1510,12 +1683,12 @@ public final class Eet extends JFrame {
                 comando.add("--bin");
                 comando.add(mundoBin.toString());
             }
-            comando.addAll(List.of("--seed", "7", "--hora", "10.5", "--out", pastaRender.toString()));
+            comando.addAll(List.of("--seed", "7", "--hora", "10.5", "--camada", "composto", "--lado", "384", "--out", pastaRender.toString()));
             Process processo = new ProcessBuilder(comando).redirectErrorStream(true).start();
             System.out.print(new String(processo.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
             if (processo.waitFor() != 0) System.exit(1);
             int conferidas = 0;
-            for (String nome : CAMADAS) {
+            for (String nome : new String[] {"composto"}) {
                 File arquivo = pastaRender.resolve(nome + ".png").toFile();
                 BufferedImage lida = ImageIO.read(arquivo);
                 if (lida == null) {
@@ -1525,7 +1698,7 @@ public final class Eet extends JFrame {
                 System.out.println(nome + " " + lida.getWidth() + "x" + lida.getHeight());
                 conferidas++;
             }
-            System.out.println("EET headless: " + conferidas + " camadas conferidas");
+            System.out.println("EET headless: " + conferidas + " camada de preview conferida");
             return;
         }
         try {

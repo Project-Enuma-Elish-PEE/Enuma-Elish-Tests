@@ -58,11 +58,12 @@ import java.util.stream.Stream;
  * e o movimento espelha o dela, WASD move,
  * Shift corre, Espaço pula ou sobe, Ctrl desce ou agacha, F alterna
  * andar e voar, roda do mouse muda a velocidade, clique captura o
- * mouse, Esc libera ou sai.
+ * mouse, Esc libera ou sai. Com cidade do Marduk a camera inicial
+ * nasce perto da capital, T cicla assentamentos e 1..9 vao direto.
  *
  *   javac -d out Eet.java
  *   java -cp out Eet [binario-eet] [mundo.bin] [--cache pasta]
- *       [--marduk cidade.obj|--cidade cidade.obj]
+ *       [--marduk cidade.obj|cidade.bin|manifesto.json|pasta]
  *   java -cp out Eet --headless [binario-eet] mundo.bin
  *   java -cp out Eet --listar-mundos pasta-do-cache
  */
@@ -218,7 +219,8 @@ public final class Eet extends JFrame {
     private final JTextField worldFile = new JTextField(30);
     private final JTextField cacheDir = new JTextField("cache", 30);
     // Cidade do Marduk sobre o mundo no Jogar 3D: pasta do
-    // gerador, pasta saida ou cidade.obj. Vazio desliga.
+    // gerador, pasta saida, cidade.obj, cidade-lod1.obj,
+    // cidade.bin ou manifesto.json. Vazio desliga.
     private final JTextField marduk = new JTextField(30);
     private final JLabel worldInfo = new JLabel(" ");
     private final JSpinner seed = spin(7L, 0L, 4_294_967_295L, 1L, "0");
@@ -780,14 +782,18 @@ public final class Eet extends JFrame {
         nucleosNota.setForeground(Color.GRAY);
         y = row(p, "", nucleosNota, y);
         y = section(p, "Cidade do Marduk", y);
-        y = row(p, "Pasta ou OBJ (vazio desliga)", mardukRow(), y);
+        y = row(p, "Pasta, OBJ, BIN ou JSON (vazio desliga)", mardukRow(), y);
         JLabel mardukNota = new JLabel("<html>Cidade gerada para este mundo, com<br>"
             + "--bin no Marduk, entra assentada no<br>"
             + "terreno real no Jogar 3D. Cidade<br>"
             + "generica vai para o spawn. Material<br>"
-            + "da Ishtar por nome do MTL, LOD1 longe.<br>"
-            + "Aceita a pasta do gerador, a pasta<br>"
-            + "saida ou o cidade.obj.</html>");
+            + "da Ishtar por nome do MTL, LOD e corte<br>"
+            + "por assentamento. Aceita a pasta do<br>"
+            + "gerador, a pasta saida, cidade.obj,<br>"
+            + "cidade-lod1.obj, cidade.bin e<br>"
+            + "manifesto.json. Camera inicial na<br>"
+            + "capital: T cicla assentamentos,<br>"
+            + "teclas 1..9 vao direto.</html>");
         mardukNota.setForeground(Color.GRAY);
         y = row(p, "", mardukNota, y);
         y = section(p, "Visualização 3D", y);
@@ -799,7 +805,8 @@ public final class Eet extends JFrame {
         y = row(p, "", walk, y);
         JLabel controles = new JLabel("<html>WASD move, Shift corre, Espaço pula/sobe,<br>"
             + "Ctrl desce/agacha, F alterna andar/voar,<br>roda muda a velocidade, clique captura<br>"
-            + "o mouse, Esc libera/sai</html>");
+            + "o mouse, Esc libera/sai. Com cidade do<br>"
+            + "Marduk: T cicla assentamentos, 1..9 direto</html>");
         controles.setForeground(Color.GRAY);
         y = row(p, "Controles 3D", controles, y);
         y = section(p, "Motor", y);
@@ -865,10 +872,14 @@ public final class Eet extends JFrame {
 
     private JPanel mardukRow() {
         JButton pick = new JButton("...");
-        pick.setToolTipText("Escolher a pasta do Marduk, a pasta saida ou o cidade.obj");
+        pick.setToolTipText("Escolher a pasta do Marduk, a pasta saida, cidade.obj, "
+            + "cidade-lod1.obj, cidade.bin ou manifesto.json");
         pick.addActionListener(e -> {
             JFileChooser fc = new JFileChooser(Path.of(".").toFile());
             fc.setFileSelectionMode(JFileChooser.FILES_AND_DIRECTORIES);
+            fc.setAcceptAllFileFilterUsed(false);
+            fc.setFileFilter(new FileNameExtensionFilter(
+                "Cidade do Marduk (pasta, .obj, .bin, .json)", "obj", "bin", "json"));
             if (fc.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
                 marduk.setText(fc.getSelectedFile().getAbsolutePath());
                 append("cidade do Marduk: " + fc.getSelectedFile().getName());
@@ -878,8 +889,10 @@ public final class Eet extends JFrame {
         limpar.setToolTipText("Desligar a cidade do Marduk no Jogar 3D");
         limpar.addActionListener(e -> marduk.setText(""));
         marduk.setToolTipText("Vazio: sem cidade. Preenchido: o Jogar 3D recebe "
-            + "--marduk com este caminho. Cidade gerada para este mundo entra "
-            + "assentada no terreno real; generica vai para o spawn.");
+            + "--marduk com este caminho, pasta, cidade.obj, cidade-lod1.obj, "
+            + "cidade.bin ou manifesto.json. Cidade gerada para este mundo entra "
+            + "assentada no terreno real e a camera nasce na capital, T cicla "
+            + "assentamentos e 1..9 vao direto; generica vai para o spawn.");
         JPanel p = new JPanel(new BorderLayout(6, 0));
         p.add(marduk, BorderLayout.CENTER);
         JPanel btns = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));

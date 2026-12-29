@@ -122,9 +122,11 @@ janela do EET e so um recorte de custo baixo em cima dele.
   Ishtar dentro do render dela, arvores do scatter dela e cidade
   do Marduk em passe proprio quando pedida.
 - `src/marduk.rs`: leitor OBJ e MTL validado da cidade do Marduk
-  Open Structures Generator, manifesto conferido contra a malha,
-  material do MTL mapeado por nome para textura procedural da
-  Ishtar e preparo de vertices por material. Cidade generica
+  Open Structures Generator, grupo `o` e `g` guardado por
+  triangulo, manifesto conferido contra a malha com a lista de
+  assentamentos, material do MTL mapeado por nome para textura
+  procedural da Ishtar e preparo de vertices por grupo e
+  material para culling e LOD por assentamento. Cidade generica
   local transpoe para o spawn; cidade gerada com `--bin` para
   um mundo especifico ja vem nas coordenadas dele e entra
   assentada, deslocamento zero. O passe e
@@ -188,7 +190,9 @@ Um comando so:
 ./run.sh mundo.bin            abre a interface ja com esse mundo
 ./run.sh mundo.bin --marduk cidade.obj
                               idem, com a cidade do Marduk no campo dela
-                              (--cidade e sinonimo, persiste no fechar)
+                              (--cidade e sinonimo, persiste no fechar,
+                              aceita pasta, cidade.obj, cidade-lod1.obj,
+                              cidade.bin e manifesto.json)
 ./run.sh --cache pasta        abre listando os .bin dessa pasta
 ./run.sh smoke                compila e roda o smoke headless
 ```
@@ -1210,3 +1214,65 @@ passou e o modo headless com `--marduk` e com `--cidade`
 renderizou o preview sem trocar o binario. Quadro 3D visual
 segue nao verificado aqui, sem GPU nesta VM: prova e a foto
 de Mateus abrindo pelo botao do Marduk.
+
+## Varios assentamentos e cidade achavel 0.16.5
+
+Relato de Mateus em 2026-12-29: selecionou o `cidade.bin` no
+EET e nao achou a cidade do Marduk no 3D. Duas causas juntas,
+o `carregar_pacote` so aceitava OBJ e pasta e a camera inicial
+nascia na visao geral de um mundo de 12 km. Agora o caminho
+aceita pasta do gerador, pasta `saida`, `cidade.obj`,
+`cidade-lod1.obj` resolvendo o OBJ irmao, `cidade.bin`
+resolvendo o `cidade.obj` ao lado e `manifesto.json`
+resolvendo o OBJ ao lado, com a resolucao declarada na
+conferencia e erro claro nomeando o que foi tentado quando
+nao acha. Na interface Java o seletor da cidade filtra pasta,
+`.obj`, `.bin` e `.json`, e o rotulo diz os quatro.
+
+Contrato novo do Marduk, varios assentamentos num pacote so:
+grupos `o assentamento_<i>_<tipo>` no `cidade.obj` e no
+`cidade-lod1.obj`, mesma ordem nos dois LODs, e o manifesto
+traz `assentamentos` com nome, tipo, terreno, centro, cota
+base, raio, objetos e casas de cada um, capital primeiro e
+centro do mundo igual ao da capital. O leitor guarda o grupo
+de cada triangulo, le a lista sem dependencia nova, com os
+campos escalares lidos fora do array para objetos e casas da
+lista nao passarem pelos totais, e confere a contagem contra
+os grupos nomeados da malha. Sem lista no manifesto, os
+assentamentos saem da caixa de cada grupo; sem grupo nomeado,
+um assentamento so com a caixa da cidade inteira, formato
+antigo intacto.
+
+Desenho por grupo: preparo de GPU em faixas de indices por
+grupo, centro e raio da caixa de cada um, e decisao pura por
+assentamento. Perto LOD0, alem de 700 m da borda do grupo
+LOD1 quando existe, alem de 2500 m da borda ou do far do
+quadro o grupo nao desenha ate o teleporte chegar perto.
+Faixa do LOD1 casada pelo nome do grupo e, sem nome igual,
+pela ordem; sem faixa correspondente o grupo desenha no
+LOD0, nunca some por divergencia entre LODs. Sem grupos
+nomeados o comportamento e o antigo, LOD pela distancia ao
+centro e desenho inteiro, sem corte. O log conta grupos em
+LOD0, LOD1 e cortados quando o resumo muda.
+
+Spawn garantido visivel: com cidade, a camera inicial do
+`jogar3d` nasce perto da capital, primeiro assentamento,
+olhando para o centro dela em altura segura sobre terreno e
+cota, e o `shot3d` de perto usa a mesma camera. O log lista
+os assentamentos numerados com tipo, coordenadas, cota, raio
+e distancia do spawn e da camera. Teleporte na janela: tecla
+T cicla os assentamentos, teclas 1..9 vao direto, camera vai
+para perto olhando o centro, nome e coordenadas no log e no
+titulo da janela, sem HUD novo. Alvo do teleporte, ciclo e
+digito sao funcoes puras conferidas no smoke.
+
+Smoke com 95 checagens passou, 6 novas sobre fixture sintetica
+declarada de tres assentamentos carregada pelo `cidade.bin`:
+grupos na mesma ordem nos dois LODs, manifesto capital
+primeiro, todos os caminhos aceitos e erro claro sem OBJ,
+faixas de GPU por grupo, culling e LOD em funcao pura, alvo
+de teleporte e fallbacks de caixa. `javac` da interface
+passou. Quadro GPU nao verificavel nesta VM, sem display nem
+adapter: prova e Mateus abrir o `jogar3d` com a cidade de
+varios assentamentos, camera ja na capital, T e 1..9
+passeando entre eles.

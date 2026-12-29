@@ -132,8 +132,9 @@ pub struct Opcoes3d {
     /// segundo real e pausa inicial. Teclas P, colchetes e ponto.
     pub relogio_velocidade: f64,
     pub relogio_pausado: bool,
-    /// Cidade do Marduk: caminho do OBJ ou pasta com cidade.obj
-    /// ou saida/cidade.obj, `--cidade` e `--marduk` na CLI.
+    /// Cidade do Marduk: pasta, cidade.obj, cidade-lod1.obj,
+    /// cidade.bin ou manifesto.json, `--cidade` e `--marduk`
+    /// na CLI, resolvidos em `marduk::resolver_obj_cidade`.
     pub cidade: Option<PathBuf>,
 }
 
@@ -207,6 +208,10 @@ pub struct Preparado {
     /// generica local, zero na gerada para este mundo, que ja
     /// vem assentada nas coordenadas dele.
     pub cidade_deslocamento: [f32; 3],
+    /// Assentamentos da cidade nas coordenadas do mundo,
+    /// capital primeiro, para spawn visivel e teleporte.
+    /// Vazio sem cidade pedida.
+    pub cidade_assentamentos: Vec<crate::marduk::Assentamento>,
 }
 
 /// Assentamento da cidade do Marduk no mundo carregado:
@@ -518,7 +523,7 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     // generica local transpoe para o spawn dela, chao dele
     // menos meio metro. O Enki nao muda, a cidade e passe
     // proprio do EET depois do render dela.
-    let (cidade, cidade_deslocamento) = match &op.cidade {
+    let (cidade, cidade_deslocamento, cidade_assentamentos) = match &op.cidade {
         Some(caminho) => {
             let pacote = crate::marduk::carregar_pacote(caminho)?;
             println!("{}", pacote.resumo());
@@ -548,9 +553,38 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
             for linha in linhas {
                 println!("{linha}");
             }
-            (Some(Arc::new(pacote)), deslocamento)
+            let assentamentos = pacote.assentamentos_no_mundo(deslocamento);
+            // Lista numerada com distancia do spawn dela: a
+            // camera inicial nasce na capital, primeiro da
+            // lista, e o log diz onde cada assentamento fica
+            // e como chegar nele, para a cidade nao sumir de
+            // novo num mundo de 12 km.
+            let (spawn_ref_x, spawn_ref_z) =
+                enki::terrain::find_spawn(&servidor.mundo_enki);
+            println!(
+                "cidade Marduk assentamentos ({}): camera inicial perto do primeiro, tecla T cicla assentamentos, teclas 1..9 vao direto",
+                assentamentos.len()
+            );
+            for (i, a) in assentamentos.iter().enumerate() {
+                let dx = a.centro_x - spawn_ref_x as f64;
+                let dz = a.centro_z - spawn_ref_z as f64;
+                println!(
+                    "  {}. {} ({}) centro ({:.0}, {:.0}) cota {:.1} m raio {:.0} m, {:.0} m do spawn ({:.0}, {:.0})",
+                    i + 1,
+                    a.nome,
+                    a.tipo,
+                    a.centro_x,
+                    a.centro_z,
+                    a.cota_base_m,
+                    a.raio_m,
+                    (dx * dx + dz * dz).sqrt(),
+                    spawn_ref_x,
+                    spawn_ref_z
+                );
+            }
+            (Some(Arc::new(pacote)), deslocamento, assentamentos)
         }
-        None => (None, [0.0; 3]),
+        None => (None, [0.0; 3], Vec::new()),
     };
 
     let preparado = Preparado {
@@ -575,6 +609,7 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         semente: op.semente,
         cidade,
         cidade_deslocamento,
+        cidade_assentamentos,
     };
     Ok((servidor, preparado))
 }
@@ -939,6 +974,60 @@ fn camera_andando(w: &World) -> Camera {
         pitch: -0.05,
         fov: 62f32.to_radians(),
     }
+}
+
+/// Distancia horizontal da camera de teleporte ao centro do
+/// assentamento, pelo raio dele: perto o bastante para a
+/// cidade encher a vista, longe o bastante para caber.
+pub fn distancia_teleporte_m(a: &crate::marduk::Assentamento) -> f32 {
+    (a.raio_m as f32 * 2.2).clamp(180.0, 900.0)
+}
+
+/// Alvo puro do teleporte e do spawn na cidade: olho a
+/// sudoeste do centro, altura segura acima da cota, do chao
+/// do olho e do chao do centro, olhando para o centro um
+/// pouco acima da cota. Sem GPU nem janela, o smoke confere
+/// a conta e a janela so aplica.
+pub fn alvo_teleporte_assentamento(
+    a: &crate::marduk::Assentamento,
+    chao_olho: f32,
+    chao_centro: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let distancia = distancia_teleporte_m(a);
+    let passo = distancia * std::f32::consts::FRAC_1_SQRT_2;
+    let cota = a.cota_base_m as f32;
+    let olho_y = (cota + (a.raio_m as f32 * 0.9 + 60.0).min(700.0))
+        .max(chao_olho + 60.0)
+        .max(chao_centro + 80.0);
+    (
+        [
+            a.centro_x as f32 - passo,
+            olho_y,
+            a.centro_z as f32 - passo,
+        ],
+        [
+            a.centro_x as f32,
+            cota.max(chao_centro) + 12.0,
+            a.centro_z as f32,
+        ],
+    )
+}
+
+/// Camera perto do assentamento olhando para o centro dele,
+/// altura segura sobre o terreno real do mundo carregado.
+/// E a camera inicial com cidade `mundo_enki`, na capital,
+/// e o destino do teleporte pelas teclas T e 1..9.
+fn camera_assentamento(a: &crate::marduk::Assentamento, w: &World) -> Camera {
+    let distancia = distancia_teleporte_m(a);
+    let passo = distancia * std::f32::consts::FRAC_1_SQRT_2;
+    let olho_x = a.centro_x as f32 - passo;
+    let olho_z = a.centro_z as f32 - passo;
+    let (olho, alvo) = alvo_teleporte_assentamento(
+        a,
+        w.ground_at(olho_x, olho_z),
+        w.ground_at(a.centro_x as f32, a.centro_z as f32),
+    );
+    camera_para(olho, alvo)
 }
 
 /// Perto de uma moita de verdade: a celula de 250 m com mais arvores do
@@ -1717,27 +1806,67 @@ impl ArvoresIshtar {
     }
 }
 
+/// Buffer de um LOD da cidade com a faixa de indices de
+/// cada grupo OBJ, na ordem dos grupos daquele LOD.
+struct LodCidade {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    faixas: Vec<crate::marduk::FaixaGrupoGpu>,
+}
+
+/// Faixa de um grupo num LOD, casada pelo nome do grupo e,
+/// sem nome igual, pela posicao quando a contagem bate, o
+/// contrato de mesma ordem nos dois LODs. Funcao pura para
+/// o smoke conferir o casamento sem GPU.
+pub fn faixa_para_grupo<'a>(
+    faixas: &'a [crate::marduk::FaixaGrupoGpu],
+    nome: &str,
+    indice: usize,
+    total_grupos: usize,
+) -> Option<&'a crate::marduk::FaixaGrupoGpu> {
+    faixas
+        .iter()
+        .find(|f| f.nome == nome)
+        .or_else(|| {
+            if faixas.len() == total_grupos {
+                faixas.get(indice)
+            } else {
+                None
+            }
+        })
+}
+
 /// Passe da cidade do Marduk, desenhado pelo EET depois do
 /// render dela e das arvores, antes do ceu e da agua: malha do
 /// gerador transposta para o centro do mundo, textura procedural
 /// da Ishtar por material do MTL em array de texturas, tinta Kd,
 /// luz somada por sol, sombra do terreno e nevoa do terreno dela no
-/// `cidade_marduk.wgsl`. LOD simples por distancia ao centro:
-/// perto LOD0, alem de 700 m LOD1 quando o pacote traz. Sem
-/// cidade pedida o passe nem nasce e o voo nao paga nada.
+/// `cidade_marduk.wgsl`. Com grupos nomeados, um por
+/// assentamento, cada grupo decide sozinho: perto LOD0,
+/// longe LOD1, alem do corte de culling nao desenha, pela
+/// funcao pura `marduk::decisao_grupo`. Sem grupos nomeados
+/// o comportamento e o antigo, LOD pela distancia ao centro
+/// e desenho inteiro. Sem cidade pedida o passe nem nasce
+/// e o voo nao paga nada.
 pub struct CidadeMarduk {
     pipe: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
-    /// Buffer de vertices e indices por LOD, 0 e 1.
-    lods: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    /// Buffer e faixas por grupo de cada LOD, 0 e 1.
+    lods: Vec<LodCidade>,
+    /// Grupos do LOD0 com centro e raio no mundo, a lista
+    /// que decide culling e LOD por assentamento.
+    grupos: Vec<crate::marduk::FaixaGrupoGpu>,
+    tem_grupos: bool,
     centro: [f32; 3],
     sol: (f32, f32),
     sois: Vec<SolAtual>,
     mundo_lado: f32,
     pub triangulos_lod0: usize,
     pub triangulos_lod1: usize,
-    ultimo_lod: std::cell::Cell<usize>,
+    /// Ultimo resumo desenhado, grupos em LOD0, LOD1 e
+    /// cortados, para o log so falar quando muda.
+    ultimo_desenho: std::cell::Cell<(usize, usize, usize)>,
 }
 
 /// Array de texturas dos materiais da Ishtar da cidade, cor ou
@@ -2010,30 +2139,38 @@ impl CidadeMarduk {
         };
         let mut lods = Vec::new();
         let mut triangulos = [0usize; 2];
+        let mut grupos_lod0: Vec<crate::marduk::FaixaGrupoGpu> = Vec::new();
         for lod in 0..2 {
             if lod == 1 && pacote.lod1.is_none() {
                 break;
             }
             let cidade = pacote.cidade_lod(lod);
             triangulos[lod] = cidade.triangulos.len();
-            let (vertices, indices, grupos) =
-                cidade.preparo_gpu(prep.cidade_deslocamento);
+            let (vertices, indices, faixas) =
+                cidade.preparo_gpu_por_grupo(prep.cidade_deslocamento);
             println!(
                 "cidade Marduk LOD{lod} na GPU: {} triangulos, {} vertices preparados, grupos {:?}",
                 cidade.triangulos.len(),
                 vertices.len() / 12,
-                grupos
+                faixas
+                    .iter()
+                    .map(|f| (f.nome.as_str(), f.triangulos))
+                    .collect::<Vec<_>>()
             );
+            if lod == 0 {
+                grupos_lod0 = faixas.clone();
+            }
             let bytes_v: Vec<u8> =
                 vertices.iter().flat_map(|f| f.to_le_bytes()).collect();
             let bytes_i: Vec<u8> =
                 indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-            lods.push((
-                buffer("cidade-marduk-vb", &bytes_v, wgpu::BufferUsages::VERTEX, 48),
-                buffer("cidade-marduk-ib", &bytes_i, wgpu::BufferUsages::INDEX, 4),
-                indices.len() as u32,
-            ));
+            lods.push(LodCidade {
+                vb: buffer("cidade-marduk-vb", &bytes_v, wgpu::BufferUsages::VERTEX, 48),
+                ib: buffer("cidade-marduk-ib", &bytes_i, wgpu::BufferUsages::INDEX, 4),
+                faixas,
+            });
         }
+        let tem_grupos = pacote.lod0.tem_grupos_nomeados();
         let centro_local = pacote.lod0.centro_local();
         let centro = [
             centro_local[0] + prep.cidade_deslocamento[0],
@@ -2056,13 +2193,15 @@ impl CidadeMarduk {
             bind,
             uniform,
             lods,
+            grupos: grupos_lod0,
+            tem_grupos,
             centro,
             sol: prep.sol,
             sois: prep.sois.clone(),
             mundo_lado: prep.mundo_ishtar.world,
             triangulos_lod0: triangulos[0],
             triangulos_lod1: triangulos[1],
-            ultimo_lod: std::cell::Cell::new(usize::MAX),
+            ultimo_desenho: std::cell::Cell::new((usize::MAX, usize::MAX, usize::MAX)),
         })
     }
 
@@ -2086,25 +2225,61 @@ impl CidadeMarduk {
         tempo: f32,
         densidade_nevoa: f32,
     ) {
-        let dx = cam.eye[0] - self.centro[0];
-        let dy = cam.eye[1] - self.centro[1];
-        let dz = cam.eye[2] - self.centro[2];
-        let distancia = (dx * dx + dy * dy + dz * dz).sqrt();
-        let lod = if distancia > crate::marduk::DISTANCIA_LOD1_M && self.lods.len() > 1 {
-            1
-        } else {
-            0
-        };
-        if self.ultimo_lod.get() != lod {
-            self.ultimo_lod.set(lod);
-            eprintln!(
-                "[cidade Marduk] LOD{lod} a {distancia:.0} m do centro, {} triangulos",
-                if lod == 1 {
-                    self.triangulos_lod1
-                } else {
-                    self.triangulos_lod0
+        // Decisao por grupo: culling e LOD de cada
+        // assentamento pela distancia ao centro dele, sem
+        // grupo nomeado o caminho antigo de LOD unico.
+        let mut plano: Vec<(usize, usize, usize)> = Vec::new();
+        let (mut em_lod0, mut em_lod1, mut cortados) = (0usize, 0usize, 0usize);
+        for (indice, grupo) in self.grupos.iter().enumerate() {
+            let dx = cam.eye[0] - grupo.centro[0];
+            let dy = cam.eye[1] - grupo.centro[1];
+            let dz = cam.eye[2] - grupo.centro[2];
+            let distancia = (dx * dx + dy * dy + dz * dz).sqrt();
+            match crate::marduk::decisao_grupo(
+                distancia,
+                grupo.raio_m,
+                far,
+                self.lods.len() > 1,
+                self.tem_grupos,
+            ) {
+                Some(lod) => {
+                    // Faixa do LOD pedido casada pelo nome ou
+                    // pela ordem; sem faixa correspondente o
+                    // grupo desenha no LOD0, nunca some por
+                    // divergencia de grupo entre os LODs.
+                    let faixa = faixa_para_grupo(
+                        &self.lods[lod].faixas,
+                        &grupo.nome,
+                        indice,
+                        self.grupos.len(),
+                    );
+                    let (lod, faixa) = match faixa {
+                        Some(f) => (lod, f),
+                        None => (0, &self.lods[0].faixas[indice]),
+                    };
+                    if lod == 1 {
+                        em_lod1 += 1;
+                    } else {
+                        em_lod0 += 1;
+                    }
+                    if faixa.quantidade > 0 {
+                        plano.push((lod, faixa.inicio, faixa.quantidade));
+                    }
                 }
+                None => cortados += 1,
+            }
+        }
+        if self.ultimo_desenho.get() != (em_lod0, em_lod1, cortados) {
+            self.ultimo_desenho.set((em_lod0, em_lod1, cortados));
+            eprintln!(
+                "[cidade Marduk] grupos desenhados LOD0 {em_lod0} LOD1 {em_lod1} cortados {cortados} de {} grupos, triangulos LOD0 {} LOD1 {}",
+                self.grupos.len(),
+                self.triangulos_lod0,
+                self.triangulos_lod1
             );
+        }
+        if plano.is_empty() {
+            return;
         }
         let vp = cam.view_proj(aspect, far);
         let mut dados = [0f32; 60];
@@ -2113,7 +2288,7 @@ impl CidadeMarduk {
         dados[20] = tempo;
         dados[21] = self.mundo_lado;
         dados[22] = self.sois.len().min(4) as f32;
-        dados[23] = lod as f32;
+        dados[23] = if em_lod1 > 0 && em_lod0 == 0 { 1.0 } else { 0.0 };
         dados[56] = densidade_nevoa;
         if self.sois.is_empty() {
             let (elev, azim) = self.sol;
@@ -2134,10 +2309,6 @@ impl CidadeMarduk {
         }
         let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
         r.queue.write_buffer(&self.uniform, 0, &bytes);
-        let (vb, ib, icount) = &self.lods[lod];
-        if *icount == 0 {
-            return;
-        }
         let mut enc = r.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2165,9 +2336,16 @@ impl CidadeMarduk {
             });
             pass.set_pipeline(&self.pipe);
             pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_vertex_buffer(0, vb.slice(..));
-            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..*icount, 0, 0..1);
+            for &(lod, inicio, quantidade) in &plano {
+                let buffer_lod = &self.lods[lod];
+                pass.set_vertex_buffer(0, buffer_lod.vb.slice(..));
+                pass.set_index_buffer(buffer_lod.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(
+                    inicio as u32..(inicio + quantidade) as u32,
+                    0,
+                    0..1,
+                );
+            }
         }
         r.queue.submit([enc.finish()]);
     }
@@ -3539,16 +3717,32 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         );
         caminhos.push(caminho);
     }
-    // Cidade do Marduk de perto, quando pedida: camera a cerca
-    // de 260 m do centro transposto, LOD0, props da janela ao
-    // redor dela. Quadro proprio para conferir a cidade sobre o
-    // mundo dela sem depender da visao geral.
+    // Cidade do Marduk de perto, quando pedida: camera perto
+    // da capital, primeiro assentamento, olhando para ela,
+    // props da janela ao redor. Quadro proprio para conferir
+    // a cidade sobre o mundo dela sem depender da visao geral
+    // nem cair no vazio entre assentamentos.
     if let Some(cidade) = &cidade_pass {
-        let centro = cidade.centro();
-        let cam_cidade = camera_para(
-            [centro[0] - 185.0, centro[1] + 95.0, centro[2] - 185.0],
-            [centro[0], centro[1] + 4.0, centro[2]],
-        );
+        let (centro, cam_cidade) = match prep.cidade_assentamentos.first() {
+            Some(capital) => (
+                [
+                    capital.centro_x as f32,
+                    capital.cota_base_m as f32,
+                    capital.centro_z as f32,
+                ],
+                camera_assentamento(capital, &prep.mundo_ishtar),
+            ),
+            None => {
+                let centro = cidade.centro();
+                (
+                    centro,
+                    camera_para(
+                        [centro[0] - 185.0, centro[1] + 95.0, centro[2] - 185.0],
+                        [centro[0], centro[1] + 4.0, centro[2]],
+                    ),
+                )
+            }
+        };
         let props_cidade = props_janela(&prep.props, centro, 500.0, 1200.0, 2);
         r.set_props(&props_sem_arvores(&props_cidade));
         arvores_pass.definir_janela(&r, &props_cidade, cam_cidade.eye);
@@ -3657,6 +3851,11 @@ struct Jogo {
     cidade: Option<Arc<crate::marduk::PacoteCidade>>,
     cidade_deslocamento: [f32; 3],
     cidade_gpu: Option<CidadeMarduk>,
+    /// Assentamentos no mundo, capital primeiro, e o atual
+    /// do teleporte. Titulo da janela e log mostram o nome,
+    /// sem HUD novo.
+    assentamentos: Vec<crate::marduk::Assentamento>,
+    assentamento_atual: Option<usize>,
     semente: i64,
     animacao: bool,
     velocidade_tempo: f32,
@@ -3779,6 +3978,49 @@ impl Jogo {
         }
     }
 
+    /// Titulo da janela com o assentamento atual, o HUD de
+    /// texto que ja existe sem inventar painel novo.
+    fn titulo_assentamento(&self, indice: usize) -> String {
+        match self.assentamentos.get(indice) {
+            Some(a) => format!(
+                "EET: {} ({}) centro ({:.0}, {:.0}), tecla T proximo assentamento",
+                a.nome, a.tipo, a.centro_x, a.centro_z
+            ),
+            None => "EET: mundo do Enki com Ishtar e arvores".to_string(),
+        }
+    }
+
+    /// Teleporte para perto do assentamento, olhando para o
+    /// centro dele em altura segura. Nome e coordenadas no
+    /// log e no titulo da janela.
+    fn teleportar_assentamento(&mut self, indice: usize) {
+        let Some(a) = self.assentamentos.get(indice).cloned() else {
+            return;
+        };
+        self.cam = camera_assentamento(&a, &self.mundo);
+        self.assentamento_atual = Some(indice);
+        self.vy = 0.0;
+        self.grounded = false;
+        self.props_centro = None;
+        eprintln!(
+            "[cidade Marduk] assentamento {}/{} {} ({}) centro ({:.0}, {:.0}) cota {:.1} m raio {:.0} m, camera em ({:.0}, {:.0}, {:.0}), tecla T proximo, teclas 1..9 direto",
+            indice + 1,
+            self.assentamentos.len(),
+            a.nome,
+            a.tipo,
+            a.centro_x,
+            a.centro_z,
+            a.cota_base_m,
+            a.raio_m,
+            self.cam.eye[0],
+            self.cam.eye[1],
+            self.cam.eye[2]
+        );
+        if let Some(win) = self.window.as_ref() {
+            win.set_title(&self.titulo_assentamento(indice));
+        }
+    }
+
     fn toggle_walk(&mut self) {
         self.walking = !self.walking;
         self.vy = 0.0;
@@ -3881,8 +4123,12 @@ impl ApplicationHandler for Jogo {
         if self.window.is_some() {
             return;
         }
+        let titulo = match self.assentamento_atual {
+            Some(i) => self.titulo_assentamento(i),
+            None => "EET: mundo do Enki com Ishtar e arvores".to_string(),
+        };
         let attrs = Window::default_attributes()
-            .with_title("EET: mundo do Enki com Ishtar e arvores")
+            .with_title(titulo)
             .with_inner_size(winit::dpi::PhysicalSize::new(self.win.0, self.win.1));
         let window = Arc::new(ev.create_window(attrs).expect("janela"));
         let size = window.inner_size();
@@ -3951,6 +4197,7 @@ impl ApplicationHandler for Jogo {
             semente: self.semente,
             cidade: self.cidade.clone(),
             cidade_deslocamento: self.cidade_deslocamento,
+            cidade_assentamentos: self.assentamentos.clone(),
         };
         self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua, self.mesh, self.vento_dir, self.vento_forca, self.altura_onda));
         let mut ceu_gpu = CeuIshtar::novo(&renderer, config.format, &self.ceu_textura);
@@ -3972,6 +4219,27 @@ impl ApplicationHandler for Jogo {
         eprintln!("[controles] WASD move, Shift corre, Espaco pula (andando) / sobe (voando), Ctrl agacha (andando) / desce (voando)");
         eprintln!("[controles] F alterna andar/voar, roda do mouse muda a velocidade, clique captura o mouse, Esc libera/sai");
         eprintln!("[simulador] P pausa o relogio, colchetes mudam a velocidade do tempo, ponto avanca 10 min simulados");
+        if !self.assentamentos.is_empty() {
+            eprintln!(
+                "[cidade Marduk] {} assentamentos, camera inicial perto do primeiro: tecla T cicla, teclas 1..9 vao direto",
+                self.assentamentos.len()
+            );
+            for (i, a) in self.assentamentos.iter().enumerate() {
+                let dx = a.centro_x - self.cam.eye[0] as f64;
+                let dz = a.centro_z - self.cam.eye[2] as f64;
+                eprintln!(
+                    "[cidade Marduk]   {}. {} ({}) centro ({:.0}, {:.0}) cota {:.1} m raio {:.0} m, {:.0} m da camera",
+                    i + 1,
+                    a.nome,
+                    a.tipo,
+                    a.centro_x,
+                    a.centro_z,
+                    a.cota_base_m,
+                    a.raio_m,
+                    (dx * dx + dz * dz).sqrt()
+                );
+            }
+        }
     }
 
     fn device_event(&mut self, _ev: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -4002,6 +4270,37 @@ impl ApplicationHandler for Jogo {
                             }
                             if code == KeyCode::KeyF && !event.repeat {
                                 self.toggle_walk();
+                            }
+                            if !event.repeat && !self.assentamentos.is_empty() {
+                                if code == KeyCode::KeyT {
+                                    if let Some(i) = crate::marduk::proximo_assentamento(
+                                        self.assentamento_atual,
+                                        self.assentamentos.len(),
+                                    ) {
+                                        self.teleportar_assentamento(i);
+                                    }
+                                } else {
+                                    let digito = match code {
+                                        KeyCode::Digit1 => Some(1),
+                                        KeyCode::Digit2 => Some(2),
+                                        KeyCode::Digit3 => Some(3),
+                                        KeyCode::Digit4 => Some(4),
+                                        KeyCode::Digit5 => Some(5),
+                                        KeyCode::Digit6 => Some(6),
+                                        KeyCode::Digit7 => Some(7),
+                                        KeyCode::Digit8 => Some(8),
+                                        KeyCode::Digit9 => Some(9),
+                                        _ => None,
+                                    };
+                                    if let Some(i) = digito.and_then(|d| {
+                                        crate::marduk::assentamento_da_tecla(
+                                            d,
+                                            self.assentamentos.len(),
+                                        )
+                                    }) {
+                                        self.teleportar_assentamento(i);
+                                    }
+                                }
                             }
                             if !event.repeat {
                                 // Tecla manda no espelho do relogio
@@ -4306,10 +4605,35 @@ pub fn jogar3d_de_mundo(op: &Opcoes3d, mundo: crate::Mundo) -> Result<(), String
 
 fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>) -> Result<(), String> {
     let world_size = prep.mundo_ishtar.world;
-    let cam = if op.walk {
-        camera_andando(&prep.mundo_ishtar)
+    // Com cidade do Marduk a camera inicial nasce perto da
+    // capital, primeiro assentamento, olhando para ela em
+    // altura segura: spawn garantido visivel em vez de
+    // visao geral de mundo de 12 km onde a cidade some.
+    // Sem cidade, andar e voar como antes.
+    let assentamentos = prep.cidade_assentamentos.clone();
+    let cam = match assentamentos.first() {
+        Some(capital) => {
+            let cam = camera_assentamento(capital, &prep.mundo_ishtar);
+            eprintln!(
+                "[cidade Marduk] camera inicial perto de {} ({}) centro ({:.0}, {:.0}) cota {:.1} m, olho ({:.0}, {:.0}, {:.0}) olhando para o assentamento, tecla T cicla, teclas 1..9 vao direto",
+                capital.nome,
+                capital.tipo,
+                capital.centro_x,
+                capital.centro_z,
+                capital.cota_base_m,
+                cam.eye[0],
+                cam.eye[1],
+                cam.eye[2]
+            );
+            cam
+        }
+        None if op.walk => camera_andando(&prep.mundo_ishtar),
+        None => camera_visao_geral(&prep.mundo_ishtar),
+    };
+    let assentamento_atual = if assentamentos.is_empty() {
+        None
     } else {
-        camera_visao_geral(&prep.mundo_ishtar)
+        Some(0)
     };
     let walk_view = if op.view > 0.0 { op.view } else { 9_000.0 };
     let fly_view = if op.view > 0.0 {
@@ -4360,6 +4684,8 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         cidade: prep.cidade,
         cidade_deslocamento: prep.cidade_deslocamento,
         cidade_gpu: None,
+        assentamentos,
+        assentamento_atual,
         semente: prep.semente,
         props: prep.props,
         props_centro: None,

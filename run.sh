@@ -5,7 +5,9 @@
 #   ./run.sh mundo.bin            abre a interface ja com esse mundo
 #   ./run.sh mundo.bin --marduk cidade.obj
 #                                 idem, com a cidade do Marduk no campo
-#                                 dela (--cidade e sinonimo)
+#                                 dela (--cidade e sinonimo, aceita
+#                                 pasta, cidade.obj, cidade-lod1.obj,
+#                                 cidade.bin e manifesto.json)
 #   ./run.sh --cache pasta        abre listando os .bin dessa pasta
 #   ./run.sh smoke                compila e roda o smoke headless
 #

@@ -2954,6 +2954,175 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         )?;
     }
 
+    // Varios assentamentos do contrato novo: fixture
+    // sintetica declarada com tres grupos na mesma ordem
+    // nos dois LODs e manifesto com a lista, capital
+    // primeiro, carregada pelo cidade.bin ao lado, o
+    // caminho que Mateus selecionou e nao achou a cidade.
+    // Resolucao de todos os caminhos aceitos, erro claro
+    // sem OBJ, culling e LOD por grupo em funcao pura e
+    // alvo de teleporte em funcao pura.
+    {
+        let pasta = std::env::temp_dir().join("eet-marduk-fixture-assentamentos");
+        let pacote = crate::marduk::fixture_cidade_assentamentos(&pasta)?;
+        let m = pacote.manifesto.as_ref().expect("manifesto da fixture");
+        let assentamentos = pacote.assentamentos_no_mundo([0.0; 3]);
+        conferir(
+            pacote.coordenadas_mundo_enki()
+                && pacote.lod0.triangulos.len() == 9
+                && pacote.lod0.grupos
+                    == vec![
+                        "assentamento_0_capital".to_string(),
+                        "assentamento_1_vila".to_string(),
+                        "assentamento_2_aldeia".to_string(),
+                    ]
+                && pacote.lod1.as_ref().map(|l| l.grupos.clone())
+                    == Some(pacote.lod0.grupos.clone())
+                && pacote
+                    .lod0
+                    .grupos_info()
+                    .iter()
+                    .map(|g| g.triangulos)
+                    .collect::<Vec<_>>()
+                    == vec![3, 3, 3]
+                && m.assentamentos.len() == 3
+                && m.assentamentos[0].tipo == "capital"
+                && m.objetos == Some(30)
+                && m.casas == Some(12)
+                && pacote.centro_mundo_xz() == [1000.0, 1000.0]
+                && assentamentos.len() == 3
+                && assentamentos[0].nome == "Capital Fixture"
+                && assentamentos[0].centro_x == 1000.0
+                && assentamentos[2].tipo == "aldeia"
+                && pacote
+                    .conferencia
+                    .iter()
+                    .any(|l| l.contains("cidade.bin") && l.contains("resolvido para"))
+                && pacote.conferencia.iter().all(|l| !l.contains("DIVERGE")),
+            format!(
+                "assentamentos via cidade.bin: grupos {:?} nos dois LODs, manifesto {} assentamentos capital primeiro, conferencia {:?}",
+                pacote.lod0.grupos,
+                m.assentamentos.len(),
+                pacote.conferencia
+            ),
+        )?;
+        let via_manifesto =
+            crate::marduk::carregar_pacote(&pasta.join("manifesto.json"))?;
+        let via_lod1 =
+            crate::marduk::carregar_pacote(&pasta.join("cidade-lod1.obj"))?;
+        let via_pasta = crate::marduk::carregar_pacote(&pasta)?;
+        let via_obj = crate::marduk::carregar_pacote(&pasta.join("cidade.obj"))?;
+        let pasta_vazia = std::env::temp_dir().join("eet-marduk-fixture-vazia");
+        std::fs::create_dir_all(&pasta_vazia).map_err(|e| e.to_string())?;
+        std::fs::write(pasta_vazia.join("cidade.bin"), b"sem obj ao lado\n")
+            .map_err(|e| e.to_string())?;
+        let erro_bin = crate::marduk::carregar_pacote(&pasta_vazia.join("cidade.bin"))
+            .err()
+            .unwrap_or_default();
+        conferir(
+            via_manifesto.lod0.triangulos.len() == 9
+                && via_lod1.lod0.triangulos.len() == 9
+                && via_lod1.lod1.as_ref().map(|l| l.triangulos.len()) == Some(3)
+                && via_pasta.lod0.triangulos.len() == 9
+                && via_obj.lod0.triangulos.len() == 9
+                && erro_bin.contains("nao encontrada")
+                && erro_bin.contains("cidade.obj"),
+            format!(
+                "carregar_pacote aceita pasta, cidade.obj, cidade.bin, manifesto.json e cidade-lod1.obj, erro claro sem OBJ ao lado: {erro_bin}"
+            ),
+        )?;
+        let (_, indices_gpu, faixas) = pacote.lod0.preparo_gpu_por_grupo([0.0; 3]);
+        let (_, _, faixas_lod1) = pacote
+            .lod1
+            .as_ref()
+            .expect("lod1 da fixture")
+            .preparo_gpu_por_grupo([0.0; 3]);
+        conferir(
+            faixas.len() == 3
+                && faixas.iter().map(|f| f.triangulos).sum::<usize>() == 9
+                && faixas.iter().map(|f| f.quantidade).sum::<usize>() == indices_gpu.len()
+                && (faixas[0].centro[0] - 1000.0).abs() < 0.01
+                && (faixas[0].centro[2] - 1000.0).abs() < 0.01
+                && faixas[0].raio_m > 80.0
+                && crate::render3d::faixa_para_grupo(&faixas_lod1, "assentamento_1_vila", 1, 3)
+                    .map(|f| f.nome.as_str())
+                    == Some("assentamento_1_vila")
+                && crate::render3d::faixa_para_grupo(&faixas_lod1, "nome_trocado", 2, 3)
+                    .map(|f| f.nome.as_str())
+                    == Some("assentamento_2_aldeia")
+                && crate::render3d::faixa_para_grupo(&faixas_lod1, "nome_trocado", 2, 7)
+                    .is_none(),
+            format!(
+                "preparo GPU por grupo: faixas {:?}, centro e raio da caixa para culling, faixa do LOD1 casada por nome e por ordem",
+                faixas
+                    .iter()
+                    .map(|f| (f.nome.as_str(), f.triangulos, f.inicio, f.quantidade))
+                    .collect::<Vec<_>>()
+            ),
+        )?;
+        conferir(
+            crate::marduk::decisao_grupo(200.0, 120.0, 20000.0, true, true) == Some(0)
+                && crate::marduk::decisao_grupo(50.0, 120.0, 20000.0, true, true) == Some(0)
+                && crate::marduk::decisao_grupo(1000.0, 120.0, 20000.0, true, true) == Some(1)
+                && crate::marduk::decisao_grupo(3000.0, 120.0, 20000.0, true, true).is_none()
+                && crate::marduk::decisao_grupo(1500.0, 120.0, 1000.0, true, true).is_none()
+                && crate::marduk::decisao_grupo(10000.0, 120.0, 20000.0, true, false)
+                    == Some(1)
+                && crate::marduk::decisao_grupo(10000.0, 120.0, 20000.0, false, false)
+                    == Some(0),
+            "culling e LOD por grupo em funcao pura: perto LOD0, longe LOD1, alem de 2500 m da borda ou do far corta, sem grupos nunca corta".to_string(),
+        )?;
+        let capital = &assentamentos[0];
+        let (olho, alvo) =
+            crate::render3d::alvo_teleporte_assentamento(capital, 40.0, 45.0);
+        conferir(
+            (crate::render3d::distancia_teleporte_m(capital) - 264.0).abs() < 0.01
+                && olho[0] < 1000.0
+                && olho[2] < 1000.0
+                && (olho[1] - 218.0).abs() < 0.01
+                && alvo == [1000.0, 62.0, 1000.0]
+                && crate::marduk::proximo_assentamento(None, 3) == Some(0)
+                && crate::marduk::proximo_assentamento(Some(0), 3) == Some(1)
+                && crate::marduk::proximo_assentamento(Some(2), 3) == Some(0)
+                && crate::marduk::proximo_assentamento(Some(0), 0).is_none()
+                && crate::marduk::assentamento_da_tecla(1, 3) == Some(0)
+                && crate::marduk::assentamento_da_tecla(3, 3) == Some(2)
+                && crate::marduk::assentamento_da_tecla(4, 3).is_none()
+                && crate::marduk::assentamento_da_tecla(0, 3).is_none(),
+            format!(
+                "teleporte em funcao pura: olho {olho:?} olhando alvo {alvo:?} em altura segura sobre a cota, T cicla e 1..9 vao direto"
+            ),
+        )?;
+        // Sem lista no manifesto, a caixa dos grupos resolve
+        // os assentamentos; sem grupo nomeado, um so com a
+        // caixa da cidade inteira no spawn.
+        let mut sem_lista = pacote.clone();
+        if let Some(manifesto) = sem_lista.manifesto.as_mut() {
+            manifesto.assentamentos.clear();
+        }
+        let dos_grupos = sem_lista.assentamentos_no_mundo([0.0; 3]);
+        let pasta_local = std::env::temp_dir().join("eet-marduk-fixture");
+        let local = crate::marduk::fixture_cidade(&pasta_local)?;
+        let desloc_local = local.lod0.transposicao([5000.0, 5000.0], 120.0);
+        let unica = local.assentamentos_no_mundo(desloc_local);
+        conferir(
+            dos_grupos.len() == 3
+                && dos_grupos[0].tipo == "capital"
+                && (dos_grupos[0].centro_x - 1000.0).abs() < 0.01
+                && dos_grupos[2].tipo == "aldeia"
+                && unica.len() == 1
+                && (unica[0].centro_x - 5000.0).abs() < 0.01
+                && (unica[0].centro_z - 5000.0).abs() < 0.01,
+            format!(
+                "fallback de assentamentos: caixa dos grupos sem lista no manifesto {:?}, cidade unica sem grupos vira um assentamento no spawn",
+                dos_grupos
+                    .iter()
+                    .map(|a| (a.nome.as_str(), a.tipo.as_str()))
+                    .collect::<Vec<_>>()
+            ),
+        )?;
+    }
+
     linhas.push(format!(
         "smoke inteiro em {:.1} ms, cache da Ishtar com {} acertos",
         inicio.elapsed().as_secs_f64() * 1000.0,

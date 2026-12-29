@@ -820,16 +820,57 @@ impl Servidor {
     /// Ishtar tem profundidade, peso por essa profundidade. E o que
     /// substitui `world.color` no render 3D dela, onde arvore e
     /// modelo, nao marcador e a superficie da agua e passe proprio.
+    ///
+    /// Mundos acima de 1024 celulas por lado sao calculados na grade
+    /// amostrada de 1024 (campos do preview), nunca em `n x n`: a
+    /// textura devolvida tem 1024 de lado e o render 3D a reamostra.
     pub fn textura_terreno_ishtar(&mut self) -> Result<Textura, String> {
+        const LADO_TERRENO_MAX: usize = 1024;
         let (elev, azim) = sol_da_hora(self.hora);
-        let n = self.mundo.n as u32;
-        let base = ishtar::gerar_campos(&self.campos(), true, elev, azim)?;
-        let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n, n);
+        let n = self.mundo.n;
+        if n <= LADO_TERRENO_MAX {
+            let n32 = n as u32;
+            let base = ishtar::gerar_campos(&self.campos(), true, elev, azim)?;
+            let mut pedido = Pedido::novo(Tipo::Agua, self.semente, n32, n32);
+            pedido.sol_elev = elev;
+            pedido.sol_azim = azim;
+            pedido.tempo = self.hora;
+            let agua = self.mecanismo.atender(pedido)?.0;
+            return Ok(self.misturar_sobre(base, &agua));
+        }
+        let lado = LADO_TERRENO_MAX;
+        let semente = self.semente;
+        let mundo_m = self.mundo.mundo_m as f64;
+        let mar_m = self.mundo.mar_m as f64;
+        let mut pedido = Pedido::novo(Tipo::Agua, semente, lado as u32, lado as u32);
         pedido.sol_elev = elev;
         pedido.sol_azim = azim;
-        pedido.tempo = self.hora;
+        pedido.tempo = (self.hora * 2.0).round() / 2.0;
         let agua = self.mecanismo.atender(pedido)?.0;
-        Ok(self.misturar_sobre(base, &agua))
+        let cp = self.campos_preview(lado);
+        let campos = CamposEnki {
+            n: cp.n,
+            mundo_m,
+            mar_m,
+            height: &cp.height,
+            river: &cp.river,
+            temp: &cp.temp,
+            humid: &cp.humid,
+            mask: &cp.mask,
+        };
+        let mut base = ishtar::gerar_campos(&campos, true, elev, azim)?;
+        for k in 0..lado * lado {
+            if cp.mask[k] == 1 && cp.profundidade[k] > 0.05 {
+                let profundidade = cp.profundidade[k].clamp(0.0, 60.0) / 60.0;
+                let peso = 0.55 + profundidade * 0.45;
+                for canal in 0..3 {
+                    let a = agua.rgba[k * 4 + canal] as f32;
+                    let b = base.rgba[k * 4 + canal] as f32;
+                    base.rgba[k * 4 + canal] = (a * peso + b * (1.0 - peso)) as u8;
+                }
+            }
+        }
+        Ok(base)
     }
 
     fn misturar_agua(&self, agua: Textura) -> Textura {

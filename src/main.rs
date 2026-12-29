@@ -236,7 +236,12 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             };
             for camada in camadas {
                 let t = Instant::now();
-                let textura = if op.lado > 0 && op.lado < servidor.mundo.n {
+                // mundo grande nunca gera n x n: acima de 1024 celulas
+                // o caminho e sempre o amostrado (lado limitado a 1024).
+                let n = servidor.mundo.n;
+                let textura = if n > 1024 {
+                    servidor.camada_preview(camada, op.lado.min(1024))?
+                } else if op.lado > 0 && op.lado < n {
                     servidor.camada_preview(camada, op.lado)?
                 } else {
                     servidor.camada(camada)?
@@ -444,7 +449,10 @@ fn preview_server(op: &Opcoes) -> Result<(), String> {
             if t_scatter > 0.0 {
                 println!("tempo scatter seed nova {t_scatter:.1} ms");
             }
-            let textura = if lado > 0 && lado < servidor.mundo.n {
+            let n = servidor.mundo.n;
+            let textura = if n > 1024 {
+                servidor.camada_preview(camada, lado.min(1024))?
+            } else if lado > 0 && lado < n {
                 servidor.camada_preview(camada, lado)?
             } else {
                 servidor.camada(camada)?

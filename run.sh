@@ -150,6 +150,13 @@ if [ ! -f ../Enki-Open-WorldGenerator/Cargo.toml ]; then
     git clone https://github.com/Project-Enuma-Elish-PEE/Enki-Open-WorldGenerator ../Enki-Open-WorldGenerator
 fi
 
+# A Ishtar tambem e dependencia de caminho ao lado (patch no Cargo.toml),
+# para o EET usar o mesmo codigo dela que estiver clonado aqui.
+if [ ! -f ../Ishtar-Open-Shaders-Processor/Cargo.toml ]; then
+    echo "Ishtar nao encontrada ao lado. Clonando para ../Ishtar-Open-Shaders-Processor"
+    git clone https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor ../Ishtar-Open-Shaders-Processor
+fi
+
 echo "compilando o EET em release com $GFORTRAN_BIN"
 # janela abre sem pagar build a cada vez: so compila se o binario
 # faltar ou alguma fonte for mais nova que ele

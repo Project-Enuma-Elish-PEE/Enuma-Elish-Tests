@@ -174,12 +174,44 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     // onde a superficie dela tem profundidade
     let textura = servidor.textura_terreno_ishtar()?;
     let mut mundo_ishtar = crate::mundo_enki(&servidor.mundo);
-    for (k, cor) in mundo_ishtar.color.iter_mut().enumerate() {
-        *cor = [
-            textura.rgba[k * 4],
-            textura.rgba[k * 4 + 1],
-            textura.rgba[k * 4 + 2],
-        ];
+    let lado_tex = textura.pedido.largura as usize;
+    let n = servidor.mundo.n;
+    if lado_tex == n {
+        for (k, cor) in mundo_ishtar.color.iter_mut().enumerate() {
+            *cor = [
+                textura.rgba[k * 4],
+                textura.rgba[k * 4 + 1],
+                textura.rgba[k * 4 + 2],
+            ];
+        }
+    } else {
+        // textura gerada em resolucao amostrada (mundo grande): reamostra
+        // bilinear para a cor por celula do mundo entregue ao render.
+        let max = (lado_tex - 1) as f32;
+        let escala = max / (n - 1).max(1) as f32;
+        for j in 0..n {
+            let fy = j as f32 * escala;
+            let y0 = (fy.floor() as usize).min(lado_tex - 1);
+            let y1 = (y0 + 1).min(lado_tex - 1);
+            let vy = fy - y0 as f32;
+            for i in 0..n {
+                let fx = i as f32 * escala;
+                let x0 = (fx.floor() as usize).min(lado_tex - 1);
+                let x1 = (x0 + 1).min(lado_tex - 1);
+                let vx = fx - x0 as f32;
+                let k00 = (y0 * lado_tex + x0) * 4;
+                let k10 = (y0 * lado_tex + x1) * 4;
+                let k01 = (y1 * lado_tex + x0) * 4;
+                let k11 = (y1 * lado_tex + x1) * 4;
+                let mut cor = [0u8; 3];
+                for c in 0..3 {
+                    let a = textura.rgba[k00 + c] as f32 * (1.0 - vx) + textura.rgba[k10 + c] as f32 * vx;
+                    let b = textura.rgba[k01 + c] as f32 * (1.0 - vx) + textura.rgba[k11 + c] as f32 * vx;
+                    cor[c] = (a * (1.0 - vy) + b * vy).round().clamp(0.0, 255.0) as u8;
+                }
+                mundo_ishtar.color[j * n + i] = cor;
+            }
+        }
     }
 
     // a superficie de agua dela nao desenha: profundidade zero no
@@ -195,15 +227,19 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     let textura_agua = ishtar::gerar(pedido_agua)?;
     let textura_normal = ishtar::mapa_normal_agua(op.semente, 512, 512, op.hora)?;
 
-    // ceu: panorama equiretangular 2:1 da Ishtar, PNG temporario
-    let ceu = servidor.textura_ceu(1024, 512)?;
+    // ceu: panorama equiretangular 2:1 da Ishtar em 512x256 (a Ishtar
+    // calcula o ceu em meia resolucao acima de 512x256 de qualquer
+    // forma), PNG temporario reaproveitado por seed/hora/genero.
     let ceu_png = std::env::temp_dir().join(format!(
-        "eet-ceu-ishtar-seed{}-hora{}-{}.png",
+        "eet-ceu-ishtar-v2-seed{}-hora{}-{}.png",
         op.semente,
         op.hora.to_bits(),
         op.genero_nuvem.nome()
     ));
-    ishtar::escrever_png(&ceu, &ceu_png).map_err(|e| e.to_string())?;
+    if !ceu_png.is_file() {
+        let ceu = servidor.textura_ceu(512, 256)?;
+        ishtar::escrever_png(&ceu, &ceu_png).map_err(|e| e.to_string())?;
+    }
     std::env::set_var("ENKI_SKY", &ceu_png);
 
     // props: assentados no terreno dela, altura real da especie
@@ -378,45 +414,66 @@ fn subir_textura(r: &Renderer, textura: &ishtar::Textura, rotulo: &str) -> wgpu:
 }
 
 impl AguaIshtar {
-    pub fn novo(r: &Renderer, format: wgpu::TextureFormat, prep: &Preparado) -> AguaIshtar {
+    pub fn novo(r: &Renderer, format: wgpu::TextureFormat, prep: &Preparado, mesh: usize) -> AguaIshtar {
         let w = &prep.mundo_ishtar;
         let n = w.n;
         let cs = w.cell_size();
-        // vertices na grade do mundo, so onde a Ishtar tem agua ou na
+        // LOD da agua respeitando --mesh: mundo maior que a malha pedida
+        // usa um vertice a cada `stride` celulas (ultimo indice sempre
+        // incluido) em vez da grade cheia n x n.
+        let stride = ((n.saturating_sub(1)).div_ceil(mesh.max(2).saturating_sub(1))).max(1);
+        let mut amostras: Vec<usize> = (0..n).step_by(stride).collect();
+        if amostras.last().copied() != Some(n - 1) {
+            amostras.push(n - 1);
+        }
+        let m = amostras.len();
+        // vertices na grade amostrada, so onde a Ishtar tem agua ou na
         // borda dela, nivel dela onde molhado e chao onde seco
-        let mut mapa = vec![-1i32; n * n];
+        let mut mapa = vec![-1i32; m * m];
         let mut verts: Vec<[f32; 4]> = Vec::new();
-        let vertice = |i: usize, j: usize, mapa: &mut Vec<i32>, verts: &mut Vec<[f32; 4]>| -> u32 {
-            let k = j * n + i;
-            if mapa[k] < 0 {
-                mapa[k] = verts.len() as i32;
+        let vertice = |si: usize, sj: usize, mapa: &mut Vec<i32>, verts: &mut Vec<[f32; 4]>| -> u32 {
+            let sm = sj * m + si;
+            if mapa[sm] < 0 {
+                mapa[sm] = verts.len() as i32;
+                let i = amostras[si];
+                let j = amostras[sj];
+                let k = j * n + i;
                 let y = prep.superficie_nivel[k].max(w.height[k]) + 0.06;
                 verts.push([i as f32 * cs, y, j as f32 * cs, prep.superficie_profundidade[k]]);
             }
-            mapa[k] as u32
+            mapa[sm] as u32
         };
         let mut idx: Vec<u32> = Vec::new();
-        for j in 0..n - 1 {
-            for i in 0..n - 1 {
-                let cantos = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)];
-                let molhado = cantos
-                    .iter()
-                    .any(|&(ci, cj)| prep.superficie_profundidade[cj * n + ci] > 0.05);
-                let dentro = cantos.iter().all(|&(ci, cj)| w.mask[cj * n + ci] == 1);
+        for sj in 0..m - 1 {
+            for si in 0..m - 1 {
+                let cantos = [(si, sj), (si + 1, sj), (si, sj + 1), (si + 1, sj + 1)];
+                let molhado = cantos.iter().any(|&(ai, aj)| {
+                    let ci = amostras[ai];
+                    let cj = amostras[aj];
+                    prep.superficie_profundidade[cj * n + ci] > 0.05
+                });
+                let dentro = cantos.iter().all(|&(ai, aj)| {
+                    let ci = amostras[ai];
+                    let cj = amostras[aj];
+                    w.mask[cj * n + ci] == 1
+                });
                 if !molhado || !dentro {
                     continue;
                 }
-                let ia = vertice(i, j, &mut mapa, &mut verts);
-                let ib = vertice(i + 1, j, &mut mapa, &mut verts);
-                let ic = vertice(i, j + 1, &mut mapa, &mut verts);
-                let id = vertice(i + 1, j + 1, &mut mapa, &mut verts);
+                let ia = vertice(si, sj, &mut mapa, &mut verts);
+                let ib = vertice(si + 1, sj, &mut mapa, &mut verts);
+                let ic = vertice(si, sj + 1, &mut mapa, &mut verts);
+                let id = vertice(si + 1, sj + 1, &mut mapa, &mut verts);
                 idx.extend_from_slice(&[ia, ic, ib, ib, ic, id]);
             }
         }
         println!(
-            "superficie de agua da Ishtar: {} vertices, {} triangulos",
+            "superficie de agua da Ishtar: {} vertices, {} triangulos (estrato {}, grade amostrada {} de {})",
             verts.len(),
-            idx.len() / 3
+            idx.len() / 3,
+            stride,
+            m,
+            n
         );
         let vb = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("agua-ishtar-vb"),
@@ -722,16 +779,31 @@ fn diferenca_media(a: &[u8], b: &[u8]) -> f64 {
     soma as f64 / n as f64
 }
 
-/// Janela de props ao redor de um ponto, igual ao desenho dela de
-/// props por regiao vindos do servidor.
-fn props_perto(props: &[PropInst], centro: [f32; 3], raio: f32) -> Vec<PropInst> {
+/// Janela com LOD: todas as instancias ate `perto`, e na coroa
+/// `perto..longe` so uma em cada `passo` (deterministico pelo indice
+/// global) para cortar props e tufos distantes sem mexer no primeiro
+/// plano.
+fn props_janela(
+    props: &[PropInst],
+    centro: [f32; 3],
+    perto: f32,
+    longe: f32,
+    passo: usize,
+) -> Vec<PropInst> {
+    let passo = passo.max(1);
+    let (r0, r1) = (perto * perto, longe * longe);
     props
         .iter()
-        .copied()
-        .filter(|q| {
+        .enumerate()
+        .filter_map(|(k, q)| {
             let dx = q.pos[0] - centro[0];
             let dz = q.pos[2] - centro[2];
-            dx * dx + dz * dz <= raio * raio
+            let d2 = dx * dx + dz * dz;
+            if d2 <= r0 || (d2 <= r1 && k % passo == 0) {
+                Some(*q)
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -778,12 +850,12 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         (
             "3d-ishtar-andando",
             cam_andando,
-            props_perto(&prep.props, cam_andando.eye, 1500.0),
+            props_janela(&prep.props, cam_andando.eye, 600.0, 1500.0, 2),
         ),
         (
             "3d-ishtar-arvores",
             cam_arvores,
-            props_perto(&prep.props, centro_moita, 900.0),
+            props_janela(&prep.props, centro_moita, 400.0, 900.0, 2),
         ),
     ];
 
@@ -800,7 +872,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     std::env::set_var("ENKI_SKY", &prep.ceu_png);
     let mut r = init_gpu(wgpu::TextureFormat::Rgba8UnormSrgb, None)?;
     r.set_world(prep.mundo_ishtar.clone(), op.mesh, view);
-    let agua = AguaIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep);
+    let agua = AguaIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep, op.mesh);
 
     let mut caminhos = Vec::new();
     for (nome, cam, props_quadro) in &cameras {
@@ -914,7 +986,7 @@ impl Jogo {
     fn refresh_props(&mut self) {
         let lista = if self.walking {
             self.props_centro = Some((self.cam.eye[0], self.cam.eye[2]));
-            props_perto(&self.props, self.cam.eye, 2500.0)
+            props_janela(&self.props, self.cam.eye, 700.0, 2500.0, 3)
         } else {
             self.props_centro = None;
             props_amostra(&self.props, 24)
@@ -1084,7 +1156,7 @@ impl ApplicationHandler for Jogo {
             },
             sol: self.sol,
         };
-        self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua));
+        self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua, self.mesh));
         self.gpu = Some(renderer);
         self.refresh_props();
         let renderer = self.gpu.take().unwrap();

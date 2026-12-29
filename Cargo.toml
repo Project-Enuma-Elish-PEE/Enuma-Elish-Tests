@@ -27,5 +27,10 @@ wgpu = "31"
 winit = "0.30"
 pollster = "0.4"
 
+# usa o clone local da Ishtar ao lado quando presente (run.sh clona do
+# mesmo endereco se faltar), para o EET enxergar as otimizacoes dela
+[patch."https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor"]
+ishtar = { path = "../Ishtar-Open-Shaders-Processor" }
+
 [profile.release]
 opt-level = 3

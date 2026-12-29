@@ -312,6 +312,41 @@ por canal. Na fixture do smoke, 58773 celulas, precisao 0,952,
 revocacao 1,000, acuracia 0,974 e IoU 0,952. O quadro offscreen
 rodou com SwiftShader como Vulkan de software nesta maquina.
 
+Otimizacao de desempenho do EET e da Ishtar, 2026-12-28:
+
+- `src/render3d.rs`: o ceu do 3D caiu de 1024x512 para 512x256 (a
+  Ishtar ja calcula em meia resolucao acima disso) e o PNG temporario
+  e reaproveitado por seed/hora/genero, sem regravar quando ja existe.
+  `AguaIshtar` usa LOD por stride respeitando `--mesh` (um vertice a
+  cada `stride` celulas, ultimo indice sempre incluido): no mundo
+  1500 com `--mesh 1024` a malha caiu de 248.233 vertices/480.416
+  triangulos para 62.315 vertices/110.676 triangulos (estrato 2,
+  grade amostrada 751 de 1500). Props ganharam janela com LOD
+  (`props_janela`): tudo ate perto, uma em cada `passo` na coroa ate
+  longe; no `shot3d` 600/1500/2 andando e 400/900/2 na moita; no
+  `jogar3d` andando 700/2500/3.
+- `src/lib.rs`: `textura_terreno_ishtar` em mundo acima de 1024
+  celulas por lado gera a iluminacao/agua na grade amostrada de 1024
+  (campos do preview) em vez de `n x n`; o render 3D reamostra
+  bilinear para a cor do mundo. `src/main.rs`: `render` e
+  `preview-server` em mundo acima de 1024 usam sempre o caminho
+  amostrado, com lado limitado a 1024, nunca a grade cheia.
+- Ishtar local: `Cargo.toml` usa `[patch]` para o clone ao lado
+  `../Ishtar-Open-Shaders-Processor` e o `run.sh` clona a Ishtar para
+  la se faltar, do mesmo jeito que ja fazia com o Enki. As
+  otimizacoes do Fortran dela estao descritas no README da Ishtar;
+  `Cargo.lock` agora aponta a Ishtar local.
+- Medido no mundo real 1500x1500
+  (`world_s7_n1500_d281250_r100_40e97a70.bin`, 1.080.062 props,
+  355.073 arvores): `shot3d` inteiro em 2,04 s (antes 8,6 s no mundo
+  768 com o mesmo caminho), visao geral 699,9 ms, andando 279,5 ms
+  com 8.227 props/447.444 tufos na janela 600/1500/2, moita 124,1 ms
+  com 2.603 props/146.556 tufos. O `render` composto com `--lado
+  1500` agora gera 1024x1024 em 1.004,6 ms de camada (171 ms de
+  geracao da textura + carregar/scatter) em vez de 1500x1500.
+- Smoke segue com 34 checagens em 686,4 ms, tudo passou; a fixture
+  384 do `shot3d` fecha em 483,0 ms.
+
 Streaming de mundo grande, medido em 2026-12-28 com fixture
 sintetica declarada no formato real, grade 8100x8100, 12 km por
 12 km, arquivo de 1.574.640.036 bytes, 1501,7 MiB, o padrao de

@@ -2924,6 +2924,20 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 "cidade global convertida para janela local com origem deslocada, grupo fora da janela cortado sem flutuar: {linhas_regiao:?}"
             ),
         )?;
+        // Fundo do mundo inteiro: far unico com o teto do
+        // Renderer dela, amostra so do mundo inteiro e vertice
+        // global convertido pela origem da regiao. Sem isso o
+        // placeholder cobria o terreno detalhado numa foto e
+        // faltava terreno na outra.
+        conferir(
+            (crate::render3d::far_efetivo(14400.0, 12000.0, 2275.0) - 18500.0).abs() < 0.01
+                && (crate::render3d::far_efetivo(9000.0, 12000.0, 2275.0) - 11750.0).abs() < 0.01
+                && crate::render3d::fundo_amostra_valida(12000.0, 12000.0, 2275.0)
+                && !crate::render3d::fundo_amostra_valida(12000.0, 2275.0, 2275.0)
+                && crate::render3d::fundo_vertice_local(10087.0, 8950.0) == 1137.0
+                && crate::render3d::fundo_vertice_local(0.0, 8950.0) == -8950.0,
+            "fundo mundo inteiro: far unico 18500 com vista 14400 e 11750 com vista 9000, amostra local rejeitada, vertice global 10087 vira local 1137 com origem 8950".to_string(),
+        )?;
         // A chave chega do Marduk como texto hex de 16 digitos e
         // manifesto antigo pode trazer numero decimal: os dois
         // formatos leem o mesmo u64 acima do i64, sem float.

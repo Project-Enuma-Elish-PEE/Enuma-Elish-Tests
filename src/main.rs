@@ -622,7 +622,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 };
                 // Minimapa enxerga o mundo inteiro amostrado,
                 // mesmo com o 3D sobre uma regiao so.
-                if comando == "jogar3d" {
+                {
                     let amostra = stream.ler_amostra(512)?;
                     op3d.minimapa_mundo =
                         Some(std::sync::Arc::new(eet::mundo_enki(&amostra)));

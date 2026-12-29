@@ -1376,3 +1376,23 @@ quadra, rua, praca e estruturas, porta humana de 2,4 m para olho a
 1,75 m. Material rua do Marduk mapeia para terra da Ishtar. Passe da
 cidade com albedo limitado, luz difusa contida e ombro de exposicao:
 rua, praca e cais leem terra e pedra, sem branco estourado.
+
+## Fundo sob o detalhe 0.17.5
+
+Fotos de Mateus em 2026-12-29: numa, terreno detalhado devia
+estar sobre o placeholder em grade; na outra, faltava terreno
+onde devia ter. Causa: Renderer da Haruna limita o far a vista
+vezes 1,25 mais 500, mas passes do EET usavam far maior, com
+profundidade incomparavel entre detalhe e fundo amostrado.
+Fundo tambem podia nascer deslocado se a amostra nao fosse o
+mundo inteiro, como no shot3d em streaming sem amostra.
+
+Correcao: far unico calculado com o mesmo teto para terreno,
+fundo, arvores, cidade e agua. Fundo so nasce de amostra do
+mundo inteiro, vertice global convertido pela origem da regiao,
+fora da mascara vira mar no nivel dela e vies positivo de
+profundidade mantem fundo atras do detalhe. Shot3d em streaming
+carrega amostra do mundo inteiro e desenha fundo na mesma ordem
+do jogar3d. Smoke com 98 checagens passou, nova de far, amostra
+e origem. Quadro visual nao verificado nesta VM sem GPU, shot3d
+parou em sem adapter: prova e foto de Mateus no mesmo lugar.

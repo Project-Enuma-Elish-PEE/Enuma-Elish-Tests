@@ -69,6 +69,27 @@ pub fn densidade_nevoa_vista(vista_m: f32, mundo_m: f32) -> f32 {
     1.6 / vista.max(1.0)
 }
 pub const COR_NEVOA: [f32; 3] = [0.58, 0.65, 0.74];
+/// Far unico da cena. O Renderer da Haruna limita o far pedido
+/// a vista vezes 1,25 mais 500 dentro de render_rect. Passes
+/// do EET com far maior geravam profundidade incomparavel:
+/// fundo amostrado podia cobrir terreno detalhado ou sumir
+/// atras dele, placeholder visivel nas fotos de Mateus em
+/// 2026-12-29. Todos os passes usam este mesmo far.
+pub fn far_efetivo(vista_m: f32, mundo_total_m: f32, regiao_m: f32) -> f32 {
+    let pedido = mundo_total_m.max(regiao_m) * 1.8;
+    let vista = if vista_m > 0.0 { vista_m } else { regiao_m * 1.5 };
+    pedido.min(vista * 1.25 + 500.0)
+}
+/// Amostra do fundo so vale se for o mundo inteiro. Sem ela,
+/// minimapa_mundo cai para a regiao local e subtrair a origem
+/// deslocava o fundo inteiro para fora do terreno.
+pub fn fundo_amostra_valida(mundo_total_m: f32, amostra_m: f32, regiao_m: f32) -> bool {
+    mundo_total_m > regiao_m + 1.0 && (amostra_m - mundo_total_m).abs() <= 1.0
+}
+/// Vertice global da amostra na cena local da regiao.
+pub fn fundo_vertice_local(global_m: f32, origem_m: f32) -> f32 {
+    global_m - origem_m
+}
 /// Tamanhos minimos que o WGSL exige mesmo quando a lista vem
 /// vazia. Array runtime em storage precisa caber um elemento:
 /// instancia de arvore tem quatro vec4 e matriz de tufo e uma
@@ -1920,20 +1941,27 @@ struct VOut { @builtin(position) clip: vec4<f32>, @location(0) wp: vec3<f32>, @l
 
 impl FundoMundo {
     pub fn novo(r: &Renderer, format: wgpu::TextureFormat, prep: &Preparado) -> Option<FundoMundo> {
-        if prep.mundo_total_m <= prep.mundo_ishtar.world + 1.0 {
+        let w = &prep.minimapa_mundo;
+        if !fundo_amostra_valida(prep.mundo_total_m, w.world, prep.mundo_ishtar.world) {
             return None;
         }
-        let w = &prep.minimapa_mundo;
         let n = w.n;
         let cs = w.world / (n - 1).max(1) as f32;
         let mut verts: Vec<f32> = Vec::with_capacity(n * n * 6);
         for j in 0..n {
             for i in 0..n {
                 let k = j * n + i;
-                let x = i as f32 * cs - prep.origem_m[0];
-                let z = j as f32 * cs - prep.origem_m[1];
-                let y = w.height[k].max(w.water[k]) - 3.0;
-                let cor = if w.height[k] < w.sea {
+                let x = fundo_vertice_local(i as f32 * cs, prep.origem_m[0]);
+                let z = fundo_vertice_local(j as f32 * cs, prep.origem_m[1]);
+                // Fora da mascara do mundo nao nasce terra
+                // quadrada de placeholder: fundo vira mar no
+                // nivel dela, sob o recorte do terreno detalhado.
+                let y = if w.mask[k] == 0 {
+                    w.sea - 3.0
+                } else {
+                    w.height[k].max(w.water[k]) - 3.0
+                };
+                let cor = if w.mask[k] == 0 || w.height[k] < w.sea {
                     [0.14, 0.45, 0.78]
                 } else {
                     [w.color[k][0] as f32 / 255.0, w.color[k][1] as f32 / 255.0, w.color[k][2] as f32 / 255.0]
@@ -2030,9 +2058,17 @@ impl FundoMundo {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: Default::default(),
-                bias: Default::default(),
+                // Fundo sempre atras do detalhe: vies positivo
+                // empurra a profundidade dele para longe, entao
+                // terreno detalhado cobre o placeholder e fundo
+                // so aparece onde nao ha chunk detalhado.
+                bias: wgpu::DepthBiasState {
+                    constant: 8,
+                    slope_scale: 8.0,
+                    clamp: 0.0,
+                },
             }),
             multisample: Default::default(),
             multiview_mask: None,
@@ -3715,7 +3751,7 @@ fn quadro(
     goticulas: bool,
     densidade_nevoa: f32,
 ) -> Result<(Vec<u8>, usize, usize), String> {
-    quadro_ceu(r, cam, largura, altura, far, agua, None, None, None, tempo, goticulas, densidade_nevoa)
+    quadro_ceu(r, cam, largura, altura, far, agua, None, None, None, None, tempo, goticulas, densidade_nevoa)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3729,6 +3765,7 @@ fn quadro_ceu(
     ceu: Option<&mut CeuIshtar>,
     arvores: Option<&ArvoresIshtar>,
     cidade: Option<&CidadeMarduk>,
+    fundo: Option<&FundoMundo>,
     tempo: f32,
     goticulas: bool,
     densidade_nevoa: f32,
@@ -3754,6 +3791,9 @@ fn quadro_ceu(
     let aspect = largura as f32 / altura as f32;
     r.prefetch(cam, aspect, far);
     r.render(&tview, &dview, cam, aspect, far);
+    if let Some(fundo) = fundo {
+        fundo.desenhar(r, &tview, &dview, cam, aspect, far, densidade_nevoa);
+    }
     if let Some(arvores) = arvores {
         arvores.desenhar(r, &tview, &dview, cam, aspect, far, tempo, densidade_nevoa);
     }
@@ -3925,8 +3965,14 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     let inicio = Instant::now();
     std::fs::create_dir_all(&op.saida).map_err(|e| e.to_string())?;
     let (largura, altura) = (960u32, 540u32);
-    let far = prep.mundo_ishtar.world * 1.8;
-    let view = if op.view > 0.0 { op.view } else { 0.0 };
+    let view = if op.view > 0.0 {
+        op.view
+    } else if prep.mundo_total_m > prep.mundo_ishtar.world + 1.0 {
+        prep.mundo_total_m * 1.2
+    } else {
+        0.0
+    };
+    let far = far_efetivo(view, prep.mundo_total_m, prep.mundo_ishtar.world);
     let densidade_nevoa = densidade_nevoa_vista(view, prep.mundo_ishtar.world);
 
     let (cam_arvores, na_moita, centro_moita) = camera_arvores(&servidor);
@@ -3969,6 +4015,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     let mut ceu_pass = CeuIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep.ceu_textura);
     let mut arvores_pass = ArvoresIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep);
     let cidade_pass = CidadeMarduk::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep);
+    let fundo_pass = FundoMundo::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep);
 
     let mut caminhos = Vec::new();
     for (nome, cam, props_quadro) in &cameras {
@@ -3979,7 +4026,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
             nome, arvores_pass.arvores_janela, arvores_pass.troncos, arvores_pass.copas, t_arv
         );
         let t = Instant::now();
-        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, cam, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), op.tempo_animacao, op.goticulas, densidade_nevoa)?;
+        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, cam, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), fundo_pass.as_ref(), op.tempo_animacao, op.goticulas, densidade_nevoa)?;
         let caminho = op.saida.join(format!("{nome}.png"));
         if *nome == "3d-ishtar-visao-geral" {
             println!(
@@ -4041,7 +4088,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         r.set_props(&props_sem_arvores(&props_cidade));
         arvores_pass.definir_janela(&r, &props_cidade, cam_cidade.eye);
         let t = Instant::now();
-        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, &cam_cidade, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), Some(cidade), op.tempo_animacao, op.goticulas, densidade_nevoa)?;
+        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, &cam_cidade, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), Some(cidade), fundo_pass.as_ref(), op.tempo_animacao, op.goticulas, densidade_nevoa)?;
         let caminho = op.saida.join("3d-marduk-cidade.png");
         gravar_png(rgba, largura, altura, &caminho)?;
         println!(
@@ -4060,7 +4107,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         r.set_props(&props_sem_arvores(&cameras[1].2));
         arvores_pass.definir_janela(&r, &cameras[1].2, cam_cima.eye);
         let t = Instant::now();
-        let (rgba, _, _) = quadro_ceu(&mut r, &cam_cima, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), op.tempo_animacao, op.goticulas, densidade_nevoa)?;
+        let (rgba, _, _) = quadro_ceu(&mut r, &cam_cima, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), fundo_pass.as_ref(), op.tempo_animacao, op.goticulas, densidade_nevoa)?;
         let caminho = op.saida.join("3d-ishtar-olhando-cima.png");
         gravar_png(rgba, largura, altura, &caminho)?;
         println!(
@@ -4969,14 +5016,13 @@ impl ApplicationHandler for Jogo {
                     }
                     let view = frame.texture.create_view(&Default::default());
                     let aspect = cfg.width as f32 / cfg.height as f32;
-                    let far = self.mundo_total_m.max(self.world_size) * 1.8;
+                    let vista_atual = if self.walking { self.walk_view } else { self.fly_view };
+                    let far = far_efetivo(vista_atual, self.mundo_total_m, self.world_size);
                     g.render(&view, depth, &self.cam, aspect, far);
                     if let Some(fundo) = self.fundo_gpu.as_ref() {
-                        let vista_fundo = if self.walking { self.walk_view } else { self.fly_view };
                         fundo.desenhar(g, &view, depth, &self.cam, aspect, far,
-                                       densidade_nevoa_vista(vista_fundo, self.world_size));
+                                       densidade_nevoa_vista(vista_atual, self.world_size));
                     }
-                    let vista_atual = if self.walking { self.walk_view } else { self.fly_view };
                     let densidade_nevoa =
                         densidade_nevoa_vista(vista_atual, self.world_size);
                     if let Some(arvores) = self.arvores_gpu.as_ref() {

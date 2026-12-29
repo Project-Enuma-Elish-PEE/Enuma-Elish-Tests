@@ -2,11 +2,21 @@
 //!
 //! O Marduk gera a cidade fora daqui e entrega OBJ, MTL, binario e
 //! manifesto na pasta `saida/`. O EET so le e mostra: leitor OBJ e
-//! MTL validado, manifesto conferido contra a malha, transposicao
-//! para o centro do mundo do Enki, preparo de vertices agrupados
+//! MTL validado, manifesto conferido contra a malha, preparo de
+//! vertices agrupados
 //! por material e escolha de LOD por distancia. Nenhuma geometria
 //! nova nasce aqui e o Enki nao e tocado: a cidade entra no 3D em
 //! passe proprio do EET, igual a agua e as arvores da Ishtar.
+//!
+//! Dois modos de coordenada, declarados no manifesto. Cidade
+//! generica, sem `--bin` no gerador, vem em coordenadas locais
+//! com centro perto da origem e o EET transpoe para o spawn.
+//! Cidade gerada com `--bin` para um mundo especifico vem em
+//! coordenadas do mundo Enki, x e z em metros de 0 ate o lado do
+//! mundo e y absoluto, ja assentada no terreno real: o manifesto
+//! declara `coordenadas` igual a `mundo_enki`, centro, cota base
+//! e a identidade do mundo, e o EET entra com deslocamento zero,
+//! conferindo centro e identidade contra o mundo carregado.
 //!
 //! Material do MTL vira textura procedural existente da Ishtar por
 //! nome, com a cor Kd do MTL como tinta: parede e pedra, tijolo e
@@ -90,8 +100,9 @@ pub struct TrianguloCidade {
     pub material: usize,
 }
 
-/// Malha de cidade lida e validada, coordenadas locais do Marduk
-/// em metros, centro perto da origem.
+/// Malha de cidade lida e validada, em metros. Coordenadas
+/// locais do Marduk, centro perto da origem, ou coordenadas do
+/// mundo Enki quando o manifesto declara `mundo_enki`.
 #[derive(Clone, Debug)]
 pub struct Cidade {
     pub origem: PathBuf,
@@ -200,6 +211,25 @@ pub struct Manifesto {
     pub maior_transposicao_m2: Option<f64>,
     pub conectados: Option<i64>,
     pub total_conectividade: Option<i64>,
+    /// `mundo_enki` quando a cidade foi gerada com `--bin` para
+    /// um mundo especifico e ja vem nas coordenadas dele, x e z
+    /// em metros de 0 ate o lado do mundo e y absoluto. `local`
+    /// ou ausente e a cidade generica de sempre.
+    pub coordenadas: Option<String>,
+    /// Centro da cidade no mundo, metros, modo `mundo_enki`.
+    pub centro_mundo_x: Option<f64>,
+    pub centro_mundo_z: Option<f64>,
+    /// Cota base da cidade, y absoluto em metros.
+    pub cota_base_m: Option<f64>,
+    /// Arquivo do mundo para o qual a cidade foi gerada.
+    pub mundo_arquivo: Option<String>,
+    /// Chave u64 do cabecalho do `.bin` daquele mundo, lida
+    /// exata do texto, sem passar por float.
+    pub mundo_chave: Option<u64>,
+    /// Grade e lado daquele mundo, e o nivel do mar dele.
+    pub mundo_grade: Option<i64>,
+    pub mundo_m: Option<f64>,
+    pub mar_m: Option<f64>,
 }
 
 fn numero_manifesto(texto: &str, chave: &str) -> Option<f64> {
@@ -209,6 +239,55 @@ fn numero_manifesto(texto: &str, chave: &str) -> Option<f64> {
     let fim = resto
         .find(|c: char| !(c.is_ascii_digit() || c == '-' || c == '.' || c == 'e' || c == 'E' || c == '+'))
         .unwrap_or(resto.len());
+    resto[..fim].parse().ok()
+}
+
+/// Valor texto de uma chave do manifesto, com escapes simples
+/// do JSON, para `coordenadas` e `mundo_arquivo`. Chave ausente
+/// ou valor que nao e texto vira None.
+fn texto_manifesto(texto: &str, chave: &str) -> Option<String> {
+    let padrao = format!("\"{chave}\"");
+    let inicio = texto.find(&padrao)? + padrao.len();
+    let resto = texto[inicio..].trim_start().strip_prefix(':')?.trim_start();
+    let mut chars = resto.strip_prefix('"')?.chars();
+    let mut saida = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(saida),
+            '\\' => match chars.next()? {
+                '"' => saida.push('"'),
+                '\\' => saida.push('\\'),
+                '/' => saida.push('/'),
+                'n' => saida.push('\n'),
+                'r' => saida.push('\r'),
+                't' => saida.push('\t'),
+                'b' => saida.push('\u{0008}'),
+                'f' => saida.push('\u{000c}'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let codigo = u32::from_str_radix(&hex, 16).ok()?;
+                    saida.push(char::from_u32(codigo)?);
+                }
+                outro => saida.push(outro),
+            },
+            c => saida.push(c),
+        }
+    }
+}
+
+/// Inteiro sem sinal exato de uma chave do manifesto, para a
+/// chave u64 do mundo: float perderia os digitos finais e a
+/// conferencia contra o mundo carregado viraria aproximacao.
+fn u64_manifesto(texto: &str, chave: &str) -> Option<u64> {
+    let padrao = format!("\"{chave}\"");
+    let inicio = texto.find(&padrao)? + padrao.len();
+    let resto = texto[inicio..].trim_start().strip_prefix(':')?.trim_start();
+    let fim = resto
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(resto.len());
+    if fim == 0 {
+        return None;
+    }
     resto[..fim].parse().ok()
 }
 
@@ -226,6 +305,15 @@ pub fn ler_manifesto(caminho: &Path) -> Result<Manifesto, String> {
         maior_transposicao_m2: numero_manifesto(&texto, "maior_transposicao_m2"),
         conectados: inteiro("conectados"),
         total_conectividade: inteiro("total_conectividade"),
+        coordenadas: texto_manifesto(&texto, "coordenadas"),
+        centro_mundo_x: numero_manifesto(&texto, "centro_mundo_x"),
+        centro_mundo_z: numero_manifesto(&texto, "centro_mundo_z"),
+        cota_base_m: numero_manifesto(&texto, "cota_base_m"),
+        mundo_arquivo: texto_manifesto(&texto, "mundo_arquivo"),
+        mundo_chave: u64_manifesto(&texto, "mundo_chave"),
+        mundo_grade: inteiro("mundo_grade"),
+        mundo_m: numero_manifesto(&texto, "mundo_m"),
+        mar_m: numero_manifesto(&texto, "mar_m"),
     })
 }
 
@@ -242,6 +330,45 @@ pub struct PacoteCidade {
 }
 
 impl PacoteCidade {
+    /// Cidade gerada com `--bin` para um mundo especifico, ja
+    /// nas coordenadas dele e assentada no terreno real. So o
+    /// manifesto declara isso; sem manifesto ou com `local`, a
+    /// cidade e generica e vai para o spawn, como antes.
+    pub fn coordenadas_mundo_enki(&self) -> bool {
+        self.manifesto
+            .as_ref()
+            .and_then(|m| m.coordenadas.as_deref())
+            == Some("mundo_enki")
+    }
+
+    /// Coordenadas declaradas no manifesto, quando declara.
+    pub fn coordenadas_declaradas(&self) -> Option<&str> {
+        self.manifesto
+            .as_ref()
+            .and_then(|m| m.coordenadas.as_deref())
+    }
+
+    /// Centro da cidade no mundo, metros: o do manifesto no
+    /// modo `mundo_enki`, ou o centro da malha quando o
+    /// manifesto nao traz centro.
+    pub fn centro_mundo_xz(&self) -> [f64; 2] {
+        let m = self.manifesto.as_ref();
+        let c = self.lod0.centro_local();
+        [
+            m.and_then(|m| m.centro_mundo_x).unwrap_or(c[0] as f64),
+            m.and_then(|m| m.centro_mundo_z).unwrap_or(c[2] as f64),
+        ]
+    }
+
+    /// Cota base da cidade, y absoluto: a do manifesto, ou o
+    /// y minimo da malha quando o manifesto nao traz cota.
+    pub fn cota_base_m(&self) -> f64 {
+        self.manifesto
+            .as_ref()
+            .and_then(|m| m.cota_base_m)
+            .unwrap_or(self.lod0.min[1] as f64)
+    }
+
     /// LOD pela distancia da camera ao centro transposto:
     /// perto LOD0, longe LOD1 quando existe.
     pub fn lod_para_distancia(&self, distancia_m: f32) -> usize {
@@ -567,6 +694,19 @@ fn conferir_manifesto(pacote: &PacoteCidade) -> Vec<String> {
             m.semente
         ));
     }
+    match m.coordenadas.as_deref() {
+        Some("mundo_enki") => linhas.push(format!(
+            "manifesto coordenadas mundo_enki: centro ({:?}, {:?}), cota base {:?} m, gerada para arquivo {:?}, chave {:?}, grade {:?}, mundo {:?} m, mar {:?} m",
+            m.centro_mundo_x, m.centro_mundo_z, m.cota_base_m,
+            m.mundo_arquivo, m.mundo_chave, m.mundo_grade, m.mundo_m, m.mar_m
+        )),
+        Some("local") | None => linhas.push(
+            "manifesto coordenadas locais: cidade generica, transposta para o spawn".to_string(),
+        ),
+        Some(outra) => linhas.push(format!(
+            "manifesto coordenadas desconhecidas {outra:?}: tratada como local generica"
+        )),
+    }
     if let Some(t) = m.maior_transposicao_m2 {
         linhas.push(format!(
             "manifesto maior transposicao {t} m2, conectados {:?} de {:?}",
@@ -655,6 +795,45 @@ pub fn fixture_cidade(pasta: &Path) -> Result<PacoteCidade, String> {
     std::fs::write(
         pasta.join("manifesto.json"),
         "{\"semente\":7,\"objetos\":2,\"casas\":1,\"vertices\":7,\"triangulos\":4,\"triangulos_lod1\":1,\"maior_transposicao_m2\":0,\"conectados\":2,\"total_conectividade\":2}",
+    )
+    .map_err(|e| e.to_string())?;
+    carregar_pacote(pasta)
+}
+
+/// Cidade sintetica em coordenadas do mundo Enki, para o smoke
+/// provar deteccao e deslocamento zero sem depender do gerador:
+/// centro (4321, 7654), cota base 87,5 m, malha de 20x8x20 m ao
+/// redor do centro, manifesto completo do contrato `--bin`,
+/// chave u64 acima do i64 para provar a leitura exata. Nao e
+/// saida do Marduk, so fixture declarada.
+pub fn fixture_cidade_mundo(pasta: &Path) -> Result<PacoteCidade, String> {
+    std::fs::create_dir_all(pasta).map_err(|e| e.to_string())?;
+    std::fs::write(
+        pasta.join("cidade.mtl"),
+        "newmtl parede\nKd 0.9 0.7 0.5\nnewmtl telhado\nKd 0.6 0.3 0.2\n",
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        pasta.join("cidade.obj"),
+        "mtllib cidade.mtl\n\
+         v 4311 87.5 7644\nv 4331 87.5 7644\nv 4331 87.5 7664\nv 4311 87.5 7664\n\
+         v 4316 87.5 7649\nv 4326 87.5 7649\nv 4321 95.5 7654\n\
+         vn 0 1 0\n\
+         usemtl parede\nf 1//1 2//1 3//1 4//1\n\
+         usemtl telhado\nf 5 6 7\n",
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        pasta.join("cidade-lod1.obj"),
+        "mtllib cidade.mtl\nv 4311 87.5 7644\nv 4331 87.5 7644\nv 4321 95.5 7654\nvn 0 1 0\nusemtl parede\nf 1//1 2//1 3//1\n",
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        pasta.join("manifesto.json"),
+        "{\"semente\":7,\"objetos\":2,\"casas\":1,\"vertices\":7,\"triangulos\":3,\"triangulos_lod1\":1,\
+         \"coordenadas\":\"mundo_enki\",\"centro_mundo_x\":4321,\"centro_mundo_z\":7654,\"cota_base_m\":87.5,\
+         \"mundo_arquivo\":\"mundo-fixture.bin\",\"mundo_chave\":12345678901234567890,\
+         \"mundo_grade\":8100,\"mundo_m\":12000,\"mar_m\":0}",
     )
     .map_err(|e| e.to_string())?;
     carregar_pacote(pasta)

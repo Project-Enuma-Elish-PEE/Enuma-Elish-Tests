@@ -124,8 +124,11 @@ janela do EET e so um recorte de custo baixo em cima dele.
 - `src/marduk.rs`: leitor OBJ e MTL validado da cidade do Marduk
   Open Structures Generator, manifesto conferido contra a malha,
   material do MTL mapeado por nome para textura procedural da
-  Ishtar, transposicao e preparo de vertices por material. O
-  passe e `src/cidade_marduk.wgsl`.
+  Ishtar e preparo de vertices por material. Cidade generica
+  local transpoe para o spawn; cidade gerada com `--bin` para
+  um mundo especifico ja vem nas coordenadas dele e entra
+  assentada, deslocamento zero. O passe e
+  `src/cidade_marduk.wgsl`.
 - `src/streaming.rs`: mundo grande sem OOM. Abertura so pelo
   cabecalho de 36 bytes, regiao por leitura posicionada linha a
   linha, textura da Ishtar por chunk, scatter real dela por area
@@ -1126,3 +1129,45 @@ Smoke com 83 checagens passou, incluindo densidade, cor e
 uniform nos quatro passes. Quadro visual nao verificado
 aqui, sem GPU nesta VM: prova e a foto de Mateus no mesmo
 lugar.
+
+## Cidade gerada para o mundo 0.16.4
+
+Relato de Mateus em 2026-12-29: a cidade tinha que ser gerada
+para o `enki.bin` selecionado, nao uma cidade generica jogada
+sobre qualquer mundo. Contrato com o Marduk: gerada com
+`--bin`, a cidade sai em coordenadas do mundo Enki, x e z em
+metros de 0 ate o lado do mundo e y absoluto, assentada no
+terreno real daquele mundo. O `manifesto.json` declara
+`coordenadas` igual a `mundo_enki`, `centro_mundo_x`,
+`centro_mundo_z`, `cota_base_m`, `mundo_arquivo`,
+`mundo_chave`, `mundo_grade`, `mundo_m` e `mar_m`. Sem
+`--bin`, coordenadas locais como antes.
+
+No EET, `src/marduk.rs` le os campos novos, a chave u64 exata
+do texto sem passar por float, e o pacote expoe se esta em
+coordenadas do mundo. Em `src/render3d.rs`, cidade
+`mundo_enki` entra com deslocamento zero, log com centro e
+cota, e conferencia de centro dentro do mundo carregado e de
+chave, grade, lado e mar compativeis com o mundo atual.
+Cidade gerada para outro mundo nao e recusada em silencio nem
+fingida assentada: aviso forte no log nomeando cada
+divergencia, ela entra nas coordenadas gravadas e o conserto
+declarado e gerar de novo com o `--bin` deste mundo. Campo
+ausente do manifesto tambem avisa forte, conferencia
+incompleta. Cidade generica local segue intacta: centro no
+spawn dela, chao dele menos meio metro.
+
+Na interface Java, a nota da secao Cidade do Marduk diz os
+dois modos, cidade gerada para este mundo entra assentada e
+generica vai para o spawn, sem mudar a persistencia do
+caminho em `eet.properties`.
+
+Smoke com 88 checagens passou, 5 novas sobre fixture
+sintetica declarada em coordenadas `mundo_enki`, centro
+(4321, 7654) e cota 87,5 m: deteccao e campos do manifesto
+com chave acima do i64 lida exata, deslocamento zero com a
+malha ficando nas coordenadas gravadas, aviso forte de outro
+mundo e caminho local intacto. Quadro 3D visual nao
+verificado aqui, sem GPU nesta VM: prova e a foto de Mateus
+com cidade gerada pelo `--bin` do mundo aberto, assentada no
+terreno, e a generica no spawn.

@@ -2817,6 +2817,121 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             crate::marduk::ler_obj(&quebrado).is_err(),
             "erro limpo em OBJ da cidade com indice fora da faixa".to_string(),
         )?;
+        conferir(
+            !pacote.coordenadas_mundo_enki(),
+            "cidade generica sem coordenadas no manifesto nao e mundo_enki, vai para o spawn".to_string(),
+        )?;
+    }
+
+    // Cidade gerada com --bin para um mundo especifico: fixture
+    // sintetica declarada em coordenadas mundo_enki, centro
+    // (4321, 7654) e cota 87,5 m. Deteccao pelo manifesto,
+    // deslocamento zero no assentamento do render, conferencia
+    // de centro e identidade contra o mundo carregado, aviso
+    // forte quando o mundo e outro e caminho local intacto.
+    {
+        let pasta = std::env::temp_dir().join("eet-marduk-fixture-mundo");
+        let pacote = crate::marduk::fixture_cidade_mundo(&pasta)?;
+        let m = pacote.manifesto.as_ref().expect("manifesto da fixture");
+        conferir(
+            pacote.coordenadas_mundo_enki()
+                && pacote.centro_mundo_xz() == [4321.0, 7654.0]
+                && (pacote.cota_base_m() - 87.5).abs() < 0.001
+                && m.mundo_arquivo.as_deref() == Some("mundo-fixture.bin")
+                && m.mundo_chave == Some(12345678901234567890)
+                && m.mundo_grade == Some(8100)
+                && m.mundo_m == Some(12000.0)
+                && m.mar_m == Some(0.0)
+                && pacote.conferencia.iter().all(|l| !l.contains("DIVERGE")),
+            format!(
+                "deteccao cidade mundo_enki: centro {:?}, cota {:.1} m, arquivo {:?}, chave {:?} exata, grade {:?}, mundo {:?} m, mar {:?} m",
+                pacote.centro_mundo_xz(),
+                pacote.cota_base_m(),
+                m.mundo_arquivo,
+                m.mundo_chave,
+                m.mundo_grade,
+                m.mundo_m,
+                m.mar_m
+            ),
+        )?;
+        let (deslocamento, linhas) = crate::render3d::assentamento_cidade(
+            &pacote,
+            12345678901234567890,
+            8100,
+            12000.0,
+            0.0,
+            [6000.0, 6000.0],
+            35.0,
+        );
+        let (vertices_gpu, _, _) = pacote.lod0.preparo_gpu(deslocamento);
+        let min_x = vertices_gpu
+            .chunks_exact(12)
+            .map(|v| v[0])
+            .fold(f32::INFINITY, f32::min);
+        let min_y = vertices_gpu
+            .chunks_exact(12)
+            .map(|v| v[1])
+            .fold(f32::INFINITY, f32::min);
+        conferir(
+            deslocamento == [0.0; 3]
+                && (min_x - 4311.0).abs() < 0.01
+                && (min_y - 87.5).abs() < 0.01
+                && linhas.iter().any(|l| l.contains("deslocamento zero")
+                    && l.contains("centro (4321, 7654)")
+                    && l.contains("cota base 87.5 m"))
+                && linhas.iter().any(|l| l.contains("assentada no terreno real")
+                    && l.contains("compativeis com o mundo atual"))
+                && !linhas.iter().any(|l| l.contains("AVISO")),
+            format!(
+                "cidade mundo_enki assentada com deslocamento zero, malha fica em x de {min_x:.0} e cota {min_y:.1} m: {linhas:?}"
+            ),
+        )?;
+        let (deslocamento_outro, linhas_outro) = crate::render3d::assentamento_cidade(
+            &pacote,
+            42,
+            384,
+            4000.0,
+            3.0,
+            [2000.0, 2000.0],
+            10.0,
+        );
+        conferir(
+            deslocamento_outro == [0.0; 3]
+                && linhas_outro.iter().any(|l| l.contains("AVISO FORTE")
+                    && l.contains("gerada para outro mundo")
+                    && l.contains("chave do manifesto")
+                    && l.contains("grade do manifesto")
+                    && l.contains("fora do mundo carregado"))
+                && !linhas_outro
+                    .iter()
+                    .any(|l| l.contains("assentada no terreno real")),
+            format!(
+                "cidade mundo_enki de outro mundo avisa forte e nao finge assentamento: {linhas_outro:?}"
+            ),
+        )?;
+        let pasta_local = std::env::temp_dir().join("eet-marduk-fixture");
+        let local = crate::marduk::fixture_cidade(&pasta_local)?;
+        let (deslocamento_local, linhas_local) = crate::render3d::assentamento_cidade(
+            &local,
+            42,
+            384,
+            12000.0,
+            0.0,
+            [5000.0, 5000.0],
+            120.0,
+        );
+        conferir(
+            (deslocamento_local[0] - 5000.0).abs() < 0.01
+                && (deslocamento_local[1] - 119.5).abs() < 0.01
+                && (deslocamento_local[2] - 5000.0).abs() < 0.01
+                && linhas_local
+                    .iter()
+                    .any(|l| l.contains("generica em coordenadas locais")
+                        && l.contains("spawn")),
+            format!(
+                "cidade generica local intacta no spawn, chao menos meio metro, deslocamento {deslocamento_local:?}"
+            ),
+        )?;
     }
 
     linhas.push(format!(

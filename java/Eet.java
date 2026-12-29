@@ -776,10 +776,13 @@ public final class Eet extends JFrame {
         y = row(p, "", nucleosNota, y);
         y = section(p, "Cidade do Marduk", y);
         y = row(p, "Pasta ou OBJ (vazio desliga)", mardukRow(), y);
-        JLabel mardukNota = new JLabel("<html>Cidade sobre o centro do mundo no<br>"
-            + "Jogar 3D, material da Ishtar por nome<br>"
-            + "do MTL, LOD1 longe. Aceita a pasta do<br>"
-            + "gerador, a pasta saida ou o cidade.obj.</html>");
+        JLabel mardukNota = new JLabel("<html>Cidade gerada para este mundo, com<br>"
+            + "--bin no Marduk, entra assentada no<br>"
+            + "terreno real no Jogar 3D. Cidade<br>"
+            + "generica vai para o spawn. Material<br>"
+            + "da Ishtar por nome do MTL, LOD1 longe.<br>"
+            + "Aceita a pasta do gerador, a pasta<br>"
+            + "saida ou o cidade.obj.</html>");
         mardukNota.setForeground(Color.GRAY);
         y = row(p, "", mardukNota, y);
         y = section(p, "Visualização 3D", y);
@@ -870,7 +873,8 @@ public final class Eet extends JFrame {
         limpar.setToolTipText("Desligar a cidade do Marduk no Jogar 3D");
         limpar.addActionListener(e -> marduk.setText(""));
         marduk.setToolTipText("Vazio: sem cidade. Preenchido: o Jogar 3D recebe "
-            + "--marduk com este caminho e a cidade entra sobre o centro do mundo.");
+            + "--marduk com este caminho. Cidade gerada para este mundo entra "
+            + "assentada no terreno real; generica vai para o spawn.");
         JPanel p = new JPanel(new BorderLayout(6, 0));
         p.add(marduk, BorderLayout.CENTER);
         JPanel btns = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));

@@ -203,8 +203,131 @@ pub struct Preparado {
     pub semente: i64,
     /// Cidade do Marduk lida e validada, quando pedida.
     pub cidade: Option<Arc<crate::marduk::PacoteCidade>>,
-    /// Deslocamento da cidade para o centro do mundo.
+    /// Deslocamento da cidade: transposicao para o spawn na
+    /// generica local, zero na gerada para este mundo, que ja
+    /// vem assentada nas coordenadas dele.
     pub cidade_deslocamento: [f32; 3],
+}
+
+/// Assentamento da cidade do Marduk no mundo carregado:
+/// deslocamento somado a cada vertice e linhas prontas para o
+/// console. Cidade gerada com `--bin` para um mundo especifico
+/// declara `coordenadas` igual a `mundo_enki` no manifesto e ja
+/// vem nas coordenadas do mundo, x e z em metros de 0 ate o
+/// lado dele e y absoluto, assentada no terreno real:
+/// deslocamento zero, sem transposicao para o spawn, conferindo
+/// centro dentro do mundo carregado e chave, grade, lado e mar
+/// contra o mundo atual. Divergencia e aviso forte no log, sem
+/// recusar em silencio nem fingir que assentou: a cidade entra
+/// nas coordenadas gravadas e pode ficar fora do lugar, e o
+/// conserto e gerar de novo com o `--bin` deste mundo. Cidade
+/// generica local, sem manifesto ou com `local`, segue como
+/// antes: centro no spawn dela, chao dele menos meio metro.
+pub fn assentamento_cidade(
+    pacote: &crate::marduk::PacoteCidade,
+    mundo_chave: u64,
+    mundo_grade: usize,
+    mundo_m: f32,
+    mar_m: f32,
+    spawn_xz: [f32; 2],
+    chao_spawn: f32,
+) -> ([f32; 3], Vec<String>) {
+    if !pacote.coordenadas_mundo_enki() {
+        let mut linhas = Vec::new();
+        if let Some(outra) = pacote.coordenadas_declaradas() {
+            if outra != "local" {
+                linhas.push(format!(
+                    "AVISO FORTE: cidade Marduk declara coordenadas desconhecidas {outra:?}, tratada como generica local e transposta para o spawn"
+                ));
+            }
+        }
+        let deslocamento = pacote.lod0.transposicao(spawn_xz, chao_spawn);
+        linhas.push(format!(
+            "cidade Marduk generica em coordenadas locais transposta para o spawn dela ({:.0}, {:.0}), chao {chao_spawn:.1} m, deslocamento {deslocamento:?}, LOD1 alem de {:.0} m",
+            spawn_xz[0],
+            spawn_xz[1],
+            crate::marduk::DISTANCIA_LOD1_M
+        ));
+        return (deslocamento, linhas);
+    }
+
+    let m = pacote.manifesto.as_ref().expect("mundo_enki vem do manifesto");
+    let centro = pacote.centro_mundo_xz();
+    let cota = pacote.cota_base_m();
+    let mut linhas = vec![format!(
+        "cidade Marduk em coordenadas do mundo Enki (mundo_enki), gerada para o arquivo {:?}: entra nas coordenadas gravadas, deslocamento zero, centro ({:.0}, {:.0}), cota base {cota:.1} m, LOD1 alem de {:.0} m",
+        m.mundo_arquivo.as_deref().unwrap_or("nao declarado"),
+        centro[0],
+        centro[1],
+        crate::marduk::DISTANCIA_LOD1_M
+    )];
+
+    let mut divergencias: Vec<String> = Vec::new();
+    let mut ausentes: Vec<&str> = Vec::new();
+    match m.mundo_chave {
+        Some(chave) if chave != mundo_chave => divergencias.push(format!(
+            "chave do manifesto {chave} contra chave do mundo carregado {mundo_chave}"
+        )),
+        Some(_) => {}
+        None => ausentes.push("mundo_chave"),
+    }
+    match m.mundo_grade {
+        Some(grade) if grade != mundo_grade as i64 => divergencias.push(format!(
+            "grade do manifesto {grade} contra grade do mundo carregado {mundo_grade}"
+        )),
+        Some(_) => {}
+        None => ausentes.push("mundo_grade"),
+    }
+    match m.mundo_m {
+        Some(lado) if (lado - mundo_m as f64).abs() > 0.5 => divergencias.push(format!(
+            "lado do manifesto {lado:.0} m contra lado do mundo carregado {mundo_m:.0} m"
+        )),
+        Some(_) => {}
+        None => ausentes.push("mundo_m"),
+    }
+    match m.mar_m {
+        Some(mar) if (mar - mar_m as f64).abs() > 0.01 => divergencias.push(format!(
+            "mar do manifesto {mar:.1} m contra mar do mundo carregado {mar_m:.1} m"
+        )),
+        Some(_) => {}
+        None => ausentes.push("mar_m"),
+    }
+    if m.centro_mundo_x.is_none() {
+        ausentes.push("centro_mundo_x");
+    }
+    if m.centro_mundo_z.is_none() {
+        ausentes.push("centro_mundo_z");
+    }
+    if m.cota_base_m.is_none() {
+        ausentes.push("cota_base_m");
+    }
+    let centro_dentro = centro[0] >= 0.0
+        && centro[0] <= mundo_m as f64
+        && centro[1] >= 0.0
+        && centro[1] <= mundo_m as f64;
+    if !centro_dentro {
+        divergencias.push(format!(
+            "centro ({:.0}, {:.0}) fora do mundo carregado de {:.0} m de lado",
+            centro[0], centro[1], mundo_m
+        ));
+    }
+    if divergencias.is_empty() && ausentes.is_empty() {
+        linhas.push(format!(
+            "conferencia da cidade: assentada no terreno real deste mundo, centro dentro do mundo carregado e chave, grade {mundo_grade}, lado {mundo_m:.0} m e mar {mar_m:.1} m compativeis com o mundo atual"
+        ));
+    }
+    if !ausentes.is_empty() {
+        linhas.push(format!(
+            "AVISO FORTE: manifesto mundo_enki sem campos {ausentes:?}, conferencia incompleta contra o mundo carregado; a cidade entra nas coordenadas gravadas, deslocamento zero"
+        ));
+    }
+    if !divergencias.is_empty() {
+        linhas.push(format!(
+            "AVISO FORTE: cidade Marduk gerada para outro mundo, {}: ela entra nas coordenadas gravadas, sem transposicao, e pode ficar fora do lugar ou fora do terreno. Gere de novo com o --bin deste mundo para assentar certo",
+            divergencias.join("; ")
+        ));
+    }
+    ([0.0; 3], linhas)
 }
 
 /// Carrega o mundo, roda o scatter real dela dentro do `Servidor` e
@@ -389,9 +512,11 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         })
         .collect();
 
-    // Cidade do Marduk sobre o mundo dela: leitor validado,
-    // manifesto conferido e transposicao para o spawn dela, chao
-    // dele menos meio metro. O Enki nao muda, a cidade e passe
+    // Cidade do Marduk sobre o mundo dela: leitor validado e
+    // manifesto conferido. Gerada com --bin para este mundo,
+    // entra assentada nas coordenadas dele, deslocamento zero;
+    // generica local transpoe para o spawn dela, chao dele
+    // menos meio metro. O Enki nao muda, a cidade e passe
     // proprio do EET depois do render dela.
     let (cidade, cidade_deslocamento) = match &op.cidade {
         Some(caminho) => {
@@ -400,16 +525,29 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
             for linha in &pacote.conferencia {
                 println!("cidade Marduk: {linha}");
             }
-            // Centro da cidade no spawn dela, terra seca perto
-            // do centro pelo find_spawn do Enki: centro geometrico
-            // pode ser fundo do mar e a cidade nasceria afogada.
-            let (centro_x, centro_z) = enki::terrain::find_spawn(&servidor.mundo_enki);
-            let chao = servidor.mundo_enki.ground_at(centro_x, centro_z);
-            let deslocamento = pacote.lod0.transposicao([centro_x, centro_z], chao);
-            println!(
-                "cidade Marduk transposta para o spawn dela ({centro_x:.0}, {centro_z:.0}), chao {chao:.1} m, deslocamento {deslocamento:?}, LOD1 alem de {:.0} m",
-                crate::marduk::DISTANCIA_LOD1_M
+            // Spawn so para a generica: terra seca perto do
+            // centro pelo find_spawn do Enki, porque o centro
+            // geometrico pode ser fundo do mar e a cidade
+            // nasceria afogada. A do mundo ja tem lugar certo.
+            let (spawn_xz, chao) = if pacote.coordenadas_mundo_enki() {
+                ([0.0; 2], 0.0)
+            } else {
+                let (centro_x, centro_z) = enki::terrain::find_spawn(&servidor.mundo_enki);
+                let chao = servidor.mundo_enki.ground_at(centro_x, centro_z);
+                ([centro_x, centro_z], chao)
+            };
+            let (deslocamento, linhas) = assentamento_cidade(
+                &pacote,
+                servidor.mundo.chave,
+                servidor.mundo.n,
+                servidor.mundo.mundo_m,
+                servidor.mundo.mar_m,
+                spawn_xz,
+                chao,
             );
+            for linha in linhas {
+                println!("{linha}");
+            }
             (Some(Arc::new(pacote)), deslocamento)
         }
         None => (None, [0.0; 3]),

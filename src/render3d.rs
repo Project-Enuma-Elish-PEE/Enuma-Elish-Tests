@@ -260,10 +260,11 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
 
     // ceu: panorama equiretangular 2:1 da Ishtar em 1024x512, resolucao
     // cheia (sem meia resolucao), PNG temporario reaproveitado por
-    // seed/hora/genero/tempo. v5 invalida o cache anterior ao
-    // tempo atmosferico; o hash cobre todos os parametros dele.
+    // seed/hora/genero/tempo. v6 invalida o cache anterior as
+    // correcoes de granulacao, fase por ordem e topo convectivo
+    // da Ishtar 0.9.0; o hash cobre todos os parametros do tempo.
     let ceu_png = std::env::temp_dir().join(format!(
-        "eet-ceu-ishtar-v5-seed{}-hora{}-{}-{:016x}.png",
+        "eet-ceu-ishtar-v6-seed{}-hora{}-{}-{:016x}.png",
         op.semente,
         op.hora.to_bits(),
         op.genero_nuvem.nome(),

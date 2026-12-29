@@ -581,6 +581,33 @@ Amostras dos cenarios e antes e depois dos ajustes visuais na
 Ishtar, `amostras/tempo-atm/`. Janela e quadro 3D nao verificados
 aqui, sem display nem GPU; Java compilado com JDK 27.
 
+## Ceu sem granulacao 0.10.0
+
+Ishtar 0.9.0 no EET, correcoes dos amigos especialistas
+trazidas por Mateus em 2026-12-29, credito generico: jitter
+azul deterministico com acumulacao deterministica perto do
+Sol no panorama estatico, fase por ordem de espalhamento
+com g_n igual a 0,8 vezes 0,5 elevado a n, passos e tau ate
+o Sol adaptativos, topo de Cu e Cb pelo perfil simples da
+parcela e ferramenta de calibracao METAR com dados reais do
+SBKP na Ishtar, sem constante promovida sozinha. Numeros de
+granulacao, tempos por preset, casos de topo e calibracao
+no README da Ishtar, secao 0.9.0.
+
+O que a Haruna tinha fica preservado: panorama de ceu
+1024x512 em resolucao cheia, cache de ceu com hash dos
+parametros do tempo, LOD de props e janela de voo
+adaptativa. O cache de ceu subiu para v6 so para invalidar
+o panorama anterior as correcoes, mesma chave e mesmo
+reaproveitamento. O `run.sh` dos dois repos passou a
+enxergar mudanca no Fortran da Ishtar ao decidir compilar,
+para smoke nao rodar binario velho depois de atualizar.
+
+Smoke do EET com os presets de tempo e repeticao vindo do
+cache, amostras offscreen da Ishtar olhadas uma a uma.
+Janela e quadro 3D nao verificados aqui, sem display nem
+GPU.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

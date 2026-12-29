@@ -1369,7 +1369,7 @@ corrego ligado a fonte do Enki e sem disco de grama sobre o terreno.
 Passe da cidade com vies de profundidade para rua, praca e cais nao
 brigarem com o terreno de longe.
 
-## Escala proporcional e chao sem branco 0.17.3
+## Escala proporcional e chao sem branco 0.17.4
 
 Cidade do Marduk com fator proporcional unico de 1,25 em pegada,
 quadra, rua, praca e estruturas, porta humana de 2,4 m para olho a

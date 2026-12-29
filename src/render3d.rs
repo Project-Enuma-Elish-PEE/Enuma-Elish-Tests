@@ -1882,6 +1882,206 @@ impl ArvoresIshtar {
     }
 }
 
+/// Terreno de fundo do mundo inteiro amostrado, sob a regiao
+/// detalhada do streaming. Sem ele a camera voava para fora
+/// da regiao de 1536 celulas e metade da tela virava
+/// horizonte cinza com grade de chunk, foto de Mateus em
+/// 2026-12-29. Amostra do minimapa, 512 por lado, em
+/// coordenada local da janela e tres metros abaixo do
+/// terreno detalhado, para nunca brigar em profundidade.
+pub struct FundoMundo {
+    pipe: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    icount: u32,
+    pub triangulos: usize,
+}
+
+const FUNDO_WGSL: &str = r#"
+struct Cam { view_proj: mat4x4<f32>, eye: vec4<f32>, params: vec4<f32> };
+@group(0) @binding(0) var<uniform> cam: Cam;
+struct VIn { @location(0) pos: vec3<f32>, @location(1) cor: vec3<f32> };
+struct VOut { @builtin(position) clip: vec4<f32>, @location(0) wp: vec3<f32>, @location(1) cor: vec3<f32> };
+@vertex fn vs(i: VIn) -> VOut {
+  var o: VOut;
+  o.clip = cam.view_proj * vec4<f32>(i.pos, 1.0);
+  o.wp = i.pos; o.cor = i.cor;
+  return o;
+}
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+  let d = distance(i.wp, cam.eye.xyz);
+  let fog = 1.0 - exp(-pow(d * cam.params.x, 1.7));
+  let col = mix(i.cor, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.92));
+  return vec4<f32>(col, 1.0);
+}
+"#;
+
+impl FundoMundo {
+    pub fn novo(r: &Renderer, format: wgpu::TextureFormat, prep: &Preparado) -> Option<FundoMundo> {
+        if prep.mundo_total_m <= prep.mundo_ishtar.world + 1.0 {
+            return None;
+        }
+        let w = &prep.minimapa_mundo;
+        let n = w.n;
+        let cs = w.world / (n - 1).max(1) as f32;
+        let mut verts: Vec<f32> = Vec::with_capacity(n * n * 6);
+        for j in 0..n {
+            for i in 0..n {
+                let k = j * n + i;
+                let x = i as f32 * cs - prep.origem_m[0];
+                let z = j as f32 * cs - prep.origem_m[1];
+                let y = w.height[k].max(w.water[k]) - 3.0;
+                let cor = if w.height[k] < w.sea {
+                    [0.14, 0.45, 0.78]
+                } else {
+                    [w.color[k][0] as f32 / 255.0, w.color[k][1] as f32 / 255.0, w.color[k][2] as f32 / 255.0]
+                };
+                verts.extend_from_slice(&[x, y, z, cor[0], cor[1], cor[2]]);
+            }
+        }
+        let mut idx: Vec<u32> = Vec::with_capacity((n - 1) * (n - 1) * 6);
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let a = (j * n + i) as u32;
+                let b = a + 1;
+                let c = a + n as u32;
+                let d = c + 1;
+                idx.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        let triangulos = idx.len() / 3;
+        let vb = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fundo-mundo-vb"),
+            size: (verts.len() * 4) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        r.queue.write_buffer(&vb, 0, &verts.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let ib = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fundo-mundo-ib"),
+            size: (idx.len() * 4) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        r.queue.write_buffer(&ib, 0, &idx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fundo-mundo-uniform"),
+            size: 96,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bgl = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fundo-mundo-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(96),
+                },
+                count: None,
+            }],
+        });
+        let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fundo-mundo-bind"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+        });
+        let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fundo-mundo-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let sh = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fundo-mundo"),
+            source: wgpu::ShaderSource::Wgsl(FUNDO_WGSL.into()),
+        });
+        let pipe = r.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fundo-mundo-pipe"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &sh,
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 24,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sh,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        eprintln!(
+            "[fundo] terreno do mundo inteiro amostrado {}x{}, {} triangulos sob a regiao detalhada",
+            n, n, triangulos
+        );
+        Some(FundoMundo { pipe, bind, uniform, vb, ib, icount: idx.len() as u32, triangulos })
+    }
+
+    pub fn desenhar(&self, r: &Renderer, view: &wgpu::TextureView, depth: &wgpu::TextureView,
+                    cam: &Camera, aspect: f32, far: f32, densidade_nevoa: f32) {
+        let vp = cam.view_proj(aspect, far);
+        let mut dados = [0f32; 24];
+        dados[..16].copy_from_slice(&vp);
+        dados[16] = cam.eye[0]; dados[17] = cam.eye[1]; dados[18] = cam.eye[2];
+        dados[20] = densidade_nevoa;
+        r.queue.write_buffer(&self.uniform, 0, &dados.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("fundo-mundo"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipe);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_vertex_buffer(0, self.vb.slice(..));
+            pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.icount, 0, 0..1);
+        }
+        r.queue.submit([enc.finish()]);
+    }
+}
+
 /// Buffer de um LOD da cidade com a faixa de indices de
 /// cada grupo OBJ, na ordem dos grupos daquele LOD.
 struct LodCidade {
@@ -3945,6 +4145,7 @@ struct Jogo {
     cidade: Option<Arc<crate::marduk::PacoteCidade>>,
     cidade_deslocamento: [f32; 3],
     cidade_gpu: Option<CidadeMarduk>,
+    fundo_gpu: Option<FundoMundo>,
     /// Assentamentos no mundo, capital primeiro, e o atual
     /// do teleporte. Titulo da janela e log mostram o nome,
     /// sem HUD novo.
@@ -4395,6 +4596,7 @@ impl ApplicationHandler for Jogo {
         self.ceu_gpu = Some(ceu_gpu);
         self.arvores_gpu = Some(ArvoresIshtar::novo(&renderer, config.format, &prep_agua));
         self.cidade_gpu = CidadeMarduk::novo(&renderer, config.format, &prep_agua);
+        self.fundo_gpu = FundoMundo::novo(&renderer, config.format, &prep_agua);
         self.minimapa_gpu = Some(crate::minimapa::MinimapaGpu::novo(&renderer, config.format));
         self.gpu = Some(renderer);
         self.refresh_props();
@@ -4767,8 +4969,13 @@ impl ApplicationHandler for Jogo {
                     }
                     let view = frame.texture.create_view(&Default::default());
                     let aspect = cfg.width as f32 / cfg.height as f32;
-                    let far = self.world_size * 1.8;
+                    let far = self.mundo_total_m.max(self.world_size) * 1.8;
                     g.render(&view, depth, &self.cam, aspect, far);
+                    if let Some(fundo) = self.fundo_gpu.as_ref() {
+                        let vista_fundo = if self.walking { self.walk_view } else { self.fly_view };
+                        fundo.desenhar(g, &view, depth, &self.cam, aspect, far,
+                                       densidade_nevoa_vista(vista_fundo, self.world_size));
+                    }
                     let vista_atual = if self.walking { self.walk_view } else { self.fly_view };
                     let densidade_nevoa =
                         densidade_nevoa_vista(vista_atual, self.world_size);
@@ -4889,12 +5096,9 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         None => camera_visao_geral(&prep.mundo_ishtar),
     };
     let assentamento_atual = indice_inicial;
-    let walk_view = if op.view > 0.0 { op.view } else { 9_000.0 };
-    let fly_view = if op.view > 0.0 {
-        op.view
-    } else {
-        world_size * 1.5
-    };
+    let vista_total = prep.mundo_total_m.max(world_size) * 1.2;
+    let walk_view = if op.view > 0.0 { op.view } else { vista_total.max(9_000.0) };
+    let fly_view = if op.view > 0.0 { op.view } else { vista_total };
     let (relogio_tx, relogio_rx) = match servidor {
         Some(servidor) => {
             let (tx, rx) = iniciar_relogio_3d(servidor);
@@ -4938,6 +5142,7 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         cidade: prep.cidade,
         cidade_deslocamento: prep.cidade_deslocamento,
         cidade_gpu: None,
+        fundo_gpu: None,
         assentamentos,
         assentamento_atual,
         origem_m: prep.origem_m,

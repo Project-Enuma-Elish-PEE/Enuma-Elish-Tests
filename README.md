@@ -119,7 +119,13 @@ janela do EET e so um recorte de custo baixo em cima dele.
   Ishtar, composicao das camadas, cliente que confere e descomprime
   o pacote, servidor e cliente TCP em loopback e o smoke inteiro.
 - `src/render3d.rs`: `shot3d` offscreen e `jogar3d` em janela, com
-  Ishtar dentro do render dela e arvores do scatter dela.
+  Ishtar dentro do render dela, arvores do scatter dela e cidade
+  do Marduk em passe proprio quando pedida.
+- `src/marduk.rs`: leitor OBJ e MTL validado da cidade do Marduk
+  Open Structures Generator, manifesto conferido contra a malha,
+  material do MTL mapeado por nome para textura procedural da
+  Ishtar, transposicao e preparo de vertices por material. O
+  passe e `src/cidade_marduk.wgsl`.
 - `src/streaming.rs`: mundo grande sem OOM. Abertura so pelo
   cabecalho de 36 bytes, regiao por leitura posicionada linha a
   linha, textura da Ishtar por chunk, scatter real dela por area
@@ -201,6 +207,8 @@ cargo build --release
 ./target/release/eet stream --bin caminho/do/mundo.bin --lado 1024 --chunk 512 --cache-mb 256 --fila 8 --out amostras-stream
 ./target/release/eet fixture-stream --grade 8100 --seed 7 --out mundo-sintetico-8100.bin
 ./target/release/eet shot3d --bin caminho/do/mundo.bin --seed 7 --hora 10.5 --out amostras
+./target/release/eet shot3d --bin caminho/do/mundo.bin --marduk pasta-do-marduk --out amostras
+./target/release/eet jogar3d --world-file caminho/do/mundo.bin --cidade saida/cidade.obj
 ./target/release/eet jogar3d --world-file caminho/do/mundo.bin --seed 7 --hora 10.5 --walk --speed 8 --mesh 1024
 ./target/release/eet fixture --seed 7 --grade 384 --out mundo-teste.bin
 ./target/release/eet serve --bin caminho/do/mundo.bin --endereco 127.0.0.1:4711
@@ -991,6 +999,70 @@ Smoke com 76 checagens passou a 1/8 de nucleo. Quadro
 visual nao verificado aqui, sem display nem GPU nesta VM:
 prova e a foto de Mateus, arvore de perto, queda e vista
 com nevoa.
+
+## Cidade do Marduk sobre o mundo 0.16.0
+
+O Marduk Open Structures Generator gera a cidade fora daqui e
+entrega OBJ, MTL, binario e manifesto na pasta `saida/` dele.
+O EET le e mostra, sem gerar geometria e sem tocar o Enki:
+`--cidade caminho/cidade.obj` ou `--marduk pasta` no `shot3d`
+e no `jogar3d`, aceitando a pasta do gerador, a pasta `saida`
+ou o OBJ direto. Na interface Java, secao Cidade do Marduk com
+caminho persistido em `eet.properties`, vazio desliga, e o
+botao Jogar 3D passa `--marduk` quando preenchido.
+
+Leitor em `src/marduk.rs`, validado: vertice e normal finitos,
+indice positivo ou negativo dentro da faixa, poligono em
+leque, erro limpo com linha, normal ausente sai da face e e
+contada. Manifesto ao lado e conferido contra a malha,
+triangulos exatos, vertices como teto porque a malha final
+separa vertice por normal, objetos, casas, transposicao e
+conectividade impressos no console. Cidade de verdade lida
+em 2026-12-29, semente 7: 191058 vertices separados por
+normal de 121761 do manifesto, 63686 triangulos conferindo,
+LOD1 com 41582 conferindo, 13 materiais, 256x25x256 m,
+degenerados 0, sem normal 0, maior transposicao 0 m2 e 198
+de 198 conectados pelo manifesto.
+
+Transposicao: centro da cidade no spawn dela, terra seca
+perto do centro pelo `find_spawn` do Enki, porque o centro
+geometrico pode ser fundo do mar. Base local assentada no
+chao do spawn menos meio metro, para a saia de terreno da
+cidade cruzar o terreno dela sem flutuar na borda. Na fixture
+sintetica seed 7 o spawn caiu em (6564, 6000), chao 35,4 m.
+
+Passe proprio `src/cidade_marduk.wgsl`, depois do render dela
+e das arvores, antes do ceu e da agua, nos dois caminhos,
+`shot3d` e `jogar3d`, com relogio do simulador atualizando
+os sois igual aos outros passes. Material do MTL vira textura
+procedural existente da Ishtar por nome, em array de texturas
+com cor e normal e mipmaps: parede e pedra, pedra e vao
+escuro e rocha, tijolo, telhado e tecido e terra, madeira e
+tronco, areia e areia, grama e grama, folha e folha, azul
+lapis e ouro e pedra com tinta forte. A cor Kd do MTL e a
+tinta sobre a textura, UV pela face dominante da normal em
+metros do mundo, sem UV no OBJ. Nome desconhecido cai em
+pedra com a tinta dele, contado no resumo. Luz somada por
+sol com especular pelo brilho do material, ouro e agua
+brilham, sombra do terreno por celula e nevoa 0,01863 com
+fase Henyey-Greenstein, igual as arvores.
+
+LOD simples por distancia ao centro da cidade: perto LOD0,
+alem de 700 m LOD1 quando o pacote traz, troca contada no
+console. Sem cidade pedida o passe nem nasce e o voo segue
+como antes, 1 nucleo incluido. O `shot3d` com cidade grava
+tambem `3d-marduk-cidade.png`, camera a cerca de 260 m do
+centro, LOD0.
+
+Smoke ganhou 5 checagens da cidade sobre fixture sintetica
+declarada, leitor, materiais, transposicao, manifesto, LOD e
+erro limpo, 81 checagens no total passando a 1 nucleo. WGSL
+validado com naga fora da GPU. Quadro visual nao verificado
+aqui: esta VM nao tem adapter de GPU nesta sessao, o
+`shot3d` com a cidade real leu, conferiu e transpos, e parou
+no adapter igual ao caminho sem cidade. Prova e a foto de
+Mateus com `--marduk` no `jogar3d`, cidade de perto e de
+longe para ver a troca de LOD.
 
 ## Licenca
 

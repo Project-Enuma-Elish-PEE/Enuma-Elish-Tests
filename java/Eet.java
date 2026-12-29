@@ -216,6 +216,9 @@ public final class Eet extends JFrame {
     private final JTextField binary = new JTextField(30);
     private final JTextField worldFile = new JTextField(30);
     private final JTextField cacheDir = new JTextField("cache", 30);
+    // Cidade do Marduk sobre o mundo no Jogar 3D: pasta do
+    // gerador, pasta saida ou cidade.obj. Vazio desliga.
+    private final JTextField marduk = new JTextField(30);
     private final JLabel worldInfo = new JLabel(" ");
     private final JSpinner seed = spin(7L, 0L, 4_294_967_295L, 1L, "0");
     private final JButton rndSeed = new JButton("Aleatória");
@@ -373,6 +376,7 @@ public final class Eet extends JFrame {
         worldFile.setText(mundoBin != null ? mundoBin.toAbsolutePath().toString()
             : cfg.getProperty("worldFile", ""));
         cacheDir.setText(cache != null ? cache.toString() : cfg.getProperty("cacheDir", "cache"));
+        marduk.setText(cfg.getProperty("marduk", ""));
         seed.setValue(longCfg("seed", 7L));
         hora.setValue((int) Math.round(doubleCfg("hora", 10.5) * 10));
         camada.setSelectedItem(cfg.getProperty("camada", "composto"));
@@ -508,6 +512,7 @@ public final class Eet extends JFrame {
         cfg.setProperty("binary", binary.getText().trim());
         cfg.setProperty("worldFile", worldFile.getText().trim());
         cfg.setProperty("cacheDir", cacheDir.getText().trim().isEmpty() ? "cache" : cacheDir.getText().trim());
+        cfg.setProperty("marduk", marduk.getText().trim());
         cfg.setProperty("seed", String.valueOf(num(seed).longValue()));
         cfg.setProperty("hora", String.valueOf(hora.getValue() / 10.0));
         Object c = camada.getSelectedItem();
@@ -769,6 +774,14 @@ public final class Eet extends JFrame {
             + "Trocar reinicia o preview.</html>");
         nucleosNota.setForeground(Color.GRAY);
         y = row(p, "", nucleosNota, y);
+        y = section(p, "Cidade do Marduk", y);
+        y = row(p, "Pasta ou OBJ (vazio desliga)", mardukRow(), y);
+        JLabel mardukNota = new JLabel("<html>Cidade sobre o centro do mundo no<br>"
+            + "Jogar 3D, material da Ishtar por nome<br>"
+            + "do MTL, LOD1 longe. Aceita a pasta do<br>"
+            + "gerador, a pasta saida ou o cidade.obj.</html>");
+        mardukNota.setForeground(Color.GRAY);
+        y = row(p, "", mardukNota, y);
         y = section(p, "Visualização 3D", y);
         y = row(p, "Malha máxima (vértices)", mesh, y);
         y = row(p, "Distância de vista (m, 0 = auto)", view, y);
@@ -838,6 +851,31 @@ public final class Eet extends JFrame {
         JPanel btns = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
         btns.add(pick);
         btns.add(auto);
+        p.add(btns, BorderLayout.EAST);
+        return p;
+    }
+
+    private JPanel mardukRow() {
+        JButton pick = new JButton("...");
+        pick.setToolTipText("Escolher a pasta do Marduk, a pasta saida ou o cidade.obj");
+        pick.addActionListener(e -> {
+            JFileChooser fc = new JFileChooser(Path.of(".").toFile());
+            fc.setFileSelectionMode(JFileChooser.FILES_AND_DIRECTORIES);
+            if (fc.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+                marduk.setText(fc.getSelectedFile().getAbsolutePath());
+                append("cidade do Marduk: " + fc.getSelectedFile().getName());
+            }
+        });
+        JButton limpar = new JButton("Limpar");
+        limpar.setToolTipText("Desligar a cidade do Marduk no Jogar 3D");
+        limpar.addActionListener(e -> marduk.setText(""));
+        marduk.setToolTipText("Vazio: sem cidade. Preenchido: o Jogar 3D recebe "
+            + "--marduk com este caminho e a cidade entra sobre o centro do mundo.");
+        JPanel p = new JPanel(new BorderLayout(6, 0));
+        p.add(marduk, BorderLayout.CENTER);
+        JPanel btns = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        btns.add(pick);
+        btns.add(limpar);
         p.add(btns, BorderLayout.EAST);
         return p;
     }
@@ -1375,6 +1413,11 @@ public final class Eet extends JFrame {
         comando.add("--h");
         comando.add(String.valueOf(num(height).intValue()));
         if (walk.isSelected()) comando.add("--walk");
+        String cidadeMarduk = marduk.getText().trim();
+        if (!cidadeMarduk.isEmpty()) {
+            comando.add("--marduk");
+            comando.add(cidadeMarduk);
+        }
         tuning.forEach((k, v) -> {
             comando.add("--set");
             comando.add(k + "=" + v);

@@ -10,6 +10,8 @@
 //! arvores dela como modelo. Exemplo:
 //! `eet jogar3d --world-file mundo.bin --seed 7 --hora 10.5 --walk --speed 8 --mesh 1024`
 //! `eet shot3d --bin mundo.bin --seed 7 --hora 10.5 --out amostras`
+//! Cidade do Marduk sobre o mundo: `--cidade caminho/cidade.obj`
+//! ou `--marduk pasta-do-gerador` no `shot3d` e no `jogar3d`.
 //!
 //! Comandos do Enki puro, delegados para `enki::app` sem copia de
 //! codigo: `run` abre o mundo em 3D no app dela, sem Ishtar e sem
@@ -61,6 +63,7 @@ struct Opcoes {
     relogio_pausado: bool,
     passo_tempo_s: f64,
     nucleos: String,
+    cidade: Option<PathBuf>,
 }
 
 impl Default for Opcoes {
@@ -102,6 +105,7 @@ impl Default for Opcoes {
             relogio_pausado: false,
             passo_tempo_s: 1800.0,
             nucleos: "todos".to_string(),
+            cidade: None,
         }
     }
 }
@@ -116,6 +120,10 @@ fn analisar(args: &[String]) -> Result<Opcoes, String> {
         };
         match args[i].as_str() {
             "--bin" | "--world-file" => op.bin = Some(PathBuf::from(valor(&mut i)?)),
+            // Cidade do Marduk no 3D: --cidade caminho do OBJ,
+            // --marduk pasta do gerador ou da saida dele. Os dois
+            // resolvem igual no leitor, LOD1 e manifesto ao lado.
+            "--cidade" | "--marduk" => op.cidade = Some(PathBuf::from(valor(&mut i)?)),
             "--walk" => op.walk = true,
             "--speed" => op.speed = valor(&mut i)?.parse().map_err(|_| "speed invalida")?,
             "--mesh" => op.mesh = valor(&mut i)?.parse().map_err(|_| "mesh invalida")?,
@@ -551,6 +559,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 sequencia: op.sequencia,
                 relogio_velocidade: op.relogio_velocidade,
                 relogio_pausado: op.relogio_pausado,
+                cidade: op.cidade.clone(),
             };
             if let Some(stream) = streaming_ativo(op)? {
                 // 3D sobre a regiao pedida, extraida por leitura
@@ -637,7 +646,7 @@ fn limitar_nucleos(args: &[String]) -> Result<Option<ExitCode>, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
-        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-dt dias] [--astro-dfase rad] [--walk] [--speed N] [--mesh N] [--nucleos 1/8|1/4|1/2|todos|N]");
+        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-dt dias] [--astro-dfase rad] [--walk] [--speed N] [--mesh N] [--cidade cidade.obj|--marduk pasta] [--nucleos 1/8|1/4|1/2|todos|N]");
         eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };

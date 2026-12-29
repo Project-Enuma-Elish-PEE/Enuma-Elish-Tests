@@ -101,6 +101,9 @@ pub struct Opcoes3d {
     /// segundo real e pausa inicial. Teclas P, colchetes e ponto.
     pub relogio_velocidade: f64,
     pub relogio_pausado: bool,
+    /// Cidade do Marduk: caminho do OBJ ou pasta com cidade.obj
+    /// ou saida/cidade.obj, `--cidade` e `--marduk` na CLI.
+    pub cidade: Option<PathBuf>,
 }
 
 impl Default for Opcoes3d {
@@ -130,6 +133,7 @@ impl Default for Opcoes3d {
             sequencia: 0,
             relogio_velocidade: 60.0,
             relogio_pausado: false,
+            cidade: None,
         }
     }
 }
@@ -166,6 +170,10 @@ pub struct Preparado {
     pub quedas: Vec<ishtar::Queda>,
     /// Semente do mundo, material das arvores sai dela.
     pub semente: i64,
+    /// Cidade do Marduk lida e validada, quando pedida.
+    pub cidade: Option<Arc<crate::marduk::PacoteCidade>>,
+    /// Deslocamento da cidade para o centro do mundo.
+    pub cidade_deslocamento: [f32; 3],
 }
 
 /// Carrega o mundo, roda o scatter real dela dentro do `Servidor` e
@@ -350,6 +358,32 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         })
         .collect();
 
+    // Cidade do Marduk sobre o mundo dela: leitor validado,
+    // manifesto conferido e transposicao para o spawn dela, chao
+    // dele menos meio metro. O Enki nao muda, a cidade e passe
+    // proprio do EET depois do render dela.
+    let (cidade, cidade_deslocamento) = match &op.cidade {
+        Some(caminho) => {
+            let pacote = crate::marduk::carregar_pacote(caminho)?;
+            println!("{}", pacote.resumo());
+            for linha in &pacote.conferencia {
+                println!("cidade Marduk: {linha}");
+            }
+            // Centro da cidade no spawn dela, terra seca perto
+            // do centro pelo find_spawn do Enki: centro geometrico
+            // pode ser fundo do mar e a cidade nasceria afogada.
+            let (centro_x, centro_z) = enki::terrain::find_spawn(&servidor.mundo_enki);
+            let chao = servidor.mundo_enki.ground_at(centro_x, centro_z);
+            let deslocamento = pacote.lod0.transposicao([centro_x, centro_z], chao);
+            println!(
+                "cidade Marduk transposta para o spawn dela ({centro_x:.0}, {centro_z:.0}), chao {chao:.1} m, deslocamento {deslocamento:?}, LOD1 alem de {:.0} m",
+                crate::marduk::DISTANCIA_LOD1_M
+            );
+            (Some(Arc::new(pacote)), deslocamento)
+        }
+        None => (None, [0.0; 3]),
+    };
+
     let preparado = Preparado {
         mundo_ishtar: Arc::new(mundo_ishtar),
         mundo_original: Arc::new(crate::mundo_enki(&servidor.mundo)),
@@ -370,6 +404,8 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         sol: (elev, azim),
         quedas: servidor.quedas.clone(),
         semente: op.semente,
+        cidade,
+        cidade_deslocamento,
     };
     Ok((servidor, preparado))
 }
@@ -1358,6 +1394,457 @@ impl ArvoresIshtar {
                 r.queue.submit([enc.finish()]);
             }
         }
+    }
+}
+
+/// Passe da cidade do Marduk, desenhado pelo EET depois do
+/// render dela e das arvores, antes do ceu e da agua: malha do
+/// gerador transposta para o centro do mundo, textura procedural
+/// da Ishtar por material do MTL em array de texturas, tinta Kd,
+/// luz somada por sol, sombra do terreno e nevoa 0,01863 no
+/// `cidade_marduk.wgsl`. LOD simples por distancia ao centro:
+/// perto LOD0, alem de 700 m LOD1 quando o pacote traz. Sem
+/// cidade pedida o passe nem nasce e o voo nao paga nada.
+pub struct CidadeMarduk {
+    pipe: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    /// Buffer de vertices e indices por LOD, 0 e 1.
+    lods: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    centro: [f32; 3],
+    sol: (f32, f32),
+    sois: Vec<SolAtual>,
+    mundo_lado: f32,
+    pub triangulos_lod0: usize,
+    pub triangulos_lod1: usize,
+    ultimo_lod: std::cell::Cell<usize>,
+}
+
+/// Array de texturas dos materiais da Ishtar da cidade, cor ou
+/// normal, com mipmaps gerados por caixa 2x2 com volta nos dois
+/// eixos, tile periodico dela.
+fn subir_array_materiais(
+    r: &Renderer,
+    texturas: &[ishtar::Textura],
+    rotulo: &str,
+) -> wgpu::TextureView {
+    let (w, h) = (texturas[0].pedido.largura, texturas[0].pedido.altura);
+    let niveis = (32 - w.max(h).leading_zeros()).max(1);
+    let tex = r.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(rotulo),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: texturas.len() as u32,
+        },
+        mip_level_count: niveis,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    for (camada, textura) in texturas.iter().enumerate() {
+        let mut atual = textura.rgba.clone();
+        let (mut mw, mut mh) = (w, h);
+        for nivel in 0..niveis {
+            r.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: nivel,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: camada as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &atual,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mw * 4),
+                    rows_per_image: Some(mh),
+                },
+                wgpu::Extent3d {
+                    width: mw,
+                    height: mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if nivel + 1 == niveis {
+                break;
+            }
+            let (nw, nh) = ((mw / 2).max(1), (mh / 2).max(1));
+            let mut prox = vec![0u8; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    for c in 0..4 {
+                        let mut soma = 0u32;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let sx = (x * 2 + dx) % mw;
+                                let sy = (y * 2 + dy) % mh;
+                                soma += atual[((sy * mw + sx) * 4 + c) as usize] as u32;
+                            }
+                        }
+                        prox[((y * nw + x) * 4 + c) as usize] = (soma / 4) as u8;
+                    }
+                }
+            }
+            atual = prox;
+            mw = nw;
+            mh = nh;
+        }
+    }
+    tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    })
+}
+
+impl CidadeMarduk {
+    pub fn novo(
+        r: &Renderer,
+        format: wgpu::TextureFormat,
+        prep: &Preparado,
+    ) -> Option<CidadeMarduk> {
+        let pacote = prep.cidade.as_ref()?;
+        let inicio = Instant::now();
+        let mut cores: Vec<ishtar::Textura> = Vec::new();
+        let mut normais: Vec<ishtar::Textura> = Vec::new();
+        for (k, material) in crate::marduk::MATERIAIS_ISHTAR.iter().enumerate() {
+            let gerado = ishtar::gerar_material(
+                *material,
+                prep.semente,
+                256,
+                256,
+                crate::marduk::ESCALA_MATERIAL_M[k],
+            )
+            .expect("material da cidade da Ishtar");
+            cores.push(gerado.cor);
+            normais.push(gerado.normal);
+        }
+        let lado_sombra = (prep.sombra_vis.len() as f64).sqrt() as u32;
+        let sombra_rgba: Vec<u8> = prep
+            .sombra_vis
+            .iter()
+            .flat_map(|&v| {
+                let b = (v.clamp(0.0, 1.0) * 255.0) as u8;
+                [b, b, b, 255]
+            })
+            .collect();
+        let sombra = ishtar::Textura {
+            pedido: ishtar::Pedido::novo(ishtar::Tipo::Classificacao, 0, lado_sombra, lado_sombra),
+            rgba: sombra_rgba,
+            tempo_geracao: std::time::Duration::ZERO,
+        };
+        let amost = r.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("cidade-marduk-amost"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 4,
+            ..Default::default()
+        });
+        let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cidade-marduk-uniform"),
+            size: 240,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let entrada_array = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bgl = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cidade-marduk-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                entrada_array(1),
+                entrada_array(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let vista_cor = subir_array_materiais(r, &cores, "cidade-marduk-cor");
+        let vista_normal = subir_array_materiais(r, &normais, "cidade-marduk-normal");
+        let vista_sombra = subir_textura(r, &sombra, "cidade-marduk-sombra");
+        let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cidade-marduk-bind"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&vista_cor),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&vista_normal),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&vista_sombra),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&amost),
+                },
+            ],
+        });
+        let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cidade-marduk-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let sh = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cidade-marduk"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("cidade_marduk.wgsl").into()),
+        });
+        let pipe = r.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cidade-marduk-pipe"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &sh,
+                entry_point: Some("vs"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 48,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sh,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: enki::render::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let buffer = |rotulo: &str, bytes: &[u8], uso: wgpu::BufferUsages| {
+            let b = r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(rotulo),
+                size: bytes.len().max(4) as u64,
+                usage: uso | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if !bytes.is_empty() {
+                r.queue.write_buffer(&b, 0, bytes);
+            }
+            b
+        };
+        let mut lods = Vec::new();
+        let mut triangulos = [0usize; 2];
+        for lod in 0..2 {
+            if lod == 1 && pacote.lod1.is_none() {
+                break;
+            }
+            let cidade = pacote.cidade_lod(lod);
+            triangulos[lod] = cidade.triangulos.len();
+            let (vertices, indices, grupos) =
+                cidade.preparo_gpu(prep.cidade_deslocamento);
+            println!(
+                "cidade Marduk LOD{lod} na GPU: {} triangulos, {} vertices preparados, grupos {:?}",
+                cidade.triangulos.len(),
+                vertices.len() / 12,
+                grupos
+            );
+            let bytes_v: Vec<u8> =
+                vertices.iter().flat_map(|f| f.to_le_bytes()).collect();
+            let bytes_i: Vec<u8> =
+                indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+            lods.push((
+                buffer("cidade-marduk-vb", &bytes_v, wgpu::BufferUsages::VERTEX),
+                buffer("cidade-marduk-ib", &bytes_i, wgpu::BufferUsages::INDEX),
+                indices.len() as u32,
+            ));
+        }
+        let centro_local = pacote.lod0.centro_local();
+        let centro = [
+            centro_local[0] + prep.cidade_deslocamento[0],
+            centro_local[1] + prep.cidade_deslocamento[1],
+            centro_local[2] + prep.cidade_deslocamento[2],
+        ];
+        println!(
+            "cidade Marduk pronta em {:.1} ms, centro ({:.0}, {:.0}, {:.0}), materiais da Ishtar {:?}",
+            inicio.elapsed().as_secs_f64() * 1000.0,
+            centro[0],
+            centro[1],
+            centro[2],
+            crate::marduk::MATERIAIS_ISHTAR
+                .iter()
+                .map(|m| m.nome())
+                .collect::<Vec<_>>()
+        );
+        Some(CidadeMarduk {
+            pipe,
+            bind,
+            uniform,
+            lods,
+            centro,
+            sol: prep.sol,
+            sois: prep.sois.clone(),
+            mundo_lado: prep.mundo_ishtar.world,
+            triangulos_lod0: triangulos[0],
+            triangulos_lod1: triangulos[1],
+            ultimo_lod: std::cell::Cell::new(usize::MAX),
+        })
+    }
+
+    pub fn centro(&self) -> [f32; 3] {
+        self.centro
+    }
+
+    pub fn atualizar_sois(&mut self, sol: (f32, f32), sois: Vec<SolAtual>) {
+        self.sol = sol;
+        self.sois = sois;
+    }
+
+    pub fn desenhar(
+        &self,
+        r: &Renderer,
+        view: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        cam: &Camera,
+        aspect: f32,
+        far: f32,
+        tempo: f32,
+    ) {
+        let dx = cam.eye[0] - self.centro[0];
+        let dy = cam.eye[1] - self.centro[1];
+        let dz = cam.eye[2] - self.centro[2];
+        let distancia = (dx * dx + dy * dy + dz * dz).sqrt();
+        let lod = if distancia > crate::marduk::DISTANCIA_LOD1_M && self.lods.len() > 1 {
+            1
+        } else {
+            0
+        };
+        if self.ultimo_lod.get() != lod {
+            self.ultimo_lod.set(lod);
+            eprintln!(
+                "[cidade Marduk] LOD{lod} a {distancia:.0} m do centro, {} triangulos",
+                if lod == 1 {
+                    self.triangulos_lod1
+                } else {
+                    self.triangulos_lod0
+                }
+            );
+        }
+        let vp = cam.view_proj(aspect, far);
+        let mut dados = [0f32; 60];
+        dados[..16].copy_from_slice(&vp);
+        dados[16..19].copy_from_slice(&cam.eye);
+        dados[20] = tempo;
+        dados[21] = self.mundo_lado;
+        dados[22] = self.sois.len().min(4) as f32;
+        dados[23] = lod as f32;
+        if self.sois.is_empty() {
+            let (elev, azim) = self.sol;
+            dados[24] = elev.cos() * azim.cos();
+            dados[25] = elev.sin();
+            dados[26] = elev.cos() * azim.sin();
+            dados[27] = 1.0;
+            dados[40..43].copy_from_slice(&[1.0, 0.95, 0.85]);
+            dados[22] = 1.0;
+        }
+        for (k, sol) in self.sois.iter().take(4).enumerate() {
+            dados[24 + k * 4] = sol.elevacao_rad.cos() * sol.azimute_rad.cos();
+            dados[25 + k * 4] = sol.elevacao_rad.sin();
+            dados[26 + k * 4] = sol.elevacao_rad.cos() * sol.azimute_rad.sin();
+            dados[27 + k * 4] = sol.peso();
+            dados[40 + k * 4..43 + k * 4].copy_from_slice(&sol.cor);
+            dados[43 + k * 4] = 1.0;
+        }
+        let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
+        r.queue.write_buffer(&self.uniform, 0, &bytes);
+        let (vb, ib, icount) = &self.lods[lod];
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cidade-marduk"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipe);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..*icount, 0, 0..1);
+        }
+        r.queue.submit([enc.finish()]);
     }
 }
 
@@ -2436,7 +2923,7 @@ fn quadro(
     tempo: f32,
     goticulas: bool,
 ) -> Result<(Vec<u8>, usize, usize), String> {
-    quadro_ceu(r, cam, largura, altura, far, agua, None, None, tempo, goticulas)
+    quadro_ceu(r, cam, largura, altura, far, agua, None, None, None, tempo, goticulas)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2449,6 +2936,7 @@ fn quadro_ceu(
     agua: Option<&AguaIshtar>,
     ceu: Option<&mut CeuIshtar>,
     arvores: Option<&ArvoresIshtar>,
+    cidade: Option<&CidadeMarduk>,
     tempo: f32,
     goticulas: bool,
 ) -> Result<(Vec<u8>, usize, usize), String> {
@@ -2475,6 +2963,9 @@ fn quadro_ceu(
     r.render(&tview, &dview, cam, aspect, far);
     if let Some(arvores) = arvores {
         arvores.desenhar(r, &tview, &dview, cam, aspect, far, tempo);
+    }
+    if let Some(cidade) = cidade {
+        cidade.desenhar(r, &tview, &dview, cam, aspect, far, tempo);
     }
     if let Some(ceu) = ceu {
         ceu.desenhar(r, &tview, &dview, cam, aspect);
@@ -2673,6 +3164,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
     let agua = AguaIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep, op.mesh, op.vento_dir, op.vento_forca, op.altura_onda);
     let mut ceu_pass = CeuIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep.ceu_textura);
     let mut arvores_pass = ArvoresIshtar::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep);
+    let cidade_pass = CidadeMarduk::novo(&r, wgpu::TextureFormat::Rgba8UnormSrgb, &prep);
 
     let mut caminhos = Vec::new();
     for (nome, cam, props_quadro) in &cameras {
@@ -2683,7 +3175,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
             nome, arvores_pass.arvores_janela, arvores_pass.troncos, arvores_pass.copas, t_arv
         );
         let t = Instant::now();
-        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, cam, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), op.tempo_animacao, op.goticulas)?;
+        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, cam, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), op.tempo_animacao, op.goticulas)?;
         let caminho = op.saida.join(format!("{nome}.png"));
         if *nome == "3d-ishtar-visao-geral" {
             println!(
@@ -2708,6 +3200,32 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         );
         caminhos.push(caminho);
     }
+    // Cidade do Marduk de perto, quando pedida: camera a cerca
+    // de 260 m do centro transposto, LOD0, props da janela ao
+    // redor dela. Quadro proprio para conferir a cidade sobre o
+    // mundo dela sem depender da visao geral.
+    if let Some(cidade) = &cidade_pass {
+        let centro = cidade.centro();
+        let cam_cidade = camera_para(
+            [centro[0] - 185.0, centro[1] + 95.0, centro[2] - 185.0],
+            [centro[0], centro[1] + 4.0, centro[2]],
+        );
+        let props_cidade = props_janela(&prep.props, centro, 500.0, 1200.0, 2);
+        r.set_props(&props_sem_arvores(&props_cidade));
+        arvores_pass.definir_janela(&r, &props_cidade, cam_cidade.eye);
+        let t = Instant::now();
+        let (rgba, desenhados, residentes) = quadro_ceu(&mut r, &cam_cidade, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), Some(cidade), op.tempo_animacao, op.goticulas)?;
+        let caminho = op.saida.join("3d-marduk-cidade.png");
+        gravar_png(rgba, largura, altura, &caminho)?;
+        println!(
+            "cidade Marduk de perto {}x{} olho ({:.0}, {:.0}, {:.0}) centro ({:.0}, {:.0}, {:.0}) LOD0 {} triangulos, {} instancias de props, {} chunks desenhados, {} na GPU, {:.1} ms -> {}",
+            largura, altura, cam_cidade.eye[0], cam_cidade.eye[1], cam_cidade.eye[2],
+            centro[0], centro[1], centro[2], cidade.triangulos_lod0,
+            props_cidade.len(), desenhados, residentes,
+            t.elapsed().as_secs_f64() * 1000.0, caminho.display()
+        );
+        caminhos.push(caminho);
+    }
     // Olhando para cima: pitch alto, onde o ceu dela deformava.
     {
         let mut cam_cima = cam_andando;
@@ -2715,7 +3233,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         r.set_props(&props_sem_arvores(&cameras[1].2));
         arvores_pass.definir_janela(&r, &cameras[1].2, cam_cima.eye);
         let t = Instant::now();
-        let (rgba, _, _) = quadro_ceu(&mut r, &cam_cima, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), op.tempo_animacao, op.goticulas)?;
+        let (rgba, _, _) = quadro_ceu(&mut r, &cam_cima, largura, altura, far, Some(&agua), Some(&mut ceu_pass), Some(&arvores_pass), cidade_pass.as_ref(), op.tempo_animacao, op.goticulas)?;
         let caminho = op.saida.join("3d-ishtar-olhando-cima.png");
         gravar_png(rgba, largura, altura, &caminho)?;
         println!(
@@ -2797,6 +3315,9 @@ struct Jogo {
     relogio_morto: std::cell::Cell<bool>,
     agua_gpu: Option<AguaIshtar>,
     arvores_gpu: Option<ArvoresIshtar>,
+    cidade: Option<Arc<crate::marduk::PacoteCidade>>,
+    cidade_deslocamento: [f32; 3],
+    cidade_gpu: Option<CidadeMarduk>,
     semente: i64,
     animacao: bool,
     velocidade_tempo: f32,
@@ -3088,12 +3609,15 @@ impl ApplicationHandler for Jogo {
             sol: self.sol,
             quedas: self.quedas.clone(),
             semente: self.semente,
+            cidade: self.cidade.clone(),
+            cidade_deslocamento: self.cidade_deslocamento,
         };
         self.agua_gpu = Some(AguaIshtar::novo(&renderer, config.format, &prep_agua, self.mesh, self.vento_dir, self.vento_forca, self.altura_onda));
         let mut ceu_gpu = CeuIshtar::novo(&renderer, config.format, &self.ceu_textura);
         ceu_gpu.definir_vento(self.vento_dir, self.vento_forca);
         self.ceu_gpu = Some(ceu_gpu);
         self.arvores_gpu = Some(ArvoresIshtar::novo(&renderer, config.format, &prep_agua));
+        self.cidade_gpu = CidadeMarduk::novo(&renderer, config.format, &prep_agua);
         self.gpu = Some(renderer);
         self.refresh_props();
         let renderer = self.gpu.take().unwrap();
@@ -3357,6 +3881,9 @@ impl ApplicationHandler for Jogo {
                         if let Some(arvores) = self.arvores_gpu.as_mut() {
                             arvores.atualizar_sois(atualizacao.sol, atualizacao.sois.clone());
                         }
+                        if let Some(cidade) = self.cidade_gpu.as_mut() {
+                            cidade.atualizar_sois(atualizacao.sol, atualizacao.sois.clone());
+                        }
                         if let Some(ceu_gpu) = self.ceu_gpu.as_mut() {
                             ceu_gpu.atualizar(g, &atualizacao.ceu);
                         }
@@ -3396,6 +3923,9 @@ impl ApplicationHandler for Jogo {
                     g.render(&view, depth, &self.cam, aspect, far);
                     if let Some(arvores) = self.arvores_gpu.as_ref() {
                         arvores.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua);
+                    }
+                    if let Some(cidade) = self.cidade_gpu.as_ref() {
+                        cidade.desenhar(g, &view, depth, &self.cam, aspect, far, self.tempo_agua);
                     }
                     if let Some(ceu_gpu) = self.ceu_gpu.as_mut() {
                         ceu_gpu.desenhar(g, &view, depth, &self.cam, aspect);
@@ -3484,6 +4014,9 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         tempo_agua: op.tempo_animacao,
         agua_gpu: None,
         arvores_gpu: None,
+        cidade: prep.cidade,
+        cidade_deslocamento: prep.cidade_deslocamento,
+        cidade_gpu: None,
         semente: prep.semente,
         props: prep.props,
         props_centro: None,

@@ -93,6 +93,7 @@ pub fn aplicar_nucleos(escolha: &str) -> Result<(usize, usize), String> {
     Ok((aplicado, total))
 }
 
+pub mod marduk;
 pub mod render3d;
 pub mod streaming;
 
@@ -2631,6 +2632,77 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         conferir(
             sementes.len() > 1500,
             format!("variacao por instancia {} sementes distintas em 2000 arvores", sementes.len()),
+        )?;
+    }
+
+    // Cidade do Marduk: leitor OBJ e MTL validado sobre fixture
+    // sintetica declarada, materiais mapeados para textura da
+    // Ishtar por nome, transposicao para o centro do mundo,
+    // manifesto conferido contra a malha e LOD por distancia.
+    // A cidade de verdade entra por --cidade ou --marduk no 3D;
+    // o smoke nao depende da pasta do gerador.
+    {
+        let pasta = std::env::temp_dir().join("eet-marduk-fixture");
+        let pacote = crate::marduk::fixture_cidade(&pasta)?;
+        let c = &pacote.lod0;
+        conferir(
+            c.triangulos.len() == 4
+                && c.vertices.len() >= 7
+                && c.materiais.len() == 3
+                && c.degenerados == 0,
+            format!(
+                "leitor cidade Marduk: {} vertices, {} triangulos, {} materiais, poligono em leque e indice negativo",
+                c.vertices.len(),
+                c.triangulos.len(),
+                c.materiais.len()
+            ),
+        )?;
+        let por_nome = |nome: &str| c.materiais.iter().find(|m| m.nome == nome);
+        conferir(
+            por_nome("parede").map(|m| m.ishtar) == Some(ishtar::Material::Pedra)
+                && por_nome("ouro").map(|m| m.brilho) == Some(0.90)
+                && por_nome("misterio").map(|m| m.conhecido) == Some(false)
+                && crate::marduk::material_ishtar("madeira").0 == ishtar::Material::Tronco
+                && crate::marduk::material_ishtar("azul_lapis").0 == ishtar::Material::Pedra
+                && crate::marduk::material_ishtar("areia").0 == ishtar::Material::Areia
+                && crate::marduk::material_ishtar("grama").0 == ishtar::Material::Grama,
+            "material MTL mapeado por nome para textura da Ishtar, desconhecido contado e em pedra".to_string(),
+        )?;
+        let deslocamento = c.transposicao([5000.0, 5000.0], 120.0);
+        let (vertices_gpu, indices_gpu, grupos) = c.preparo_gpu(deslocamento);
+        let centro = c.centro_local();
+        conferir(
+            (centro[0] + deslocamento[0] - 5000.0).abs() < 0.01
+                && (centro[2] + deslocamento[2] - 5000.0).abs() < 0.01
+                && (deslocamento[1] - 119.5).abs() < 0.01
+                && vertices_gpu.len() == c.triangulos.len() * 3 * 12
+                && indices_gpu.len() == c.triangulos.len() * 3
+                && grupos.iter().map(|g| g.1).sum::<usize>() == c.triangulos.len(),
+            format!(
+                "transposicao da cidade para o centro do mundo, deslocamento {deslocamento:?}, preparo {} vertices de GPU em {} grupos de material",
+                vertices_gpu.len() / 12,
+                grupos.len()
+            ),
+        )?;
+        conferir(
+            pacote.manifesto.as_ref().map(|m| m.triangulos) == Some(Some(4))
+                && pacote.conferencia.iter().all(|l| !l.contains("DIVERGE"))
+                && pacote.lod1.as_ref().map(|l| l.triangulos.len()) == Some(1)
+                && pacote.lod_para_distancia(100.0) == 0
+                && pacote.lod_para_distancia(2000.0) == 1
+                && include_str!("cidade_marduk.wgsl").contains("0.01863"),
+            format!(
+                "manifesto da cidade confere com a malha, LOD1 longe e nevoa 0,01863 no passe: {:?}",
+                pacote.conferencia
+            ),
+        )?;
+        // Erro limpo em OBJ quebrado: indice fora da faixa.
+        let quebrado = pasta.join("quebrado.obj");
+        std::fs::write(&quebrado, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n")
+            .map_err(|e| e.to_string())?;
+        conferir(
+            crate::marduk::ler_obj(&quebrado).is_err(),
+            "erro limpo em OBJ da cidade com indice fora da faixa".to_string(),
         )?;
     }
 

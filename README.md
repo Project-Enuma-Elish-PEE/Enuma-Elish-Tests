@@ -99,9 +99,9 @@ Do EET, que junta:
 Proposta para a Haruna: um ponto de ligacao no app dela, props
 locais do scatter mais textura externa de terreno e ceu, eliminaria
 o laco de janela duplicado do `jogar3d` e ele voltaria a ser
-delegacao pura igual ao `run`. Recorte ou LOD de props dentro do
-`Renderer` dela eliminaria a janela de props do EET. O repo do Enki
-nao foi alterado.
+delegacao pura igual ao `run`. O `Renderer` do Enki agora tem LOD de
+props/folhagem por tiles (commit no Enki de 2026-12-28), entao a
+janela do EET e so um recorte de custo baixo em cima dele.
 
 ## Desenho
 
@@ -346,6 +346,12 @@ Otimizacao de desempenho do EET e da Ishtar, 2026-12-28:
   geracao da textura + carregar/scatter) em vez de 1500x1500.
 - Smoke segue com 34 checagens em 686,4 ms, tudo passou; a fixture
   384 do `shot3d` fecha em 483,0 ms.
+- Com o LOD de props/folhagem do Enki (tiles de 512 m, frustum culling,
+  3 LODs de tufo) o mesmo mundo 1500 caiu para: visao geral 255,5 ms,
+  andando 107,0 ms, moita 63,3 ms e `shot3d` inteiro 0,95 s; na
+  fixture 384, andando 66,9 ms -> 33,5 ms, moita 47,3 ms -> 32,8 ms.
+  Diferenca de cor contra o quadro anterior na mesma camera: 0,01 na
+  visao geral e 0,23 por canal em andando (p99 zero).
 
 Streaming de mundo grande, medido em 2026-12-28 com fixture
 sintetica declarada no formato real, grade 8100x8100, 12 km por

@@ -73,25 +73,32 @@ fn fs_lamina(i: LaminaOut) -> @location(0) vec4<f32> {
   let espuma = smoothstep(0.42, 0.92, corpo * 0.65 + filete * 0.55);
   // Borda desfazendo com ruido, topo nasce do rio e pe vira espuma.
   let erosao = fbm_q(vec2<f32>(i.uv.x * 7.0, i.uv.y * 3.0 - tempo * 0.7));
-  let borda = smoothstep(0.0, 0.34, i.uv.x + (erosao - 0.5) * 0.30)
-    * smoothstep(1.0, 0.66, i.uv.x + (erosao - 0.5) * 0.30);
-  let topo = smoothstep(0.0, 0.10, i.uv.y);
-  let pe = smoothstep(0.62, 1.0, i.uv.y);
+  let erosao_fina = fbm_q(vec2<f32>(i.uv.x * 19.0 + 4.7, i.uv.y * 9.0 - tempo * 1.9));
+  // Borda dissolvida em faixa larga e comida por duas escalas:
+  // nenhum lado reto da lamina sobrevive ate a silhueta.
+  let borda = smoothstep(-0.08, 0.46, i.uv.x + (erosao - 0.5) * 0.42 + (erosao_fina - 0.5) * 0.16)
+    * smoothstep(1.08, 0.54, i.uv.x + (erosao - 0.5) * 0.42 + (erosao_fina - 0.5) * 0.16);
+  let topo = smoothstep(0.0, 0.22, i.uv.y + (erosao - 0.5) * 0.10);
+  let pe = smoothstep(0.55, 1.0, i.uv.y);
   let dcam = distance(i.wp, cam.eye.xyz);
   let lod = 1.0 - smoothstep(2500.0, 4000.0, dcam);
-  var col = mix(vec3<f32>(0.22, 0.48, 0.76), vec3<f32>(0.88, 0.95, 1.0),
-                clamp(espuma * 0.62 + pe * 0.38, 0.0, 1.0));
+  var col = mix(vec3<f32>(0.16, 0.42, 0.72), vec3<f32>(0.72, 0.86, 0.96),
+                clamp(espuma * 0.48 + pe * 0.26, 0.0, 1.0));
   let fog = 1.0 - exp(-pow(dcam * cam.params.x, 1.7));
   let mu = dot(normalize(cam.sun.xyz), normalize(i.wp - cam.eye.xyz));
   let g = 0.55;
   let fase_hg = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * mu, 0.05), 1.5) * 0.055;
   let cor_nevoa = clamp(vec3<f32>(0.46, 0.60, 0.80)
-    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(1.0));
-  col = mix(col, cor_nevoa, clamp(fog, 0.0, 0.96));
+    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(0.85));
+  col = mix(col, cor_nevoa, clamp(fog, 0.0, 0.92));
   // Lamina integrada, nao PNG solto: alfa baixo, borda comida
   // pelo ruido e pe dissolvendo na nuvem do impacto.
-  let alpha = borda * topo * lod * (1.0 - pe * 0.35)
-    * clamp(0.05 + i.dados.x * 0.15 + espuma * 0.20 + pe * 0.14, 0.0, 0.44);
+  // Alfa comido pelo ruido do corpo: filete aparece e some,
+  // sem retangulo branco repetido de borda a borda.
+  let mascara = smoothstep(0.24, 0.78, corpo * 0.55 + filete * 0.45 + (erosao_fina - 0.5) * 0.35);
+  let alpha = borda * topo * lod * (1.0 - pe * 0.55) * mascara
+    * clamp(0.03 + i.dados.x * 0.09 + espuma * 0.13 + pe * 0.08, 0.0, 0.27);
+  if (alpha < 0.004) { discard; }
   return vec4<f32>(col, alpha);
 }
 
@@ -176,14 +183,21 @@ fn fs_goticula(i: GoticulaOut) -> @location(0) vec4<f32> {
   let n1 = ruido_q(i.uv * 1.7 + fase);
   let n2 = ruido_q(i.uv * 3.9 - fase * 0.37);
   let n3 = ruido_q(i.uv * 8.3 + fase * 0.11);
-  let textura = 0.45 + 0.55 * (n1 * 0.5 + n2 * 0.32 + n3 * 0.18);
+  let textura = 0.30 + 0.70 * (n1 * 0.5 + n2 * 0.32 + n3 * 0.18);
   let r2 = dot(i.uv, i.uv);
-  let macia = exp(-r2 * mix(3.2, 1.55, i.nuvem)) * mix(1.0, textura, i.nuvem);
-  var col = mix(vec3<f32>(0.62, 0.78, 0.92), vec3<f32>(0.96, 0.99, 1.0), clamp(macia, 0.0, 1.0));
-  col = mix(col, vec3<f32>(0.90, 0.95, 1.0), i.nuvem * 0.55);
+  // Janela radial que zera antes da borda do quad em qualquer
+  // direcao: canto e meio de lado chegam a zero, sem silhueta
+  // de retangulo, e o ruido erode o que sobra.
+  let janela = pow(clamp(1.0 - r2, 0.0, 1.0), mix(1.6, 2.3, i.nuvem));
+  let erosao = smoothstep(0.18, 0.82, textura + (0.55 - sqrt(r2)) * 0.55);
+  let macia = janela * erosao * mix(1.0, textura, i.nuvem);
+  var col = mix(vec3<f32>(0.50, 0.68, 0.86), vec3<f32>(0.82, 0.90, 0.97), clamp(macia, 0.0, 1.0));
+  col = mix(col, vec3<f32>(0.78, 0.86, 0.94), i.nuvem * 0.45);
   let fog = 1.0 - exp(-pow(i.dcam * cam.params.x, 1.7));
-  col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.94));
+  col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.92));
   // Alfa por instancia baixo na nuvem: o espetaculo e a soma de
   // muitas massas sobrepostas no pe, nao uma particula sozinha.
-  return vec4<f32>(col, i.alpha * mix(0.42, 0.16, i.nuvem) * macia);
+  let alfa_final = i.alpha * mix(0.30, 0.10, i.nuvem) * macia;
+  if (alfa_final < 0.003) { discard; }
+  return vec4<f32>(col, alfa_final);
 }

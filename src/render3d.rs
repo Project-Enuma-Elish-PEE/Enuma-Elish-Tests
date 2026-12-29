@@ -52,6 +52,12 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::{carregar_bin, fixture, Servidor, SolAtual};
 
 const EYE_H: f32 = 1.75;
+/// Densidade de nevoa pedida por Mateus em 2026-12-29, exata:
+/// 0,01863 por metro na formula 1 menos exp de menos (d vezes
+/// densidade) elevado a 1,7, com d em metros. Vale 5,6 por
+/// cento a 10 m, 58 por cento a 50 m e 94 por cento a 100 m,
+/// teto de mistura 0,92 e cor com teto para nao lavar.
+pub const DENSIDADE_NEVOA: f32 = 0.01863;
 const GRAVITY: f32 = 22.0;
 const JUMP_V: f32 = 6.0;
 
@@ -759,170 +765,120 @@ fn camera_arvores(servidor: &Servidor) -> (Camera, usize, [f32; 3]) {
     (cam, contagem, [cx, chao, cz])
 }
 
-/// Teto de troncos instanciados por janela, os mais perto primeiro.
-pub const TETO_TRONCOS_3D: usize = 12_000;
-/// Teto de aglomerados de copa por janela, LOD por distancia.
-pub const TETO_COPAS_3D: usize = 26_000;
-
-/// Parametros visuais por especie do catalogo dela: tinta forte
-/// da copa, tinta do tronco, raio do tronco e da copa em fracao
-/// da altura e centro da copa em fracao da altura. Cor forte e
-/// clara declarada, fisica da luz por baixo.
-pub fn parametros_especie(nome: &str) -> ([f32; 3], [f32; 3], f32, f32, f32) {
+/// Tinta forte por especie do catalogo dela: copa e tronco.
+/// Cor forte e clara declarada para a Haruna, luz fisica por
+/// baixo. So tinta: geometria nenhuma sai daqui.
+pub fn parametros_especie(nome: &str) -> ([f32; 3], [f32; 3]) {
     match nome {
-        "PineTree" => ([0.05, 0.42, 0.16], [0.32, 0.18, 0.10], 0.020, 0.17, 0.62),
-        "BirchTree" => ([0.35, 0.78, 0.22], [0.92, 0.90, 0.84], 0.014, 0.20, 0.72),
-        "BirchTree_Autumn" => ([0.98, 0.45, 0.06], [0.88, 0.84, 0.78], 0.014, 0.20, 0.72),
-        "PalmTree" => ([0.10, 0.72, 0.28], [0.55, 0.48, 0.40], 0.018, 0.30, 0.94),
-        "Willow" => ([0.45, 0.85, 0.30], [0.38, 0.26, 0.16], 0.026, 0.26, 0.68),
-        _ => ([0.12, 0.62, 0.18], [0.42, 0.26, 0.15], 0.022, 0.24, 0.70),
+        "PineTree" => ([0.05, 0.42, 0.16], [0.32, 0.18, 0.10]),
+        "BirchTree" => ([0.35, 0.78, 0.22], [0.92, 0.90, 0.84]),
+        "BirchTree_Autumn" => ([0.98, 0.45, 0.06], [0.88, 0.84, 0.78]),
+        "PalmTree" => ([0.10, 0.72, 0.28], [0.55, 0.48, 0.40]),
+        "Willow" => ([0.45, 0.85, 0.30], [0.38, 0.26, 0.16]),
+        _ => ([0.12, 0.62, 0.18], [0.42, 0.26, 0.15]),
     }
 }
 
 fn semente_instancia(q: &PropInst) -> f32 {
-    // Hash inteiro da posicao quantizada e da especie: seno
-    // fracionario colidia em bloco, 773 sementes em 2000.
     let x = (q.pos[0] * 8.0) as i64 as u64;
     let z = (q.pos[2] * 8.0) as i64 as u64;
     hash01(x.wrapping_mul(0x9e3779b97f4a7c15) ^ z.wrapping_mul(0xc2b2ae3d27d4eb4f)
         ^ (q.species as u64).wrapping_mul(0x165667b19e3779f9))
 }
 
-/// Aglomerados de copa de uma arvore, centro e raio em fracao da
-/// altura, por especie e LOD: perto forma inteira, meio tres,
-/// longe um so. Entropia pela semente da instancia, sem grade.
-pub fn aglomerados_copa(nome: &str, semente: f32, lod: usize) -> Vec<([f32; 3], [f32; 3])> {
-    let (_, _, _, raio, centro_y) = parametros_especie(nome);
-    let j = |k: f32| hash01((semente * 1_000_000.0) as u64 + k as u64 * 7919) - 0.5;
-    if lod >= 2 {
-        return vec![([0.0, centro_y, 0.0], [raio, raio * 0.95, raio])];
-    }
-    match nome {
-        "PineTree" => {
-            let andares = if lod == 0 { 5 } else { 3 };
-            (0..andares)
-                .map(|a| {
-                    let t = a as f32 / (andares - 1).max(1) as f32;
-                    let r = raio * (1.15 - 0.78 * t);
-                    (
-                        [j(a as f32) * 0.03, 0.38 + 0.58 * t, j(a as f32 + 9.0) * 0.03],
-                        [r, raio * 0.42, r],
-                    )
-                })
-                .collect()
-        }
-        "PalmTree" => {
-            let folhas = if lod == 0 { 6 } else { 3 };
-            (0..folhas)
-                .map(|a| {
-                    let ang = a as f32 / folhas as f32 * std::f32::consts::TAU + semente * 6.28;
-                    (
-                        [ang.cos() * raio * 0.75, 0.96 - 0.05 * j(a as f32).abs(), ang.sin() * raio * 0.75],
-                        [raio * 0.72, raio * 0.20, raio * 0.72],
-                    )
-                })
-                .collect()
-        }
-        "Willow" => {
-            let n = if lod == 0 { 6 } else { 3 };
-            (0..n)
-                .map(|a| {
-                    let ang = a as f32 / n as f32 * std::f32::consts::TAU + semente * 6.28;
-                    let d = if a == 0 { 0.0 } else { raio * 0.72 };
-                    (
-                        [ang.cos() * d, centro_y - 0.06 * (a % 2) as f32, ang.sin() * d],
-                        [raio * 0.62, raio * 1.05, raio * 0.62],
-                    )
-                })
-                .collect()
-        }
-        _ => {
-            let n = if lod == 0 { 7 } else { 3 };
-            (0..n)
-                .map(|a| {
-                    if a == 0 {
-                        ([0.0, centro_y + 0.05, 0.0], [raio * 0.82, raio * 0.78, raio * 0.82])
-                    } else {
-                        let ang = a as f32 / (n - 1) as f32 * std::f32::consts::TAU
-                            + semente * 6.28 + j(a as f32) * 0.5;
-                        let d = raio * (0.62 + 0.25 * j(a as f32 + 3.0).abs());
-                        (
-                            [
-                                ang.cos() * d,
-                                centro_y - 0.07 + 0.14 * hash01(
-                                    (semente * 1_000_000.0) as u64 + a as u64 * 104729,
-                                ),
-                                ang.sin() * d,
-                            ],
-                            [raio * 0.58, raio * 0.52, raio * 0.58],
-                        )
-                    }
-                })
-                .collect()
-        }
-    }
+/// Chave do modelo da arvore igual a do `set_props` dela:
+/// especie mais variante tirada da rotacao, quatro variantes.
+pub fn chave_modelo_arvore(q: &PropInst) -> u32 {
+    let variante = ((q.rot * 7919.0) as u32) & 3;
+    q.species as u32 | (variante << 16)
 }
 
-/// Instancias de tronco e copa da janela, mais perto primeiro,
-/// tetos declarados. Layout de 17 floats por instancia, o mesmo
-/// do shader. Devolve troncos, copas e arvores consideradas.
-pub fn gerar_instancias_arvores(
+/// Modelo de arvore da Haruna, sem tocar uma virgula: mesma
+/// chamada que o `set_props` dela faz, arquétipo, clima medio da
+/// especie, estagio, idade pela variante e semente pela chave.
+/// Devolve a arvore crescida, madeira e folhinha assada na malha
+/// separadas pelo marcador `wood`, os tufos de folha fora da
+/// malha e a malha canonica de tufo dela.
+pub fn modelo_arvore_enki(
+    especie: u16,
+    variante: u32,
+) -> (enki::tree::Grown, enki::obj::Mesh) {
+    let nome = enki::terrain::scatter::species_name(especie);
+    let chave = especie as u32 | (variante << 16);
+    let a = enki::tree::archetype_for(nome);
+    let sp = &enki::terrain::scatter::SPECIES[especie as usize];
+    let temp01 = (sp.t.0 + sp.t.1) * 0.5;
+    let humid = (sp.h.0 + sp.h.1) * 0.5;
+    let stage = enki::tree::mu(a.level);
+    let idade = 25.0 + variante as f32 * 30.0;
+    let crescida = enki::tree::grow(
+        a, nome, temp01, humid, stage, 0.8, idade, chave ^ 0x51ed_270b,
+    );
+    let tufo = enki::tree::tuft_mesh(chave ^ 0x2545_f491);
+    (crescida, tufo)
+}
+
+/// Matriz local de tufo igual a do render dela: base do eixo
+/// vezes tamanho mais translacao, coluna maior.
+fn matriz_tufo(t: &enki::tree::Tuft) -> [f32; 16] {
+    let w = enki::render::norm(t.axis);
+    let ajuda = if w[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    let cruz = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let u = enki::render::norm(cruz(ajuda, w));
+    let v = cruz(w, u);
+    let s = t.size;
+    [
+        u[0] * s, u[1] * s, u[2] * s, 0.0,
+        v[0] * s, v[1] * s, v[2] * s, 0.0,
+        w[0] * s, w[1] * s, w[2] * s, 0.0,
+        t.at[0], t.at[1], t.at[2], 1.0,
+    ]
+}
+
+/// Instancias de arvore agrupadas por modelo dela, sem teto e
+/// sem recorte novo: a janela que chega e a mesma que iria para
+/// o `set_props` dela. Layout de 16 floats, o do shader:
+/// posicao e rotacao, escala, semente, variacao e altura do
+/// modelo, tinta da copa e tinta do tronco.
+pub fn agrupar_arvores_enki(
     props: &[PropInst],
-    centro: [f32; 3],
-) -> (Vec<[f32; 17]>, Vec<[f32; 17]>, usize) {
-    let mut arvores: Vec<&PropInst> = props
-        .iter()
-        .filter(|q| {
-            enki::terrain::scatter::species_kind(q.species)
-                == enki::terrain::scatter::Kind::Tree
-        })
-        .collect();
-    arvores.sort_by(|a, b| {
-        let da = (a.pos[0] - centro[0]).powi(2) + (a.pos[2] - centro[2]).powi(2);
-        let db = (b.pos[0] - centro[0]).powi(2) + (b.pos[2] - centro[2]).powi(2);
-        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let consideradas = arvores.len();
-    let mut troncos = Vec::new();
-    let mut copas = Vec::new();
-    for q in arvores {
-        if troncos.len() >= TETO_TRONCOS_3D || copas.len() >= TETO_COPAS_3D {
-            break;
+    alturas_modelo: &HashMap<u32, f32>,
+) -> std::collections::BTreeMap<u32, Vec<[f32; 16]>> {
+    let mut grupos: std::collections::BTreeMap<u32, Vec<[f32; 16]>> =
+        std::collections::BTreeMap::new();
+    for q in props {
+        if enki::terrain::scatter::species_kind(q.species)
+            != enki::terrain::scatter::Kind::Tree
+        {
+            continue;
         }
+        let chave = chave_modelo_arvore(q);
+        let Some(&altura_modelo) = alturas_modelo.get(&chave) else {
+            continue;
+        };
         let nome = enki::terrain::scatter::species_name(q.species);
-        let (tinta_copa, tinta_tronco, raio_tronco, _, _) = parametros_especie(nome);
+        let (tinta_copa, tinta_tronco) = parametros_especie(nome);
         let semente = semente_instancia(q);
         let variacao = hash01((semente * 1_000_000.0) as u64 ^ 0x9e3779b9);
-        let altura = q.height.max(0.5);
-        troncos.push([
-            q.pos[0], q.pos[1], q.pos[2], altura, q.rot, q.species as f32, semente,
-            0.0, 0.0, 0.0, altura * raio_tronco * (0.85 + 0.4 * variacao), 0.0, 0.0,
-            tinta_tronco[0], tinta_tronco[1], tinta_tronco[2], variacao,
+        grupos.entry(chave).or_default().push([
+            q.pos[0], q.pos[1], q.pos[2], q.rot,
+            q.height / altura_modelo.max(1e-4), semente, variacao, altura_modelo,
+            tinta_copa[0], tinta_copa[1], tinta_copa[2], 1.0,
+            tinta_tronco[0], tinta_tronco[1], tinta_tronco[2], 1.0,
         ]);
-        let dist = ((q.pos[0] - centro[0]).powi(2) + (q.pos[2] - centro[2]).powi(2)).sqrt();
-        let lod = if dist <= 220.0 {
-            0
-        } else if dist <= 900.0 {
-            1
-        } else {
-            2
-        };
-        for (centro_c, raio_c) in aglomerados_copa(nome, semente, lod) {
-            if copas.len() >= TETO_COPAS_3D {
-                break;
-            }
-            copas.push([
-                q.pos[0], q.pos[1], q.pos[2], altura, q.rot, q.species as f32, semente,
-                centro_c[0], centro_c[1], centro_c[2], raio_c[0], raio_c[1], raio_c[2],
-                tinta_copa[0], tinta_copa[1], tinta_copa[2], variacao,
-            ]);
-        }
     }
-    (troncos, copas, consideradas)
+    grupos
 }
 
-/// Props que seguem para o render dela: tudo menos arvore, que
-/// agora e passe proprio do EET com material da Ishtar.
+/// Props que seguem para o render dela: tudo menos arvore. A
+/// arvore volta no passe de textura do EET com o modelo dela,
+/// porque o render dela nao expoe textura externa de prop.
 pub fn props_sem_arvores(props: &[PropInst]) -> Vec<PropInst> {
     props
         .iter()
@@ -934,152 +890,42 @@ pub fn props_sem_arvores(props: &[PropInst]) -> Vec<PropInst> {
         .collect()
 }
 
-/// Geometria unitaria de tronco com galhos, vertices de 9 floats:
-/// posicao, normal, uv e parte. Cilindros afunilados de 7 e 5
-/// lados, barato para instanciar milhares.
-pub fn geometria_tronco() -> (Vec<[f32; 9]>, Vec<u32>) {
-    let mut verts: Vec<[f32; 9]> = Vec::new();
-    let mut idx: Vec<u32> = Vec::new();
-    let cilindro = |de: [f32; 3], ate: [f32; 3], r0: f32, r1: f32, lados: usize,
-                        verts: &mut Vec<[f32; 9]>, idx: &mut Vec<u32>| {
-        let eixo = [ate[0] - de[0], ate[1] - de[1], ate[2] - de[2]];
-        let el = (eixo[0] * eixo[0] + eixo[1] * eixo[1] + eixo[2] * eixo[2])
-            .sqrt()
-            .max(1e-6);
-        let e = [eixo[0] / el, eixo[1] / el, eixo[2] / el];
-        let ajuda = if e[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
-        let u = {
-            let c = [
-                ajuda[1] * e[2] - ajuda[2] * e[1],
-                ajuda[2] * e[0] - ajuda[0] * e[2],
-                ajuda[0] * e[1] - ajuda[1] * e[0],
-            ];
-            let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-6);
-            [c[0] / l, c[1] / l, c[2] / l]
-        };
-        let v = [
-            e[1] * u[2] - e[2] * u[1],
-            e[2] * u[0] - e[0] * u[2],
-            e[0] * u[1] - e[1] * u[0],
-        ];
-        let base = verts.len() as u32;
-        for (anel, (centro, raio)) in [(de, r0), (ate, r1)].iter().enumerate() {
-            for lado in 0..=lados {
-                let ang = lado as f32 / lados as f32 * std::f32::consts::TAU;
-                let dir = [
-                    u[0] * ang.cos() + v[0] * ang.sin(),
-                    u[1] * ang.cos() + v[1] * ang.sin(),
-                    u[2] * ang.cos() + v[2] * ang.sin(),
-                ];
-                verts.push([
-                    centro[0] + dir[0] * raio,
-                    centro[1] + dir[1] * raio,
-                    centro[2] + dir[2] * raio,
-                    dir[0], dir[1], dir[2],
-                    lado as f32 / lados as f32,
-                    anel as f32,
-                    0.0,
-                ]);
-            }
-        }
-        let passo = (lados + 1) as u32;
-        for lado in 0..lados as u32 {
-            let a = base + lado;
-            let b = base + lado + 1;
-            let c = base + passo + lado;
-            let d = base + passo + lado + 1;
-            idx.extend_from_slice(&[a, c, b, b, c, d]);
-        }
-    };
-    // Tronco em tres trechos afunilando, raiz larga embaixo.
-    cilindro([0.0, -0.02, 0.0], [0.0, 0.35, 0.0], 1.25, 0.78, 7, &mut verts, &mut idx);
-    cilindro([0.0, 0.35, 0.0], [0.0, 0.68, 0.0], 0.78, 0.45, 7, &mut verts, &mut idx);
-    cilindro([0.0, 0.68, 0.0], [0.0, 0.92, 0.0], 0.45, 0.16, 7, &mut verts, &mut idx);
-    // Galhos para dentro da copa, angulos e alturas variados.
-    for g in 0..5 {
-        let ang = g as f32 / 5.0 * std::f32::consts::TAU + 0.7;
-        let y0 = 0.42 + 0.09 * g as f32;
-        let alcance = 0.16 - 0.012 * g as f32;
-        cilindro(
-            [0.0, y0, 0.0],
-            [ang.cos() * alcance, y0 + 0.30, ang.sin() * alcance],
-            0.30,
-            0.07,
-            5,
-            &mut verts,
-            &mut idx,
-        );
-    }
-    (verts, idx)
+struct ModeloArvoreGpu {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    icount: u32,
+    altura: f32,
+    vb_tufo: wgpu::Buffer,
+    ib_tufo: wgpu::Buffer,
+    icount_tufo: u32,
+    mats_tufo: wgpu::Buffer,
+    tufos: u32,
 }
 
-/// Geometria unitaria de aglomerado de copa: icosaedro subdividido
-/// uma vez, 80 triangulos, uv esferica para o material da Ishtar.
-pub fn geometria_copa() -> (Vec<[f32; 9]>, Vec<u32>) {
-    let t = (1.0 + 5.0f32.sqrt()) / 2.0;
-    let mut pontos: Vec<[f32; 3]> = vec![
-        [-1.0, t, 0.0], [1.0, t, 0.0], [-1.0, -t, 0.0], [1.0, -t, 0.0],
-        [0.0, -1.0, t], [0.0, 1.0, t], [0.0, -1.0, -t], [0.0, 1.0, -t],
-        [t, 0.0, -1.0], [t, 0.0, 1.0], [-t, 0.0, -1.0], [-t, 0.0, 1.0],
-    ];
-    for p in pontos.iter_mut() {
-        let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-        *p = [p[0] / l, p[1] / l, p[2] / l];
-    }
-    let faces: [[usize; 3]; 20] = [
-        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
-        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
-        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
-        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
-    ];
-    let mut verts: Vec<[f32; 9]> = Vec::new();
-    let mut idx: Vec<u32> = Vec::new();
-    let meio = |a: [f32; 3], b: [f32; 3]| {
-        let m = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
-        let l = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-6);
-        [m[0] / l, m[1] / l, m[2] / l]
-    };
-    let empurrar = |p: [f32; 3], verts: &mut Vec<[f32; 9]>| -> u32 {
-        let u = 0.5 + p[2].atan2(p[0]) / std::f32::consts::TAU;
-        let v = 0.5 - p[1].asin() / std::f32::consts::PI;
-        verts.push([p[0], p[1], p[2], p[0], p[1], p[2], u, v, 1.0]);
-        verts.len() as u32 - 1
-    };
-    for f in faces {
-        let (a, b, c) = (pontos[f[0]], pontos[f[1]], pontos[f[2]]);
-        let (ab, bc, ca) = (meio(a, b), meio(b, c), meio(c, a));
-        let ia = empurrar(a, &mut verts);
-        let ib = empurrar(b, &mut verts);
-        let ic = empurrar(c, &mut verts);
-        let iab = empurrar(ab, &mut verts);
-        let ibc = empurrar(bc, &mut verts);
-        let ica = empurrar(ca, &mut verts);
-        idx.extend_from_slice(&[
-            ia, iab, ica, ib, ibc, iab, ic, ica, ibc, iab, ibc, ica,
-        ]);
-    }
-    (verts, idx)
+struct DesenhoArvore {
+    chave: u32,
+    bind: wgpu::BindGroup,
+    instancias: u32,
 }
 
-/// Passe proprio de arvores do EET: tronco com casca e copa com
-/// aglomerado e folha da Ishtar, instanciado, LOD por distancia,
-/// sombra do terreno e luz por sol. O Enki nao muda: scatter,
-/// especie, posicao e altura sao dela, arvore so nao vai mais
-/// para o `set_props` dela, onde saia inteira verde chapada.
+/// Textura da Ishtar no modelo de arvore da Haruna. Escopo
+/// estrito, pedido de Mateus em 2026-12-29: so textura. A
+/// geometria e a dela inteira, tronco, galho, folhinha assada e
+/// tufo de folha do gerador modular dela, mesma variante, idade,
+/// semente e escala do `set_props` dela. Nada de bola,
+/// aglomerado ou geometria nova. Madeira recebe casca da
+/// Ishtar, folhinha e tufo recebem folha com alfa e copa, tinta
+/// forte por especie e variacao por instancia.
 pub struct ArvoresIshtar {
     pipe: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
+    bgl_instancias: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
-    vb_tronco: wgpu::Buffer,
-    ib_tronco: wgpu::Buffer,
-    icount_tronco: u32,
-    vb_copa: wgpu::Buffer,
-    ib_copa: wgpu::Buffer,
-    icount_copa: u32,
-    instancias: wgpu::Buffer,
-    troncos: u32,
-    copas: u32,
+    modelos: HashMap<u32, ModeloArvoreGpu>,
+    desenhos: Vec<DesenhoArvore>,
     pub arvores_janela: usize,
+    pub troncos: u32,
+    pub copas: u32,
     sol: (f32, f32),
     sois: Vec<SolAtual>,
     mundo_lado: f32,
@@ -1120,7 +966,7 @@ impl ArvoresIshtar {
         });
         let uniform = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("arvore-ishtar-uniform"),
-            size: 224,
+            size: 240,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1188,9 +1034,23 @@ impl ArvoresIshtar {
             layout: &bgl,
             entries: &entradas,
         });
+        let entrada_storage = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bgl_instancias = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("arvore-ishtar-inst-bgl"),
+            entries: &[entrada_storage(0), entrada_storage(1)],
+        });
         let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("arvore-ishtar-layout"),
-            bind_group_layouts: &[Some(&bgl)],
+            bind_group_layouts: &[Some(&bgl), Some(&bgl_instancias)],
             immediate_size: 0,
         });
         let sh = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1203,24 +1063,13 @@ impl ArvoresIshtar {
             vertex: wgpu::VertexState {
                 module: &sh,
                 entry_point: Some("vs"),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: 36,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32
-                        ],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: 68,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![
-                            4 => Float32x3, 5 => Float32, 6 => Float32, 7 => Float32,
-                            8 => Float32, 9 => Float32x3, 10 => Float32x3,
-                            11 => Float32x3, 12 => Float32
-                        ],
-                    }),
-                ],
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 28,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3, 1 => Float32x3, 2 => Float32
+                    ],
+                })],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -1234,7 +1083,7 @@ impl ArvoresIshtar {
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -1248,83 +1097,163 @@ impl ArvoresIshtar {
             multiview_mask: None,
             cache: None,
         });
-        let buffer_geo = |rotulo: &str, verts: &[[f32; 9]], idx: &[u32]| {
-            let vb = r.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(rotulo),
-                size: (verts.len() * 36) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bytes: Vec<u8> = verts
-                .iter()
-                .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
-                .collect();
-            r.queue.write_buffer(&vb, 0, &bytes);
-            let ib = r.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(rotulo),
-                size: (idx.len() * 4) as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
-            r.queue.write_buffer(&ib, 0, &bytes);
-            (vb, ib, idx.len() as u32)
-        };
-        let (verts_t, idx_t) = geometria_tronco();
-        let (vb_tronco, ib_tronco, icount_tronco) = buffer_geo("arvore-tronco-geo", &verts_t, &idx_t);
-        let (verts_c, idx_c) = geometria_copa();
-        let (vb_copa, ib_copa, icount_copa) = buffer_geo("arvore-copa-geo", &verts_c, &idx_c);
-        let instancias = r.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("arvore-ishtar-instancias"),
-            size: ((TETO_TRONCOS_3D + TETO_COPAS_3D) * 68) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        println!(
-            "arvores Ishtar 3D: tronco {} triangulos, copa {} triangulos, tetos {} troncos e {} aglomerados",
-            icount_tronco / 3,
-            icount_copa / 3,
-            TETO_TRONCOS_3D,
-            TETO_COPAS_3D
-        );
         ArvoresIshtar {
             pipe,
             bind,
+            bgl_instancias,
             uniform,
-            vb_tronco,
-            ib_tronco,
-            icount_tronco,
-            vb_copa,
-            ib_copa,
-            icount_copa,
-            instancias,
+            modelos: HashMap::new(),
+            desenhos: Vec::new(),
+            arvores_janela: 0,
             troncos: 0,
             copas: 0,
-            arvores_janela: 0,
             sol: prep.sol,
             sois: prep.sois.clone(),
             mundo_lado: prep.mundo_ishtar.world,
         }
     }
 
-    /// Janela nova de arvores: gera instancias na CPU, mais perto
-    /// primeiro, e sobe uma vez. Mesmo ritmo do refresh de props,
-    /// nada por quadro. Devolve milissegundos da geracao.
-    pub fn definir_janela(&mut self, r: &Renderer, props: &[PropInst], centro: [f32; 3]) -> f64 {
-        let inicio = Instant::now();
-        let (troncos, copas, consideradas) = gerar_instancias_arvores(props, centro);
-        self.arvores_janela = consideradas;
-        self.troncos = troncos.len() as u32;
-        self.copas = copas.len() as u32;
-        let mut bytes: Vec<u8> = Vec::with_capacity((troncos.len() + copas.len()) * 68);
-        for inst in troncos.iter().chain(copas.iter()) {
-            for f in inst {
-                bytes.extend_from_slice(&f.to_le_bytes());
+    fn garantir_modelo(&mut self, r: &Renderer, chave: u32) {
+        if self.modelos.contains_key(&chave) {
+            return;
+        }
+        let especie = (chave & 0xffff) as u16;
+        let variante = chave >> 16;
+        let (crescida, tufo) = modelo_arvore_enki(especie, variante);
+        let altura = crescida.mesh.height();
+        let buffer = |rotulo: &str, bytes: &[u8], uso: wgpu::BufferUsages| {
+            let b = r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(rotulo),
+                size: bytes.len().max(4) as u64,
+                usage: uso | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if !bytes.is_empty() {
+                r.queue.write_buffer(&b, 0, bytes);
             }
+            b
+        };
+        // Vertice dela, posicao e normal, mais a parte que o
+        // marcador `wood` dela ja separa: 0 madeira, 1 folhinha
+        // assada. Anotacao de material, geometria intacta.
+        let mut parte_vertice = vec![1.0f32; crescida.mesh.pos.len()];
+        for &i in &crescida.mesh.idx[..crescida.wood.min(crescida.mesh.idx.len())] {
+            parte_vertice[i as usize] = 0.0;
         }
-        if !bytes.is_empty() {
-            r.queue.write_buffer(&self.instancias, 0, &bytes);
+        let mut dados: Vec<f32> = Vec::with_capacity(crescida.mesh.pos.len() * 7);
+        for (k, (p, n)) in crescida.mesh.pos.iter().zip(crescida.mesh.nrm.iter()).enumerate() {
+            dados.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], parte_vertice[k]]);
         }
+        let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let vb = buffer("arvore-enki-vb", &bytes, wgpu::BufferUsages::VERTEX);
+        let bytes: Vec<u8> = crescida.mesh.idx.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let ib = buffer("arvore-enki-ib", &bytes, wgpu::BufferUsages::INDEX);
+        let mut dados_tufo: Vec<f32> = Vec::with_capacity(tufo.pos.len() * 7);
+        for (p, n) in tufo.pos.iter().zip(tufo.nrm.iter()) {
+            dados_tufo.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], 2.0]);
+        }
+        let bytes: Vec<u8> = dados_tufo.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let vb_tufo = buffer("arvore-enki-tufo-vb", &bytes, wgpu::BufferUsages::VERTEX);
+        let bytes: Vec<u8> = tufo.idx.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let ib_tufo = buffer("arvore-enki-tufo-ib", &bytes, wgpu::BufferUsages::INDEX);
+        let mats: Vec<[f32; 16]> = crescida.tufts.iter().map(matriz_tufo).collect();
+        let bytes: Vec<u8> = mats
+            .iter()
+            .flat_map(|m| m.iter().flat_map(|f| f.to_le_bytes()))
+            .collect();
+        let mats_tufo = buffer("arvore-enki-tufo-mats", &bytes, wgpu::BufferUsages::STORAGE);
+        println!(
+            "modelo de arvore da Haruna {} variante {}: madeira {} triangulos, folhinha {} triangulos, {} tufos de {} triangulos, altura {:.1} m",
+            enki::terrain::scatter::species_name(especie),
+            variante,
+            crescida.wood / 3,
+            (crescida.mesh.idx.len() - crescida.wood.min(crescida.mesh.idx.len())) / 3,
+            crescida.tufts.len(),
+            tufo.idx.len() / 3,
+            altura
+        );
+        self.modelos.insert(
+            chave,
+            ModeloArvoreGpu {
+                vb,
+                ib,
+                icount: crescida.mesh.idx.len() as u32,
+                altura,
+                vb_tufo,
+                ib_tufo,
+                icount_tufo: tufo.idx.len() as u32,
+                mats_tufo,
+                tufos: crescida.tufts.len() as u32,
+            },
+        );
+    }
+
+    /// Janela nova de arvores: garante os modelos dela que
+    /// faltam, uma vez por especie e variante, agrupa as
+    /// instancias e sobe uma vez. Nada por quadro. Devolve
+    /// milissegundos da geracao de instancias.
+    pub fn definir_janela(&mut self, r: &Renderer, props: &[PropInst], _centro: [f32; 3]) -> f64 {
+        let chaves: Vec<u32> = props
+            .iter()
+            .filter(|q| {
+                enki::terrain::scatter::species_kind(q.species)
+                    == enki::terrain::scatter::Kind::Tree
+            })
+            .map(chave_modelo_arvore)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for chave in chaves {
+            self.garantir_modelo(r, chave);
+        }
+        let inicio = Instant::now();
+        let alturas: HashMap<u32, f32> = self
+            .modelos
+            .iter()
+            .map(|(k, m)| (*k, m.altura))
+            .collect();
+        let grupos = agrupar_arvores_enki(props, &alturas);
+        self.arvores_janela = grupos.values().map(|g| g.len()).sum();
+        self.troncos = self.arvores_janela as u32;
+        self.copas = grupos
+            .iter()
+            .map(|(k, g)| g.len() as u32 * self.modelos[k].tufos)
+            .sum();
+        self.desenhos = grupos
+            .into_iter()
+            .map(|(chave, instancias)| {
+                let bytes: Vec<u8> = instancias
+                    .iter()
+                    .flat_map(|i| i.iter().flat_map(|f| f.to_le_bytes()))
+                    .collect();
+                let ibuf = r.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("arvore-ishtar-instancias"),
+                    size: bytes.len().max(4) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                r.queue.write_buffer(&ibuf, 0, &bytes);
+                let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("arvore-ishtar-inst-bind"),
+                    layout: &self.bgl_instancias,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: ibuf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.modelos[&chave].mats_tufo.as_entire_binding(),
+                        },
+                    ],
+                });
+                DesenhoArvore {
+                    chave,
+                    bind,
+                    instancias: instancias.len() as u32,
+                }
+            })
+            .collect();
         inicio.elapsed().as_secs_f64() * 1000.0
     }
 
@@ -1333,26 +1262,16 @@ impl ArvoresIshtar {
         self.sois = sois;
     }
 
-    pub fn desenhar(
-        &self,
-        r: &Renderer,
-        view: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        cam: &Camera,
-        aspect: f32,
-        far: f32,
-        tempo: f32,
-    ) {
-        if self.troncos == 0 && self.copas == 0 {
-            return;
-        }
+    fn escrever_uniform(&self, r: &Renderer, cam: &Camera, aspect: f32, far: f32, tempo: f32, modo: f32, tufos: u32) {
         let vp = cam.view_proj(aspect, far);
-        let mut dados = [0f32; 56];
+        let mut dados = [0f32; 60];
         dados[..16].copy_from_slice(&vp);
         dados[16..19].copy_from_slice(&cam.eye);
         dados[20] = tempo;
         dados[21] = self.mundo_lado;
         dados[22] = self.sois.len().min(4) as f32;
+        dados[23] = modo;
+        dados[56] = tufos as f32;
         if self.sois.is_empty() {
             let (elev, azim) = self.sol;
             dados[24] = elev.cos() * azim.cos();
@@ -1372,50 +1291,73 @@ impl ArvoresIshtar {
         }
         let bytes: Vec<u8> = dados.iter().flat_map(|f| f.to_le_bytes()).collect();
         r.queue.write_buffer(&self.uniform, 0, &bytes);
-        let mut enc = r.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("arvore-ishtar"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipe);
-            pass.set_bind_group(0, &self.bind, &[]);
-            pass.set_vertex_buffer(1, self.instancias.slice(..));
-            if self.troncos > 0 {
-                pass.set_vertex_buffer(0, self.vb_tronco.slice(..));
-                pass.set_index_buffer(self.ib_tronco.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.icount_tronco, 0, 0..self.troncos);
-            }
-            if self.copas > 0 {
-                pass.set_vertex_buffer(0, self.vb_copa.slice(..));
-                pass.set_index_buffer(self.ib_copa.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(
-                    0..self.icount_copa,
-                    0,
-                    self.troncos..self.troncos + self.copas,
-                );
+    }
+
+    pub fn desenhar(
+        &self,
+        r: &Renderer,
+        view: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        cam: &Camera,
+        aspect: f32,
+        far: f32,
+        tempo: f32,
+    ) {
+        if self.desenhos.is_empty() {
+            return;
+        }
+        for modo in [0.0f32, 1.0] {
+            for desenho in &self.desenhos {
+                let modelo = &self.modelos[&desenho.chave];
+                if modo > 0.5 && (modelo.tufos == 0 || modelo.icount_tufo == 0) {
+                    continue;
+                }
+                self.escrever_uniform(r, cam, aspect, far, tempo, modo, modelo.tufos);
+                let mut enc = r.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("arvore-ishtar"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(&self.pipe);
+                    pass.set_bind_group(0, &self.bind, &[]);
+                    pass.set_bind_group(1, &desenho.bind, &[]);
+                    if modo < 0.5 {
+                        pass.set_vertex_buffer(0, modelo.vb.slice(..));
+                        pass.set_index_buffer(modelo.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..modelo.icount, 0, 0..desenho.instancias);
+                    } else {
+                        pass.set_vertex_buffer(0, modelo.vb_tufo.slice(..));
+                        pass.set_index_buffer(modelo.ib_tufo.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(
+                            0..modelo.icount_tufo,
+                            0,
+                            0..desenho.instancias * modelo.tufos,
+                        );
+                    }
+                }
+                r.queue.submit([enc.finish()]);
             }
         }
-        r.queue.submit([enc.finish()]);
     }
 }
 
@@ -2393,7 +2335,7 @@ impl AguaIshtar {
         dados[16..19].copy_from_slice(&cam.eye);
         dados[20..23].copy_from_slice(&sun);
         dados[23] = tempo;
-        dados[24] = 0.00022;
+        dados[24] = DENSIDADE_NEVOA;
         dados[25] = 256.0;
         dados[26] = self.sois.len().min(4) as f32;
         dados[28..32].copy_from_slice(&self.vento);
@@ -2461,7 +2403,7 @@ impl AguaIshtar {
             qdados[19] = tempo;
             qdados[20..23].copy_from_slice(&sun);
             qdados[23] = if goticulas { 1.0 } else { 0.0 };
-            qdados[24] = 0.00022;
+            qdados[24] = DENSIDADE_NEVOA;
             qdados[28..31].copy_from_slice(&right);
             qdados[32..35].copy_from_slice(&up);
             let qbytes: Vec<u8> = qdados.iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -2737,7 +2679,7 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
         r.set_props(&props_sem_arvores(props_quadro));
         let t_arv = arvores_pass.definir_janela(&r, props_quadro, cam.eye);
         println!(
-            "arvores Ishtar {}: {} na janela, {} troncos, {} aglomerados, instancias {:.1} ms",
+            "arvores Ishtar {}: {} na janela, {} arvores do modelo dela, {} tufos de folha, instancias {:.1} ms",
             nome, arvores_pass.arvores_janela, arvores_pass.troncos, arvores_pass.copas, t_arv
         );
         let t = Instant::now();
@@ -2946,7 +2888,7 @@ impl Jogo {
             if let Some(arvores) = self.arvores_gpu.as_mut() {
                 let t = arvores.definir_janela(g, &lista, olho);
                 arvores_log = format!(
-                    ", arvores Ishtar {} troncos {} aglomerados em {:.1} ms",
+                    ", arvores Ishtar {} arvores do modelo dela {} tufos em {:.1} ms",
                     arvores.troncos, arvores.copas, t
                 );
             }

@@ -365,11 +365,11 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
       / pow(max(1.0 + g * g - 2.0 * g * mu, 0.05), 1.5) * 0.055;
   }
   let cor_nevoa = clamp(vec3<f32>(0.46, 0.60, 0.80)
-    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(1.0));
+    + vec3<f32>(1.0, 0.88, 0.62) * fase_hg, vec3<f32>(0.0), vec3<f32>(0.85));
   // Ombro de exposicao da agua: primeiro plano nao estoura
   // branco, correcao da foto de Mateus em 2026-12-29.
   col = col / (vec3<f32>(1.0) + col * 0.45) * 1.22;
-  col = mix(col, cor_nevoa, clamp(fog, 0.0, 0.96));
+  col = mix(col, cor_nevoa, clamp(fog, 0.0, 0.92));
   // Transparencia por profundidade, angulo e distancia: margem
   // rasa dissolve no fundo, rasante reflete, longe vira nevoa.
   let edge = smoothstep(0.0, 1.8, i.depth);

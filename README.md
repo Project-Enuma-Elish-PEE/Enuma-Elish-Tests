@@ -952,6 +952,46 @@ display nem GPU nesta VM: prova e a foto de Mateus na maquina
 dele, arvore de perto, margem da agua e vista longe.
 
 
+## Textura no modelo dela, queda dissolvida e nevoa 0.15.0
+
+Correcao de Mateus em 2026-12-29: o modelo 3D da Haruna ja
+vem com folha, o pedido era so textura. A copa em bola de
+aglomerado da 0.14.0 foi revertida inteira, sem geometria
+nova, sem teto novo e sem LOD nosso. A arvore desenhada e o
+modelo dela, mesma chamada do `set_props` dela, mesma
+variante pela rotacao, idade, semente e escala: madeira e
+folhinha assada na malha separadas pelo marcador `wood`
+dela, tufos de folha instanciados com as matrizes dela.
+Madeira recebe casca da Ishtar com normal, folhinha e tufo
+recebem folha com alfa e copa em escala de metros do modelo,
+tinta forte por especie e variacao por instancia. O passe
+existe so porque o render dela nao expoe textura externa de
+prop; a geometria nao muda uma virgula. Smoke confere o
+modelo identico em duas geracoes: CommonTree variante 1 com
+4432 triangulos de madeira, 2510 de folhinha, 108 tufos de
+86 triangulos, 19,0 m. Instancias da janela, 13460 arvores
+em 16 modelos, geracao em 0,7 ms a 1/8 de nucleo.
+
+Queda: retangulo branco repetido morreu. Lamina com borda
+dissolvida em faixa larga comida por duas escalas de ruido,
+alfa comido pela mascara do corpo e teto de 0,27, cor menos
+branca. Goticula e nuvem do pe com janela radial que zera
+antes da borda do quad em qualquer direcao, erosao por ruido
+e alfa menor, descarte abaixo do limiar.
+
+Nevoa na densidade exata pedida por Mateus: 0,01863 por
+metro, distancia em metros na formula 1 menos exp de menos
+(d vezes densidade) elevado a 1,7. Vale 5,6 por cento a
+10 m, 58,8 por cento a 50 m e 94,4 por cento a 100 m, com
+teto de mistura 0,92 e cor com teto 0,85 para nao lavar.
+Vale nos passes da Ishtar, arvore, agua e queda. O terreno
+do render dela segue com a nevoa dela, sem gancho externo.
+
+Smoke com 76 checagens passou a 1/8 de nucleo. Quadro
+visual nao verificado aqui, sem display nem GPU nesta VM:
+prova e a foto de Mateus, arvore de perto, queda e vista
+com nevoa.
+
 ## Licenca
 
 AGPL v3, como o Enki, o Temenanki e a Ishtar. Ver `LICENSE`.

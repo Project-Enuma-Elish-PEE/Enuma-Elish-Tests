@@ -2512,35 +2512,69 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             "material copa da Ishtar com cor e normal para arvore".to_string(),
         )?;
     }
-
-    // Arvore 3D em passe proprio: Mateus mandou foto em
-    // 2026-12-29 de copa inteira verde chapada e tronco sem
-    // textura no render dela. Instancias saem do scatter dela,
-    // material copa, folha e tronco da Ishtar no shader.
+    // Textura no modelo dela, escopo estrito: Mateus corrigiu
+    // em 2026-12-29 que o modelo 3D da Haruna ja vem com folha
+    // e pediu so textura, nada de geometria nova. O modelo sai
+    // da mesma chamada do set_props dela e a geometria confere
+    // identica, madeira, folhinha assada e tufo.
     {
         use crate::render3d::{
-            aglomerados_copa, gerar_instancias_arvores, geometria_copa, geometria_tronco,
-            parametros_especie, props_sem_arvores,
+            agrupar_arvores_enki, chave_modelo_arvore, modelo_arvore_enki,
+            parametros_especie, props_sem_arvores, DENSIDADE_NEVOA,
         };
-        let (verts_t, idx_t) = geometria_tronco();
-        let (verts_c, idx_c) = geometria_copa();
+        let folha = ishtar::gerar_material(ishtar::Material::Folha, 7, 128, 128, 2.0)?;
+        let alfas: Vec<u8> = folha.cor.rgba.iter().skip(3).step_by(4).copied().collect();
+        let alfa_min = *alfas.iter().min().unwrap_or(&255);
+        let alfa_max = *alfas.iter().max().unwrap_or(&0);
+        let recortados = alfas.iter().filter(|&&a| a < 107).count();
         conferir(
-            idx_t.len() / 3 >= 60 && idx_c.len() / 3 == 80
-                && verts_t.iter().all(|v| v[8] == 0.0)
-                && verts_c.iter().all(|v| v[8] == 1.0),
+            alfa_min < 40 && alfa_max > 220 && recortados > alfas.len() / 20,
             format!(
-                "geometria arvore 3D tronco {} triangulos copa {} triangulos",
-                idx_t.len() / 3,
-                idx_c.len() / 3
+                "alfa da folha recorta, minimo {alfa_min}, maximo {alfa_max}, {} de {} pixels abaixo do limiar",
+                recortados,
+                alfas.len()
             ),
         )?;
+        // Nevoa exata pedida: 0,01863 por metro, distancia em
+        // metros, teto de mistura e cor com teto nos shaders.
+        let nevoa = |d: f32| 1.0 - (-(d * DENSIDADE_NEVOA).powf(1.7)).exp();
         conferir(
-            aglomerados_copa("CommonTree", 0.3, 0).len() == 7
-                && aglomerados_copa("CommonTree", 0.3, 1).len() == 3
-                && aglomerados_copa("CommonTree", 0.3, 2).len() == 1
-                && aglomerados_copa("PineTree", 0.3, 0).len() == 5
-                && aglomerados_copa("PalmTree", 0.3, 0).len() == 6,
-            "copa LOD perto forma inteira, meio tres, longe um aglomerado".to_string(),
+            DENSIDADE_NEVOA == 0.01863
+                && (nevoa(10.0) - 0.056).abs() < 0.004
+                && (nevoa(50.0) - 0.58).abs() < 0.02
+                && (nevoa(100.0) - 0.94).abs() < 0.02
+                && include_str!("arvore_ishtar.wgsl").contains("0.01863")
+                && include_str!("queda_ishtar.wgsl").contains("janela"),
+            format!(
+                "nevoa 0,01863 por metro: {:.1} por cento a 10 m, {:.1} a 50 m, {:.1} a 100 m, teto 0,92",
+                nevoa(10.0) * 100.0,
+                nevoa(50.0) * 100.0,
+                nevoa(100.0) * 100.0
+            ),
+        )?;
+        let comum = (0..enki::terrain::scatter::SPECIES.len() as u16)
+            .find(|&id| enki::terrain::scatter::species_name(id) == "CommonTree")
+            .unwrap_or(3);
+        let (crescida, tufo) = modelo_arvore_enki(comum, 1);
+        let (crescida2, tufo2) = modelo_arvore_enki(comum, 1);
+        conferir(
+            crescida.wood > 0
+                && crescida.wood < crescida.mesh.idx.len()
+                && !crescida.tufts.is_empty()
+                && !tufo.idx.is_empty()
+                && crescida.mesh.pos == crescida2.mesh.pos
+                && crescida.mesh.idx == crescida2.mesh.idx
+                && crescida.wood == crescida2.wood
+                && tufo.pos == tufo2.pos
+                && tufo.idx == tufo2.idx,
+            format!(
+                "modelo da Haruna intacto: madeira {} triangulos, folhinha {} triangulos, {} tufos de {} triangulos, altura {:.1} m, deterministico",
+                crescida.wood / 3,
+                (crescida.mesh.idx.len() - crescida.wood) / 3,
+                crescida.tufts.len(),
+                tufo.idx.len() / 3,
+                crescida.mesh.height()
+            ),
         )?;
         let outono = parametros_especie("BirchTree_Autumn").0;
         let pinheiro = parametros_especie("PineTree").0;
@@ -2560,36 +2594,43 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 rot: q.rot,
             })
             .collect();
-        let centro = [servidor.mundo_enki.world * 0.5, 0.0, servidor.mundo_enki.world * 0.5];
+        let mut alturas: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
+        for q in &props {
+            if enki::terrain::scatter::species_kind(q.species)
+                == enki::terrain::scatter::Kind::Tree
+            {
+                let chave = chave_modelo_arvore(q);
+                alturas.entry(chave).or_insert_with(|| {
+                    modelo_arvore_enki(q.species, chave >> 16).0.mesh.height()
+                });
+            }
+        }
         let t0 = std::time::Instant::now();
-        let (troncos, copas, consideradas) = gerar_instancias_arvores(&props, centro);
+        let grupos = agrupar_arvores_enki(&props, &alturas);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (troncos2, copas2, _) = gerar_instancias_arvores(&props, centro);
+        let grupos2 = agrupar_arvores_enki(&props, &alturas);
+        let total: usize = grupos.values().map(|g| g.len()).sum();
         let sem = props_sem_arvores(&props);
         conferir(
-            consideradas == servidor.total_arvores()
-                && !troncos.is_empty()
-                && copas.len() >= troncos.len()
-                && troncos.len() <= crate::render3d::TETO_TRONCOS_3D
-                && copas.len() <= crate::render3d::TETO_COPAS_3D
-                && troncos == troncos2
-                && copas == copas2
-                && sem.len() + consideradas == props.len(),
+            total == servidor.total_arvores()
+                && grupos == grupos2
+                && sem.len() + total == props.len(),
             format!(
-                "instancias arvore 3D {} arvores, {} troncos, {} aglomerados, geracao {:.1} ms, deterministico, tetos respeitados",
-                consideradas,
-                troncos.len(),
-                copas.len(),
+                "instancias do modelo dela {} arvores em {} modelos, geracao {:.1} ms, deterministico, sem teto novo",
+                total,
+                grupos.len(),
                 ms
             ),
         )?;
-        // Variacao por instancia: tinta e semente nao repetem em
-        // bloco, entropia sem gradificacao.
-        let sementes: std::collections::HashSet<u32> =
-            troncos.iter().take(2000).map(|t| (t[6] * 1e6) as u32).collect();
+        let sementes: std::collections::HashSet<u32> = grupos
+            .values()
+            .flat_map(|g| g.iter())
+            .take(2000)
+            .map(|t| (t[5] * 1e6) as u32)
+            .collect();
         conferir(
             sementes.len() > 1500,
-            format!("variacao por instancia {} sementes distintas em 2000 troncos", sementes.len()),
+            format!("variacao por instancia {} sementes distintas em 2000 arvores", sementes.len()),
         )?;
     }
 

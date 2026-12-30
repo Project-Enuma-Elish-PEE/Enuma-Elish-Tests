@@ -164,6 +164,13 @@ pub struct Opcoes3d {
     /// Amostra do mundo inteiro para o minimapa quando o 3D
     /// roda sobre regiao extraida por streaming.
     pub minimapa_mundo: Option<Arc<World>>,
+    /// Amostra do mundo inteiro nos campos do EET, para o fundo
+    /// receber a mesma textura de terreno da Ishtar que o
+    /// detalhe recebe. Sem ela o fundo usava a cor crua do
+    /// Enki, escura, contra o detalhe verde forte da Ishtar:
+    /// divisao diagonal escura na borda da regiao, foto de
+    /// Mateus em 2026-12-29.
+    pub fundo_amostra: Option<Arc<crate::Mundo>>,
 }
 
 impl Default for Opcoes3d {
@@ -196,6 +203,7 @@ impl Default for Opcoes3d {
             cidade: None,
             assentamento_inicial: 0,
             minimapa_mundo: None,
+            fundo_amostra: None,
         }
     }
 }
@@ -694,10 +702,31 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     };
 
     let mundo_ishtar = Arc::new(mundo_ishtar);
-    let minimapa_mundo = op
-        .minimapa_mundo
-        .clone()
-        .unwrap_or_else(|| Arc::clone(&mundo_ishtar));
+    // Fundo com a mesma cor do detalhe: textura de terreno da
+    // Ishtar sobre a amostra do mundo inteiro, mesmo caminho
+    // que pinta a regiao detalhada. Cor crua do Enki no fundo
+    // contra textura Ishtar no detalhe era a divisao escura
+    // diagonal da foto de Mateus em 2026-12-29.
+    let minimapa_mundo = match (&op.minimapa_mundo, &op.fundo_amostra) {
+        (Some(mapa), Some(amostra)) if fundo_amostra_valida(mundo_total_m, mapa.world, servidor.mundo.mundo_m) => {
+            match fundo_cores_ishtar(amostra, op.semente, op.hora) {
+                Ok(cores) if cores.len() == mapa.color.len() => {
+                    let mut w = crate::mundo_enki(amostra);
+                    w.color = cores;
+                    Arc::new(w)
+                }
+                Ok(_) => mapa.clone(),
+                Err(e) => {
+                    eprintln!("[fundo] textura Ishtar da amostra falhou, cor crua mantida: {e}");
+                    mapa.clone()
+                }
+            }
+        }
+        _ => op
+            .minimapa_mundo
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&mundo_ishtar)),
+    };
     let preparado = Preparado {
         mundo_ishtar,
         mundo_original: Arc::new(crate::mundo_enki(&servidor.mundo)),
@@ -1935,6 +1964,32 @@ impl ArvoresIshtar {
 /// plano de mar largo, centrado no mundo e tres metros e
 /// meio abaixo do nivel dela, fecha o horizonte. Vertice
 /// tem posicao, normal e cor, nove floats.
+/// Sol do fundo: o mesmo SUN fixo do Renderer dela, que
+/// ilumina o terreno detalhado. Sol da hora aqui escurecia
+/// o fundo contra o detalhe claro, divisao diagonal da
+/// foto de Mateus em 2026-12-29.
+pub fn fundo_sol() -> [f32; 3] {
+    enki::render::SUN
+}
+
+/// Cores do fundo pela mesma textura de terreno da Ishtar
+/// que pinta o detalhe, sobre a amostra do mundo inteiro.
+pub fn fundo_cores_ishtar(
+    amostra: &crate::Mundo,
+    semente: i64,
+    hora: f32,
+) -> Result<Vec<[u8; 3]>, String> {
+    let mut servidor = Servidor::novo(amostra.clone(), semente, hora);
+    let tex = servidor.textura_terreno_ishtar_lado(amostra.n)?;
+    let lado = tex.pedido.largura as usize;
+    if lado != amostra.n {
+        return Err(format!("textura do fundo {lado} contra amostra {}", amostra.n));
+    }
+    Ok((0..lado * lado)
+        .map(|k| [tex.rgba[k * 4], tex.rgba[k * 4 + 1], tex.rgba[k * 4 + 2]])
+        .collect())
+}
+
 pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
     let n = w.n;
     let cs = w.world / (n - 1).max(1) as f32;
@@ -1944,7 +1999,10 @@ pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
             let k = j * n + i;
             let x = fundo_vertice_local(i as f32 * cs, origem_m[0]);
             let z = fundo_vertice_local(j as f32 * cs, origem_m[1]);
-            let y = w.height[k].max(w.water[k]) - 3.0;
+            // Meio metro abaixo: tres metros viravam degrau
+            // visivel na borda da regiao detalhada. Quem
+            // garante fundo atras e o vies de profundidade.
+            let y = w.height[k].max(w.water[k]) - 0.5;
             let i0 = i.saturating_sub(1);
             let i1 = (i + 1).min(n - 1);
             let j0 = j.saturating_sub(1);
@@ -2017,7 +2075,6 @@ pub struct FundoMundo {
     ib: wgpu::Buffer,
     icount: u32,
     pub triangulos: usize,
-    sol: (f32, f32),
 }
 
 const FUNDO_WGSL: &str = r#"
@@ -2036,19 +2093,48 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
   let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
   return select(hi, lo, c <= vec3<f32>(0.04045));
 }
+fn hash2(p: vec2<f32>) -> f32 {
+  return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+fn noise2(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let a = hash2(i);
+  let b = hash2(i + vec2<f32>(1.0, 0.0));
+  let c = hash2(i + vec2<f32>(0.0, 1.0));
+  let d = hash2(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
-  // Mesma luz do terrain.wgsl dela: sem srgb_to_linear e sem
-  // luz o fundo lavava branco e desencaixava do detalhe,
-  // foto de Mateus em 2026-12-29. params.x e a densidade da
-  // nevoa, params.yzw a direcao do sol.
-  let n = normalize(i.nrm);
+  // Mesma luz e mesmo detalhe procedural do terrain.wgsl
+  // dela, sobre a mesma cor de entrada: textura Ishtar.
+  // Cor crua do Enki aqui contra textura Ishtar no detalhe
+  // era a divisao diagonal escura, foto de Mateus em
+  // 2026-12-29. params.x e a densidade da nevoa, params.yzw
+  // a direcao do sol. Posicao mundial para o ruido: wp e
+  // local, mas o ruido dela tambem usa wp local da regiao,
+  // entao os dois lados da borda quebram igual.
+  let p = i.wp.xz;
+  let d1 = noise2(p * 0.55);
+  let d2 = noise2(p * 2.7 + vec2<f32>(13.0, 7.0));
+  let d3 = noise2(p * 9.0 + vec2<f32>(3.0, 11.0));
+  let dcam = distance(i.wp, cam.eye.xyz);
+  let dlod = exp(-dcam / 5000.0);
+  let det = mix(0.5, d1 * 0.55 + d2 * 0.3 + d3 * 0.15, dlod);
+  let dn = vec3<f32>((d2 - 0.5) * 0.35, 0.0, (d3 - 0.5) * 0.35) * dlod;
+  let n = normalize(i.nrm + dn);
   let l = normalize(cam.params.yzw);
-  let base = srgb_to_linear(i.cor);
+  var base = srgb_to_linear(i.cor);
+  base *= 0.84 + 0.34 * det;
+  base = mix(base, base * vec3<f32>(1.06, 0.98, 0.88), clamp((d1 - 0.45) * 1.6, 0.0, 1.0) * 0.5);
   let ndl = max(dot(n, l), 0.0);
   let sky = vec3<f32>(0.30, 0.42, 0.58);
   let ground = vec3<f32>(0.14, 0.13, 0.11);
   let hemi = mix(ground, sky, n.y * 0.5 + 0.5);
   var col = base * (hemi * 0.62 + vec3<f32>(1.0, 0.94, 0.82) * ndl * 0.95);
+  let spec = pow(max(dot(reflect(-l, n), normalize(cam.eye.xyz - i.wp)), 0.0), 24.0);
+  col += spec * 0.05 * ndl;
   let d = distance(i.wp, cam.eye.xyz);
   let fog = 1.0 - exp(-pow(d * cam.params.x, 1.7));
   col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.92));
@@ -2163,7 +2249,7 @@ impl FundoMundo {
             "[fundo] terreno do mundo inteiro amostrado {}x{}, {} triangulos sob a regiao detalhada",
             n, n, triangulos
         );
-        Some(FundoMundo { pipe, bind, uniform, vb, ib, icount: idx.len() as u32, triangulos, sol: prep.sol })
+        Some(FundoMundo { pipe, bind, uniform, vb, ib, icount: idx.len() as u32, triangulos })
     }
 
     pub fn desenhar(&self, r: &Renderer, view: &wgpu::TextureView, depth: &wgpu::TextureView,
@@ -2173,10 +2259,7 @@ impl FundoMundo {
         dados[..16].copy_from_slice(&vp);
         dados[16] = cam.eye[0]; dados[17] = cam.eye[1]; dados[18] = cam.eye[2];
         dados[20] = densidade_nevoa;
-        let (elev, azim) = self.sol;
-        dados[21] = elev.cos() * azim.cos();
-        dados[22] = elev.sin().max(0.05);
-        dados[23] = elev.cos() * azim.sin();
+        dados[21..24].copy_from_slice(&fundo_sol());
         r.queue.write_buffer(&self.uniform, 0, &dados.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
         let mut enc = r.device.create_command_encoder(&Default::default());
         {

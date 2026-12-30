@@ -107,6 +107,7 @@ pub mod streaming;
 /// `sea` f32 em metros, depois cinco vetores f32 little-endian
 /// (`height`, `water`, `river`, `temp`, `humid`), cor RGB por celula
 /// e mascara u8. Cabecalho de 36 bytes, indice `j * n + i`.
+#[derive(Clone)]
 pub struct Mundo {
     pub n: usize,
     pub mundo_m: f32,
@@ -2961,6 +2962,39 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                     "fundo encaixado: canto global vira local ({:.0}, {:.0}), borda leste {:.0}, borda sul {:.0}, mar largo comeca em {:.0} na cota {:.1}, {} vertices {} triangulos sem indice fora",
                     verts_fundo[0], verts_fundo[2], verts_fundo[64 * 9],
                     verts_fundo[(64 * 65 * 9) + 2], mar[0], mar[1], nv, idx_fundo.len() / 3
+                ),
+            )?;
+        }
+        // Cor do fundo igual a do detalhe: mesma textura
+        // Ishtar, nao cor crua do Enki. Era a divisao diagonal
+        // escura na borda da regiao, foto de Mateus em
+        // 2026-12-29: detalhe verde forte, fundo oliva escuro.
+        {
+            let amostra = crate::fixture(7, 129);
+            let cores_fundo = crate::render3d::fundo_cores_ishtar(&amostra, 7, 10.5)?;
+            let mut servidor_detalhe = Servidor::novo(amostra.clone(), 7, 10.5);
+            let tex_detalhe = servidor_detalhe.textura_terreno_ishtar_lado(129)?;
+            let media = |cores: &[[u8; 3]]| -> [f64; 3] {
+                let mut s = [0f64; 3];
+                for c in cores {
+                    for k in 0..3 {
+                        s[k] += c[k] as f64;
+                    }
+                }
+                [s[0] / cores.len() as f64, s[1] / cores.len() as f64, s[2] / cores.len() as f64]
+            };
+            let mf = media(&cores_fundo);
+            let mc = media(&amostra.color);
+            let igual_detalhe = cores_fundo.iter().enumerate().all(|(k, c)| {
+                *c == [tex_detalhe.rgba[k * 4], tex_detalhe.rgba[k * 4 + 1], tex_detalhe.rgba[k * 4 + 2]]
+            });
+            conferir(
+                igual_detalhe
+                    && mf[1] > mc[1] + 3.0
+                    && crate::render3d::fundo_sol() == enki::render::SUN,
+                format!(
+                    "fundo com cor e sol do detalhe: textura Ishtar identica celula a celula, verde medio fundo {:.0} contra cru Enki {:.0}, sol do fundo igual ao SUN fixo do Renderer dela {:?}",
+                    mf[1], mc[1], crate::render3d::fundo_sol()
                 ),
             )?;
         }

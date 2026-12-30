@@ -575,6 +575,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 cidade: op.cidade.clone(),
                 assentamento_inicial: op.assentamento.saturating_sub(1),
                 minimapa_mundo: None,
+                fundo_amostra: None,
             };
             if let Some(stream) = streaming_ativo(op)? {
                 // 3D sobre a regiao pedida, extraida por leitura
@@ -626,6 +627,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                     let amostra = stream.ler_amostra(512)?;
                     op3d.minimapa_mundo =
                         Some(std::sync::Arc::new(eet::mundo_enki(&amostra)));
+                    op3d.fundo_amostra = Some(std::sync::Arc::new(amostra));
                 }
                 progresso(0.05, "extraindo regiao do mundo grande", 0.0);
                 let mundo = stream.extrair_mundo(centro_i, centro_j, lado)?;

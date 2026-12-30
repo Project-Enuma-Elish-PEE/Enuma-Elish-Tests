@@ -1418,3 +1418,21 @@ pontos conhecidos: canto global vira local pela origem,
 bordas leste e sul exatas e mar largo na cota certa. Quadro
 visual nao verificado nesta VM sem GPU: prova e foto de
 Mateus no mesmo lugar.
+
+## Fundo com cor e sol do detalhe 0.17.7
+
+Foto de Mateus em 2026-12-29: mesma divisao diagonal, agora
+escura. Causa raiz medida no codigo: o detalhe e iluminado
+pelo SUN fixo do Renderer dela e pintado com a textura de
+terreno da Ishtar, enquanto o fundo usava sol da hora, baixo,
+e cor crua do Enki. Dois insumos diferentes, dois terrenos
+visiveis com fronteira reta na borda da regiao.
+
+Correcao: fundo recebe a mesma textura Ishtar sobre a amostra
+do mundo inteiro, mesmo SUN fixo dela, mesmo detalhe
+procedural do terrain.wgsl no shader e meio metro abaixo em
+vez de tres, sem degrau na borda. Smoke com 100 checagens
+passou, nova provando textura identica celula a celula entre
+fundo e detalhe e sol do fundo igual ao SUN dela. Quadro
+visual nao verificado nesta VM sem GPU: prova e foto de
+Mateus no mesmo lugar.

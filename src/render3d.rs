@@ -2441,9 +2441,41 @@ pub fn agua_quad_dentro_mascara(mascara: &[u8], n: usize, cantos: [(usize, usize
 /// leste, Z para sul, célula = lado dividido por n menos
 /// um, bilinear na altura, máscara da célula mais próxima
 /// e fora da grade preso na borda com máscara decidindo
-/// vazio. É o `sample_at` do Enki, sem segunda cópia.
+/// vazio. Fallback local com a mesma conta do `sample_at`
+/// do Enki atual, lendo só os campos públicos antigos do
+/// `World`: clone local do Enki anterior a esse método
+/// compila sem pull, e o valor não muda quando ele atualizar.
 pub fn amostra_canonica(w: &World, x_m: f32, z_m: f32) -> (f32, bool, [f32; 3]) {
-    w.sample_at(x_m, z_m)
+    let n = w.n.max(1);
+    let cs = if n > 1 { w.world / (n - 1) as f32 } else { 1.0 };
+    let altura = |x: f32, z: f32| -> f32 {
+        if n == 1 || w.height.is_empty() {
+            return w.height.first().copied().unwrap_or(0.0);
+        }
+        let max = (n - 1) as f32;
+        let fx = (x / cs).clamp(0.0, max);
+        let fz = (z / cs).clamp(0.0, max);
+        let i0 = fx.floor() as usize;
+        let j0 = fz.floor() as usize;
+        let i1 = (i0 + 1).min(n - 1);
+        let j1 = (j0 + 1).min(n - 1);
+        let u = fx - i0 as f32;
+        let v = fz - j0 as f32;
+        let h = |i: usize, j: usize| w.height.get(j * n + i).copied().unwrap_or(0.0);
+        let a = h(i0, j0) * (1.0 - u) + h(i1, j0) * u;
+        let b = h(i0, j1) * (1.0 - u) + h(i1, j1) * u;
+        a * (1.0 - v) + b * v
+    };
+    let i = ((x_m / cs).round().max(0.0) as usize).min(n - 1);
+    let j = ((z_m / cs).round().max(0.0) as usize).min(n - 1);
+    let dx = (altura(x_m + cs, z_m) - altura(x_m - cs, z_m)) / (2.0 * cs);
+    let dz = (altura(x_m, z_m + cs) - altura(x_m, z_m - cs)) / (2.0 * cs);
+    let inv = 1.0 / (dx * dx + 1.0 + dz * dz).sqrt();
+    (
+        altura(x_m, z_m),
+        w.mask.get(j * n + i).copied().unwrap_or(0) == 1,
+        [-dx * inv, inv, -dz * inv],
+    )
 }
 
 /// Sag medido do fundo: rebaixamento só onde a curvatura
@@ -2462,7 +2494,15 @@ pub fn sag_medido(h: f32, vizinhos: [f32; 4]) -> f32 {
 /// subvegetação, pedra miúda e variação nascem da célula,
 /// da seed e do sal, determinísticos em qualquer cliente.
 pub fn detalhe_hash(seed: u32, celula: u32, sal: u32) -> f32 {
-    World::detail_hash(seed, celula, sal)
+    // Mesma mistura do `detail_hash` do Enki atual, local
+    // para clone antigo compilar sem pull e sem mudar valor.
+    let mut x = (celula ^ seed ^ sal).wrapping_mul(0x9e37_79b1);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85eb_ca77);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xc2b2_ae3d);
+    x ^= x >> 16;
+    (x & 0xffff) as f32 / 65535.0
 }
 
 /// Estatística do banco de prova de câmera fixa: mediana

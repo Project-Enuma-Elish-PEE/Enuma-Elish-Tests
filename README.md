@@ -1623,3 +1623,15 @@ pequenos por quadro, um por tile visivel e modelo, em troca
 de nao submeter vertice fora da vista. Quadro visual e
 tempo de GPU seguem prova na maquina de Mateus, esta VM nao
 tem GPU nem display.
+
+## Compatibilidade de clone local 0.18.2
+
+Erro de Mateus em 2026-12-30: Enki local anterior ao
+`sample_at` e ao `detail_hash` quebrava a compilacao, e o
+patch da Ishtar pelo clone ao lado rebaixava a dependencia
+para a versao velha dele. Correcao: amostrador canonico e
+hash de detalhe viraram fallback local no EET com a mesma
+conta e os mesmos valores, lendo so campos publicos antigos
+do `World`, sem exigir pull do Enki. A Ishtar entra por
+revisao git exata buscada pelo cargo, clone local ao lado
+nao manda mais na versao.

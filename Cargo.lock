@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "eet"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "enki",
  "ishtar",
@@ -860,6 +860,7 @@ dependencies = [
 [[package]]
 name = "ishtar"
 version = "0.14.1"
+source = "git+https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor?rev=72d11f8aec6897a1b0ed862e11ab94e6aad4e83d#72d11f8aec6897a1b0ed862e11ab94e6aad4e83d"
 
 [[package]]
 name = "itertools"

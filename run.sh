@@ -176,17 +176,15 @@ if [ ! -f ../Enki-Open-WorldGenerator/Cargo.toml ]; then
     git clone https://github.com/Project-Enuma-Elish-PEE/Enki-Open-WorldGenerator ../Enki-Open-WorldGenerator
 fi
 
-# A Ishtar tambem e dependencia de caminho ao lado (patch no Cargo.toml),
-# para o EET usar o mesmo codigo dela que estiver clonado aqui.
-if [ ! -f ../Ishtar-Open-Shaders-Processor/Cargo.toml ]; then
-    echo "Ishtar nao encontrada ao lado. Clonando para ../Ishtar-Open-Shaders-Processor"
-    git clone https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor ../Ishtar-Open-Shaders-Processor
-fi
-
+# A Ishtar entra por revisao git exata no Cargo.toml, buscada
+# pelo cargo: clone local antigo ao lado nao rebaixa a
+# dependencia nem exige pull manual. O Enki ao lado pode ser
+# anterior ao sample_at e ao detail_hash, o EET tem fallback
+# local com a mesma conta.
 echo "compilando o EET em release com $GFORTRAN_BIN"
 # janela abre sem pagar build a cada vez: so compila se o binario
 # faltar ou alguma fonte for mais nova que ele
-if [ ! -x target/release/eet ] || [ -n "$(find src Cargo.toml Cargo.lock ../Ishtar-Open-Shaders-Processor/src ../Ishtar-Open-Shaders-Processor/fortran ../Ishtar-Open-Shaders-Processor/Cargo.toml -newer target/release/eet -print -quit 2>/dev/null)" ]; then
+if [ ! -x target/release/eet ] || [ -n "$(find src Cargo.toml Cargo.lock -newer target/release/eet -print -quit 2>/dev/null)" ]; then
     GFORTRAN="$GFORTRAN_BIN" cargo build --release
 else
     echo "binario atual, pulando cargo build"

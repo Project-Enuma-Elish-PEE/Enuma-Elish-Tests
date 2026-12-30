@@ -1,6 +1,6 @@
 [package]
 name = "eet"
-version = "0.18.1"
+version = "0.18.2"
 edition = "2021"
 description = "Enuma Elish Tests (EET): servidor e cliente juntos para testar mundo do Enki com shaders da Ishtar"
 license = "AGPL-3.0-only"
@@ -14,7 +14,10 @@ name = "eet"
 path = "src/main.rs"
 
 [dependencies]
-ishtar = { git = "https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor" }
+# Revisao exata da Ishtar que o EET usa, buscada pelo cargo:
+# clone local antigo ao lado nao rebaixa mais a dependencia
+# nem exige pull manual para compilar.
+ishtar = { git = "https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor", rev = "72d11f8aec6897a1b0ed862e11ab94e6aad4e83d" }
 # o 3D e o app da Haruna como biblioteca, sem copia: run/shot/gen/map/
 # params/species/plant delegam para enki::app, com camera e movimento
 # dela. Path ao lado, igual o Temenanki faz (../../enki): o repo dela e
@@ -26,15 +29,6 @@ enki = { path = "../Enki-Open-WorldGenerator" }
 wgpu = "31"
 winit = "0.30"
 pollster = "0.4"
-
-# usa o clone local da Ishtar ao lado quando presente (run.sh clona do
-# mesmo endereco se faltar), para o EET enxergar as otimizacoes dela.
-# A astronomia pede a Ishtar 0.11.0: enquanto ela nao sobe, o patch
-# consome o working tree ao lado; depois do push dela, a dependencia
-# git resolve a 0.11.0 e o patch so mantem o clone ao lado como
-# fonte, igual ja era com as otimizacoes de ceu.
-[patch."https://github.com/Project-Enuma-Elish-PEE/Ishtar-Open-Shaders-Processor"]
-ishtar = { path = "../Ishtar-Open-Shaders-Processor" }
 
 [profile.release]
 opt-level = 3

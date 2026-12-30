@@ -1471,3 +1471,30 @@ passar da margem de chao detalhado. Quadro visual nao
 verificado nesta VM sem GPU: prova e Mateus andar ate a
 antiga borda no mesmo mundo e mandar foto, sem parte escura
 fora do mundo e sem cair do chao.
+
+## Horizonte de mar liso fora da mascara 0.17.9
+
+Mateus em 2026-12-29: fora do mundo, onde devia ser vazio,
+havia um plano azul com listras na paleta, como textura de
+agua esticada. Causa dupla: a agua detalhada lia a mascara
+cheia do mundo entregue ao render, preenchida fora da
+mascara real so para a saia de chunk nao desenhar solta, e
+o plano largo de mar do fundo recebia o ruido procedural do
+terreno no shader, que em angulo rasante vira listra.
+
+Correcao: a mascara real fica guardada no preparo e na
+janela, atravessando a troca de regiao do streaming, e a
+agua detalhada so nasce com os quatro cantos dentro dela.
+O fundo ganha marca de mar por vertice: mar e horizonte
+liso, sem ruido, sem detalhe e sem brilho, gradiente so por
+distancia ate o azul do ceu de horizonte. O chao fora da
+mascara na regiao detalhada desce para quarenta metros
+abaixo do nivel do mar, sob o plano de horizonte, na cor
+da nevoa.
+
+Smoke com 102 checagens, nova provando quad de agua dentro
+da mascara aceito e quad com canto fora rejeitado, e a
+checagem do fundo conferindo a marca de mar vertice a
+vertice. Quadro visual nao verificado nesta VM sem GPU:
+prova e foto de Mateus olhando para fora do mundo, sem
+plano azul listrado.

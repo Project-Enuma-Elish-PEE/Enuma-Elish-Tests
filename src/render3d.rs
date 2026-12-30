@@ -240,6 +240,11 @@ pub struct Preparado {
     pub mundo_ishtar: Arc<World>,
     /// Mundo dela como veio, cor original, para o quadro sem Ishtar.
     pub mundo_original: Arc<World>,
+    /// Mascara real do mundo, antes de a janela de streaming
+    /// preencher fora dela so para o render nao desenhar saia
+    /// solta. Agua detalhada e horizonte usam esta mascara:
+    /// fora do mundo nao nasce superficie com textura.
+    pub mascara_mundo: Arc<Vec<u8>>,
     /// Props do scatter real dela, convertidos para instancia.
     pub props: Vec<PropInst>,
     /// Panorama de ceu da Ishtar gravado, apontado em `ENKI_SKY`.
@@ -643,6 +648,7 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     // cor do terreno: iluminacao da Ishtar misturada com a agua dela
     // onde a superficie dela tem profundidade
     let textura = servidor.textura_terreno_ishtar()?;
+    let mascara_mundo = Arc::new(servidor.mundo.mask.clone());
     let mut mundo_ishtar = crate::mundo_enki(&servidor.mundo);
     let lado_tex = textura.pedido.largura as usize;
     let n = servidor.mundo.n;
@@ -688,14 +694,18 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     // desenha o quad, mas desenha a saia de todo chunk. Sem
     // chao embaixo isso vira grade branca fora da ilha, foto
     // de Mateus em 2026-12-29. Na janela local o fora da
-    // mascara vira fundo de mar plano na cor do mar, mask
-    // cheia so no mundo entregue ao render: scatter, agua da
-    // Ishtar e cidade ja foram decididos sobre a mascara real.
+    // mascara desce bem abaixo do plano de horizonte e ganha
+    // a cor da nevoa do ceu, mask cheia so no mundo entregue
+    // ao render: scatter, agua da Ishtar e cidade ja foram
+    // decididos sobre a mascara real, guardada acima. Fundo
+    // de mar plano a quatro metros do nivel virava plano
+    // azul com listras da textura esticada fora do mundo,
+    // foto seguinte de Mateus em 2026-12-29.
     if servidor.mundo.mundo_total_m > servidor.mundo.mundo_m + 1.0 {
         for k in 0..mundo_ishtar.mask.len() {
             if mundo_ishtar.mask[k] == 0 {
-                mundo_ishtar.height[k] = mundo_ishtar.height[k].min(mundo_ishtar.sea - 4.0);
-                mundo_ishtar.color[k] = [36, 115, 199];
+                mundo_ishtar.height[k] = mundo_ishtar.height[k].min(mundo_ishtar.sea - 40.0);
+                mundo_ishtar.color[k] = [148, 166, 189];
                 mundo_ishtar.mask[k] = 1;
             }
         }
@@ -896,6 +906,7 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     let preparado = Preparado {
         mundo_ishtar,
         mundo_original: Arc::new(crate::mundo_enki(&servidor.mundo)),
+        mascara_mundo,
         props,
         ceu_png,
         superficie_nivel: servidor.superficie.nivel.clone(),
@@ -2135,7 +2146,9 @@ impl ArvoresIshtar {
 /// da mascara. Fora dela nao ha plano quadrado branco: um
 /// plano de mar largo, centrado no mundo e tres metros e
 /// meio abaixo do nivel dela, fecha o horizonte. Vertice
-/// tem posicao, normal e cor, nove floats.
+/// tem posicao, normal, cor e marca de mar, dez floats: mar
+/// e horizonte liso na cor do ceu, sem ruido procedural nem
+/// textura esticada em listras fora do mundo.
 /// Sol do fundo: o mesmo SUN fixo do Renderer dela, que
 /// ilumina o terreno detalhado. Sol da hora aqui escurecia
 /// o fundo contra o detalhe claro, divisao diagonal da
@@ -2162,10 +2175,20 @@ pub fn fundo_cores_ishtar(
         .collect())
 }
 
+/// Quad de agua detalhada so nasce com os quatro cantos
+/// dentro da mascara real do mundo. Fora dela o horizonte e
+/// o mar liso do fundo, sem superficie com textura.
+pub fn agua_quad_dentro_mascara(mascara: &[u8], n: usize, cantos: [(usize, usize); 4]) -> bool {
+    mascara.len() == n * n
+        && cantos
+            .iter()
+            .all(|&(i, j)| i < n && j < n && mascara[j * n + i] == 1)
+}
+
 pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
     let n = w.n;
     let cs = w.world / (n - 1).max(1) as f32;
-    let mut verts: Vec<f32> = Vec::with_capacity((n * n + 4) * 9);
+    let mut verts: Vec<f32> = Vec::with_capacity((n * n + 4) * 10);
     for j in 0..n {
         for i in 0..n {
             let k = j * n + i;
@@ -2193,10 +2216,12 @@ pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
                     w.color[k][2] as f32 / 255.0,
                 ]
             };
+            let mar = if w.mask[k] == 0 || w.height[k] < w.sea { 1.0 } else { 0.0 };
             verts.extend_from_slice(&[
                 x, y, z,
                 -dx * inv, inv, -dz * inv,
                 cor[0], cor[1], cor[2],
+                mar,
             ]);
         }
     }
@@ -2222,7 +2247,7 @@ pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
     let centro_x = fundo_vertice_local(w.world * 0.5, origem_m[0]);
     let centro_z = fundo_vertice_local(w.world * 0.5, origem_m[1]);
     let metade = w.world * 2.0;
-    let base = (verts.len() / 9) as u32;
+    let base = (verts.len() / 10) as u32;
     for (x, z) in [
         (centro_x - metade, centro_z - metade),
         (centro_x + metade, centro_z - metade),
@@ -2233,6 +2258,7 @@ pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
             x, w.sea - 3.5, z,
             0.0, 1.0, 0.0,
             36.0 / 255.0, 115.0 / 255.0, 199.0 / 255.0,
+            1.0,
         ]);
     }
     idx.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
@@ -2252,12 +2278,12 @@ pub struct FundoMundo {
 const FUNDO_WGSL: &str = r#"
 struct Cam { view_proj: mat4x4<f32>, eye: vec4<f32>, params: vec4<f32> };
 @group(0) @binding(0) var<uniform> cam: Cam;
-struct VIn { @location(0) pos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cor: vec3<f32> };
-struct VOut { @builtin(position) clip: vec4<f32>, @location(0) wp: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cor: vec3<f32> };
+struct VIn { @location(0) pos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cor: vec3<f32>, @location(3) mar: f32 };
+struct VOut { @builtin(position) clip: vec4<f32>, @location(0) wp: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cor: vec3<f32>, @location(3) mar: f32 };
 @vertex fn vs(i: VIn) -> VOut {
   var o: VOut;
   o.clip = cam.view_proj * vec4<f32>(i.pos, 1.0);
-  o.wp = i.pos; o.nrm = i.nrm; o.cor = i.cor;
+  o.wp = i.pos; o.nrm = i.nrm; o.cor = i.cor; o.mar = i.mar;
   return o;
 }
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -2287,29 +2313,39 @@ fn noise2(p: vec2<f32>) -> f32 {
   // a direcao do sol. Posicao mundial para o ruido: wp e
   // local, mas o ruido dela tambem usa wp local da regiao,
   // entao os dois lados da borda quebram igual.
+  let mar = clamp(i.mar, 0.0, 1.0);
+  let terra = 1.0 - mar;
   let p = i.wp.xz;
   let d1 = noise2(p * 0.55);
   let d2 = noise2(p * 2.7 + vec2<f32>(13.0, 7.0));
   let d3 = noise2(p * 9.0 + vec2<f32>(3.0, 11.0));
   let dcam = distance(i.wp, cam.eye.xyz);
-  let dlod = exp(-dcam / 5000.0);
+  let dlod = exp(-dcam / 5000.0) * terra;
   let det = mix(0.5, d1 * 0.55 + d2 * 0.3 + d3 * 0.15, dlod);
   let dn = vec3<f32>((d2 - 0.5) * 0.35, 0.0, (d3 - 0.5) * 0.35) * dlod;
-  let n = normalize(i.nrm + dn);
+  let n = normalize(mix(i.nrm, vec3<f32>(0.0, 1.0, 0.0), mar) + dn);
   let l = normalize(cam.params.yzw);
   var base = srgb_to_linear(i.cor);
-  base *= 0.84 + 0.34 * det;
-  base = mix(base, base * vec3<f32>(1.06, 0.98, 0.88), clamp((d1 - 0.45) * 1.6, 0.0, 1.0) * 0.5);
+  base *= mix(1.0, 0.84 + 0.34 * det, terra);
+  base = mix(base, base * vec3<f32>(1.06, 0.98, 0.88),
+             clamp((d1 - 0.45) * 1.6, 0.0, 1.0) * 0.5 * terra);
   let ndl = max(dot(n, l), 0.0);
   let sky = vec3<f32>(0.30, 0.42, 0.58);
   let ground = vec3<f32>(0.14, 0.13, 0.11);
   let hemi = mix(ground, sky, n.y * 0.5 + 0.5);
   var col = base * (hemi * 0.62 + vec3<f32>(1.0, 0.94, 0.82) * ndl * 0.95);
   let spec = pow(max(dot(reflect(-l, n), normalize(cam.eye.xyz - i.wp)), 0.0), 24.0);
-  col += spec * 0.05 * ndl;
+  col += spec * 0.05 * ndl * terra;
   let d = distance(i.wp, cam.eye.xyz);
   let fog = 1.0 - exp(-pow(d * cam.params.x, 1.7));
   col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.92));
+  // Horizonte de mar liso na cor do ceu: gradiente so por
+  // distancia, sem ruido, sem textura e sem listra de
+  // paleta. Fora da mascara o vazio fecha em azul de ceu
+  // de horizonte, nao em plano de agua esticada.
+  let horizonte = smoothstep(600.0, 9000.0, d);
+  let cor_ceu = srgb_to_linear(vec3<f32>(0.34, 0.57, 0.94));
+  col = mix(col, cor_ceu, mar * horizonte * 0.82);
   return vec4<f32>(col, 1.0);
 }
 "#;
@@ -2377,9 +2413,9 @@ impl FundoMundo {
                 module: &sh,
                 entry_point: Some("vs"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 36,
+                    array_stride: 40,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32],
                 })],
                 compilation_options: Default::default(),
             },
@@ -3642,6 +3678,16 @@ impl AguaIshtar {
             }
             mapa[sm] as u32
         };
+        // Mascara real, nao a cheia do mundo entregue ao
+        // render: fora do mundo nao nasce superficie de agua
+        // com textura esticada no vazio, foto de Mateus em
+        // 2026-12-29. Horizonte fora da mascara e o mar liso
+        // do fundo, cor do ceu.
+        let mascara = if prep.mascara_mundo.len() == n * n {
+            prep.mascara_mundo.as_slice()
+        } else {
+            w.mask.as_slice()
+        };
         let mut idx: Vec<u32> = Vec::new();
         for sj in 0..m - 1 {
             for si in 0..m - 1 {
@@ -3651,11 +3697,11 @@ impl AguaIshtar {
                     let cj = amostras[aj];
                     prep.superficie_profundidade[cj * n + ci] > 0.05
                 });
-                let dentro = cantos.iter().all(|&(ai, aj)| {
-                    let ci = amostras[ai];
-                    let cj = amostras[aj];
-                    w.mask[cj * n + ci] == 1
-                });
+                let dentro = agua_quad_dentro_mascara(
+                    mascara,
+                    n,
+                    cantos.map(|(ai, aj)| (amostras[ai], amostras[aj])),
+                );
                 if !molhado || !dentro {
                     continue;
                 }
@@ -4509,6 +4555,9 @@ struct RegiaoPreparada {
 
 struct Jogo {
     mundo: Arc<World>,
+    /// Mascara real da regiao atual, sem o preenchimento que
+    /// o mundo entregue ao render recebe fora dela.
+    mascara_mundo: Arc<Vec<u8>>,
     /// Nivel da superficie da Ishtar na grade do mundo, para nadar.
     superficie_nivel: Vec<f32>,
     /// Texturas da agua da Ishtar e sol, para o passe de superficie.
@@ -4890,6 +4939,7 @@ impl Jogo {
         Preparado {
             mundo_ishtar: self.mundo.clone(),
             mundo_original: self.mundo.clone(),
+            mascara_mundo: self.mascara_mundo.clone(),
             props: Vec::new(),
             ceu_png: PathBuf::new(),
             superficie_nivel: self.superficie_nivel.clone(),
@@ -5058,6 +5108,7 @@ impl Jogo {
         self.terreno_pendente = None;
 
         self.mundo = prep.mundo_ishtar.clone();
+        self.mascara_mundo = prep.mascara_mundo.clone();
         self.superficie_nivel = prep.superficie_nivel;
         self.superficie_profundidade = prep.superficie_profundidade;
         self.fluxo_vx = prep.fluxo_vx;
@@ -5299,6 +5350,7 @@ impl ApplicationHandler for Jogo {
         let prep_agua = Preparado {
             mundo_ishtar: self.mundo.clone(),
             mundo_original: self.mundo.clone(),
+            mascara_mundo: self.mascara_mundo.clone(),
             props: Vec::new(),
             ceu_png: PathBuf::new(),
             superficie_nivel: self.superficie_nivel.clone(),
@@ -5869,6 +5921,7 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
     };
     let mut jogo = Jogo {
         mundo: prep.mundo_ishtar,
+        mascara_mundo: prep.mascara_mundo,
         superficie_nivel: prep.superficie_nivel,
         textura_agua: prep.textura_agua,
         textura_normal: prep.textura_normal,

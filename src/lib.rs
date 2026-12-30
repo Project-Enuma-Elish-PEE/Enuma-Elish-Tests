@@ -2947,24 +2947,49 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             let amostra_fundo = crate::mundo_enki(&crate::fixture(7, 65));
             let (verts_fundo, idx_fundo) =
                 crate::render3d::fundo_malha(&amostra_fundo, [8950.0, 3505.0]);
-            let nv = verts_fundo.len() / 9;
-            let mar = &verts_fundo[(nv - 4) * 9..(nv - 4) * 9 + 3];
+            let nv = verts_fundo.len() / 10;
+            let mar = &verts_fundo[(nv - 4) * 10..(nv - 4) * 10 + 10];
             conferir(
                 (verts_fundo[0] + 8950.0).abs() < 0.01
                     && (verts_fundo[2] + 3505.0).abs() < 0.01
-                    && (verts_fundo[(64 * 9)] - (12000.0 - 8950.0)).abs() < 0.01
-                    && (verts_fundo[(64 * 65 * 9) + 2] - (12000.0 - 3505.0)).abs() < 0.01
+                    && (verts_fundo[64 * 10] - (12000.0 - 8950.0)).abs() < 0.01
+                    && (verts_fundo[(64 * 65 * 10) + 2] - (12000.0 - 3505.0)).abs() < 0.01
                     && (mar[0] - (6000.0 - 24000.0 - 8950.0)).abs() < 0.01
                     && (mar[1] - (amostra_fundo.sea - 3.5)).abs() < 0.01
+                    && mar[9] == 1.0
+                    && verts_fundo.chunks_exact(10).skip(nv - 4).all(|v| v[9] == 1.0)
+                    && verts_fundo.chunks_exact(10).take(65 * 65).enumerate().all(|(k, v)| {
+                        let esperado = if amostra_fundo.mask[k] == 0
+                            || amostra_fundo.height[k] < amostra_fundo.sea
+                        { 1.0 } else { 0.0 };
+                        v[9] == esperado
+                    })
                     && idx_fundo.len() % 3 == 0
                     && idx_fundo.iter().all(|&ix| (ix as usize) < nv),
                 format!(
                     "fundo encaixado: canto global vira local ({:.0}, {:.0}), borda leste {:.0}, borda sul {:.0}, mar largo comeca em {:.0} na cota {:.1}, {} vertices {} triangulos sem indice fora",
-                    verts_fundo[0], verts_fundo[2], verts_fundo[64 * 9],
-                    verts_fundo[(64 * 65 * 9) + 2], mar[0], mar[1], nv, idx_fundo.len() / 3
+                    verts_fundo[0], verts_fundo[2], verts_fundo[64 * 10],
+                    verts_fundo[(64 * 65 * 10) + 2], mar[0], mar[1], nv, idx_fundo.len() / 3
                 ),
             )?;
         }
+        // Fora da mascara nao nasce agua detalhada: quad com
+        // canto fora do mundo e rejeitado, quad inteiro dentro
+        // passa. Horizonte fora e mar liso do fundo, sem
+        // textura esticada em listras, foto de Mateus em
+        // 2026-12-29.
+        conferir(
+            crate::render3d::agua_quad_dentro_mascara(
+                &[1, 1, 1, 1, 1, 1, 1, 1, 1],
+                3,
+                [(0, 0), (1, 0), (0, 1), (1, 1)],
+            ) && !crate::render3d::agua_quad_dentro_mascara(
+                &[1, 1, 0, 1, 1, 0, 0, 0, 0],
+                3,
+                [(1, 0), (2, 0), (1, 1), (2, 1)],
+            ) && !crate::render3d::agua_quad_dentro_mascara(&[1, 1], 3, [(0, 0), (1, 0), (0, 1), (1, 1)]),
+            "agua detalhada so dentro da mascara real: quad dentro passa, quad com canto fora do mundo e mascara curta rejeitados, horizonte fora sem textura esticada".to_string(),
+        )?;
         // Cor do fundo igual a do detalhe: mesma textura
         // Ishtar, nao cor crua do Enki. Era a divisao diagonal
         // escura na borda da regiao, foto de Mateus em

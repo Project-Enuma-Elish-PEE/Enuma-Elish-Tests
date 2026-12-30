@@ -3677,6 +3677,101 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         )?;
     }
 
+    // Colisao e navegacao na cidade do Marduk: fixture
+    // sintetica declarada com casa, porta aberta e fechada,
+    // muralha com portao e ponte sobre canal de terreno.
+    // Parede, muralha e estrutura seguram a capsula, vao de
+    // porta e portao passam, tabuleiro e chao caminhavel,
+    // guarda-corpo segura a lateral e o indice espacial
+    // testa a celula, nao a malha inteira.
+    {
+        let pasta = std::env::temp_dir().join("eet-marduk-fixture-colisao");
+        let pacote = crate::marduk::fixture_cidade_colisao(&pasta)?;
+        let colisao = crate::marduk::ColisaoCidade::de_cidade(&pacote.lod0);
+        let plano = |_: f32, _: f32| 0.0f32;
+        let canal = |x: f32, _: f32| if (24.0..36.0).contains(&x) { -3.0 } else { 0.0 };
+        let andar = |pes: [f32; 3], delta: [f32; 2]| {
+            colisao.mover(pes, delta, 1.85, [0.0; 3], &plano)
+        };
+        let parede = andar([-3.0, 0.0, -3.0], [0.0, 6.0]);
+        let porta_aberta = andar([0.0, 0.0, -3.0], [0.0, 6.0]);
+        let porta_fechada = andar([13.0, 0.0, 9.0], [0.0, 6.0]);
+        let muralha = andar([-10.0, 0.0, -20.0], [0.0, 10.0]);
+        let portao = andar([0.0, 0.0, -20.0], [0.0, 10.0]);
+        conferir(
+            parede.bateu && parede.xz[1] < -0.3
+                && !porta_aberta.bateu && porta_aberta.xz[1] > 2.9
+                && (porta_aberta.chao - 0.1).abs() < 0.01
+                && porta_fechada.bateu && porta_fechada.xz[1] < 11.7
+                && muralha.bateu && muralha.xz[1] < -15.3
+                && !portao.bateu && portao.xz[1] > -10.1,
+            format!(
+                "colisao cidade: parede segura em z {:.2}, porta aberta com vao escuro passa ate z {:.2} no piso {:.2}, porta fechada segura em z {:.2}, muralha segura em z {:.2} e portao passa ate z {:.2}",
+                parede.xz[1], porta_aberta.xz[1], porta_aberta.chao,
+                porta_fechada.xz[1], muralha.xz[1], portao.xz[1]
+            ),
+        )?;
+        // Ponte sobre o canal: rampa sobe, tabuleiro e o
+        // chao sobre o leito de -3 m, guarda-corpo segura a
+        // lateral e a rampa desce do outro lado. Sob a ponte
+        // o chao volta a ser o leito.
+        let ponte = colisao.mover([15.0, 0.0, 0.0], [30.0, 0.0], 1.85, [0.0; 3], &canal);
+        let guarda = colisao.mover([30.0, 2.0, 0.0], [0.0, 5.0], 1.85, [0.0; 3], &canal);
+        let chao_tabuleiro = colisao.chao_em(30.0, 0.0, 2.0, [0.0; 3], &canal);
+        let chao_sob_ponte = colisao.chao_em(30.0, 0.0, -3.0, [0.0; 3], &canal);
+        let soleira = colisao.chao_em(0.0, 0.0, 0.0, [0.0; 3], &plano);
+        conferir(
+            !ponte.bateu && ponte.xz[0] > 44.5
+                && guarda.bateu && guarda.xz[1] < 1.5
+                && (chao_tabuleiro - 2.0).abs() < 0.01
+                && (chao_sob_ponte + 3.0).abs() < 0.01
+                && (soleira - 0.18).abs() < 0.01,
+            format!(
+                "ponte caminhavel: travessia ate x {:.2} sobre canal de leito -3, tabuleiro chao {chao_tabuleiro:.2}, sob a ponte chao {chao_sob_ponte:.2}, guarda-corpo segura em z {:.2}, soleira da porta {soleira:.2}",
+                ponte.xz[0], guarda.xz[1]
+            ),
+        )?;
+        // Streaming: o indice vive nas coordenadas da malha,
+        // a regiao nova so muda o deslocamento. Mesmo vao de
+        // porta com a janela deslocada de 1000 por 2000 m.
+        let desloc = [1000.0, 0.0, 2000.0];
+        let porta_regiao = colisao.mover(
+            [1000.0, 0.0, 1997.0],
+            [0.0, 6.0],
+            1.85,
+            desloc,
+            &plano,
+        );
+        let candidatos = colisao.candidatos_em(0.0, -3.0, [0.0; 3]);
+        conferir(
+            !porta_regiao.bateu && porta_regiao.xz[1] > 2002.9
+                && colisao.pisos > 0 && colisao.bloqueios > 0
+                && colisao.ignorados >= 6
+                && candidatos * 2 < colisao.total_malha,
+            format!(
+                "colisao no streaming e indice espacial: porta passa com deslocamento de regiao ate z {:.2}, {} triangulos, {} pisos, {} bloqueios, {} sem colisao, consulta testa {candidatos} candidatos",
+                porta_regiao.xz[1], colisao.total_malha, colisao.pisos,
+                colisao.bloqueios, colisao.ignorados
+            ),
+        )?;
+        // Auditoria de margem: parede de assentamento sobre
+        // agua conta, parede de caminho e agua desenhada nao.
+        let auditoria = crate::marduk::auditar_construcao_sobre_agua(
+            &pacote.lod0,
+            [0.0; 3],
+            &|x, _z| Some((if x > 50.0 { 2.0 } else { 0.0 }, 0.0)),
+        );
+        conferir(
+            auditoria.triangulos_sobre_agua == 2
+                && auditoria.por_grupo
+                    == vec![("assentamento_0_capital".to_string(), 2)],
+            format!(
+                "auditoria de margem: {} triangulos de parede sobre agua por grupo {:?}, caminho e agua fora da conta",
+                auditoria.triangulos_sobre_agua, auditoria.por_grupo
+            ),
+        )?;
+    }
+
     linhas.push(format!(
         "smoke inteiro em {:.1} ms, cache da Ishtar com {} acertos",
         inicio.elapsed().as_secs_f64() * 1000.0,

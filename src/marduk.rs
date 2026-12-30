@@ -719,6 +719,713 @@ impl Cidade {
     }
 }
 
+/// Raio horizontal do jogador na colisao com a cidade, metros.
+/// Capsula vertical de altura humana com este raio: porta de
+/// 0,98 m do Marduk passa com folga, folha fechada e parede
+/// seguram, e subpasso de movimento menor que o diametro nao
+/// atravessa plano fino num quadro so.
+pub const RAIO_JOGADOR_M: f32 = 0.32;
+/// Degrau maximo que o jogador sobe sem pular: soleira de
+/// porta, meio-fio, degrau de escada e tabuleiro de ponte
+/// entram; parapeito de 0,55 m e montavel, guarda-corpo de
+/// 1,1 m e parede de casa nao.
+pub const PASSO_JOGADOR_M: f32 = 0.62;
+/// Celula da grade espacial da colisao, metros.
+const CELULA_COLISAO_M: f32 = 8.0;
+
+#[derive(Clone, Copy, Debug)]
+struct TriColisao {
+    v: [[f32; 3]; 3],
+    piso: bool,
+    bloqueio: bool,
+}
+
+/// Colisao do jogador com a cidade do Marduk, indice espacial
+/// sobre o LOD0 nas coordenadas da malha. A consulta recebe
+/// posicao local da janela e o deslocamento vigente da
+/// cidade, entao a troca de regiao do streaming so muda o
+/// deslocamento e o indice nao e reconstruido.
+///
+/// Classificacao por triangulo, sem geometria nova:
+/// - piso caminhavel: normal geometrica para cima com
+///   ny >= 0,60, rua, praca, plataforma, piso interior,
+///   degrau, rampa, tabuleiro de ponte e telhado pouco
+///   inclinado. O chao da caminhada e o maior piso ate
+///   `PASSO_JOGADOR_M` acima dos pes, ou o terreno.
+/// - bloqueio: ny < 0,92, parede, muralha, estrutura,
+///   folha de porta, guarda-corpo, fascia e intradorso de
+///   ponte. Capsula vertical contra triangulo em 3D.
+/// - sem colisao: `vao_escuro`, que e o fundo escuro do vao
+///   de porta fechada e da dobradica, nao parede, a folha
+///   fechada ja bloqueia e a aberta deixa o vao livre;
+///   `agua`, superficie do canal e da fonte, quem manda e
+///   o nivel da Ishtar; `folha`, copa e floreira macias.
+/// Vao de porta e portao de muralha passam pela ausencia de
+/// geometria no vao, igual ao desenho.
+#[derive(Clone, Debug)]
+pub struct ColisaoCidade {
+    tris: Vec<TriColisao>,
+    grade: HashMap<(i32, i32), Vec<u32>>,
+    /// Triangulo grande demais para a grade, plataforma e
+    /// fita longa de caminho: lista curta testada sempre,
+    /// com caixa antes da conta fina.
+    grandes: Vec<u32>,
+    pub total_malha: usize,
+    pub pisos: usize,
+    pub bloqueios: usize,
+    pub ignorados: usize,
+    pub entradas_grade: usize,
+}
+
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Ponto do triangulo mais perto de `p`, metodo de Ericson.
+fn ponto_triangulo_perto(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let ap = sub3(p, a);
+    let d1 = dot3(ab, ap);
+    let d2 = dot3(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub3(p, b);
+    let d3 = dot3(ab, bp);
+    let d4 = dot3(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
+    }
+    let cp = sub3(p, c);
+    let d5 = dot3(ab, cp);
+    let d6 = dot3(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let bc = sub3(c, b);
+        return [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]];
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ]
+}
+
+/// Distancia ao quadrado entre dois segmentos, Ericson.
+fn distancia_segmentos2(p1: [f32; 3], q1: [f32; 3], p2: [f32; 3], q2: [f32; 3]) -> f32 {
+    let d1 = sub3(q1, p1);
+    let d2 = sub3(q2, p2);
+    let r = sub3(p1, p2);
+    let a = dot3(d1, d1);
+    let e = dot3(d2, d2);
+    let f = dot3(d2, r);
+    let (s, t) = if a <= 1e-12 && e <= 1e-12 {
+        (0.0, 0.0)
+    } else if a <= 1e-12 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot3(d1, r);
+        if e <= 1e-12 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot3(d1, d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > 1e-12 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    let c1 = [p1[0] + d1[0] * s, p1[1] + d1[1] * s, p1[2] + d1[2] * s];
+    let c2 = [p2[0] + d2[0] * t, p2[1] + d2[1] * t, p2[2] + d2[2] * t];
+    let d = sub3(c1, c2);
+    dot3(d, d)
+}
+
+/// Distancia da capsula, segmento vertical `a`-`b`, ao
+/// triangulo. Segmento furando o triangulo e distancia
+/// zero, parede vertical fina nao escapa pela projecao.
+fn distancia_segmento_triangulo(a: [f32; 3], b: [f32; 3], t: &TriColisao) -> f32 {
+    let [p, q, r] = t.v;
+    let n = cross3(sub3(q, p), sub3(r, p));
+    let dir = sub3(b, a);
+    let denom = dot3(dir, n);
+    if denom.abs() > 1e-12 {
+        let s = dot3(sub3(p, a), n) / denom;
+        if (0.0..=1.0).contains(&s) {
+            let ponto = [a[0] + dir[0] * s, a[1] + dir[1] * s, a[2] + dir[2] * s];
+            let perto = ponto_triangulo_perto(ponto, p, q, r);
+            let d = sub3(ponto, perto);
+            if dot3(d, d) < 1e-10 {
+                return 0.0;
+            }
+        }
+    }
+    let mut melhor = f32::INFINITY;
+    for extremo in [a, b] {
+        let perto = ponto_triangulo_perto(extremo, p, q, r);
+        let d = sub3(extremo, perto);
+        melhor = melhor.min(dot3(d, d));
+    }
+    for (e0, e1) in [(p, q), (q, r), (r, p)] {
+        melhor = melhor.min(distancia_segmentos2(a, b, e0, e1));
+    }
+    melhor.sqrt()
+}
+
+/// Altura do triangulo de piso sobre o ponto XZ, baricentrica.
+/// None fora da projecao ou projecao degenerada.
+fn piso_triangulo_y(t: &TriColisao, x: f32, z: f32) -> Option<f32> {
+    let [a, b, c] = t.v;
+    let denom = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let wa = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / denom;
+    let wb = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / denom;
+    let wc = 1.0 - wa - wb;
+    if wa < -1e-4 || wb < -1e-4 || wc < -1e-4 {
+        return None;
+    }
+    Some(wa * a[1] + wb * b[1] + wc * c[1])
+}
+
+/// Resultado de um movimento horizontal com colisao.
+#[derive(Clone, Copy, Debug)]
+pub struct MovimentoCidade {
+    pub xz: [f32; 2],
+    /// Chao no destino, terreno ou piso da cidade.
+    pub chao: f32,
+    /// Bateu em parede, muralha, estrutura ou subida alta.
+    pub bateu: bool,
+}
+
+impl ColisaoCidade {
+    /// Sem cidade: movimento so com a subida do terreno,
+    /// mesmo caminho de codigo da caminhada com cidade.
+    pub fn vazia() -> ColisaoCidade {
+        ColisaoCidade {
+            tris: Vec::new(),
+            grade: HashMap::new(),
+            grandes: Vec::new(),
+            total_malha: 0,
+            pisos: 0,
+            bloqueios: 0,
+            ignorados: 0,
+            entradas_grade: 0,
+        }
+    }
+
+    /// Indice sobre o LOD0 do pacote. LOD1 e desenho de
+    /// longe, colisao e sempre a malha cheia, perto ou
+    /// longe, para a parede nao mudar com o LOD do quadro.
+    pub fn de_cidade(cidade: &Cidade) -> ColisaoCidade {
+        let mut colisao = ColisaoCidade {
+            tris: Vec::new(),
+            grade: HashMap::new(),
+            grandes: Vec::new(),
+            total_malha: cidade.triangulos.len(),
+            pisos: 0,
+            bloqueios: 0,
+            ignorados: 0,
+            entradas_grade: 0,
+        };
+        for t in &cidade.triangulos {
+            let material = cidade
+                .materiais
+                .get(t.material)
+                .map(|m| m.nome.as_str())
+                .unwrap_or("");
+            if matches!(material, "vao_escuro" | "agua" | "folha") {
+                colisao.ignorados += 1;
+                continue;
+            }
+            let v = [
+                cidade.vertices[t.indices[0] as usize],
+                cidade.vertices[t.indices[1] as usize],
+                cidade.vertices[t.indices[2] as usize],
+            ];
+            if v.iter().flatten().any(|c| !c.is_finite()) {
+                colisao.ignorados += 1;
+                continue;
+            }
+            let n = cross3(sub3(v[1], v[0]), sub3(v[2], v[0]));
+            let comprimento = dot3(n, n).sqrt();
+            if comprimento < 1e-9 {
+                colisao.ignorados += 1;
+                continue;
+            }
+            let ny = n[1] / comprimento;
+            let tri = TriColisao {
+                v,
+                piso: ny >= 0.60,
+                bloqueio: ny < 0.92,
+            };
+            if !tri.piso && !tri.bloqueio {
+                colisao.ignorados += 1;
+                continue;
+            }
+            if tri.piso {
+                colisao.pisos += 1;
+            }
+            if tri.bloqueio {
+                colisao.bloqueios += 1;
+            }
+            let indice = colisao.tris.len() as u32;
+            let margem = RAIO_JOGADOR_M + 0.05;
+            let min_x = v[0][0].min(v[1][0]).min(v[2][0]) - margem;
+            let max_x = v[0][0].max(v[1][0]).max(v[2][0]) + margem;
+            let min_z = v[0][2].min(v[1][2]).min(v[2][2]) - margem;
+            let max_z = v[0][2].max(v[1][2]).max(v[2][2]) + margem;
+            let gx0 = (min_x / CELULA_COLISAO_M).floor() as i32;
+            let gx1 = (max_x / CELULA_COLISAO_M).floor() as i32;
+            let gz0 = (min_z / CELULA_COLISAO_M).floor() as i32;
+            let gz1 = (max_z / CELULA_COLISAO_M).floor() as i32;
+            let celulas = (gx1 - gx0 + 1) as i64 * (gz1 - gz0 + 1) as i64;
+            colisao.tris.push(tri);
+            if celulas > 384 {
+                colisao.grandes.push(indice);
+            } else {
+                for gx in gx0..=gx1 {
+                    for gz in gz0..=gz1 {
+                        colisao.grade.entry((gx, gz)).or_default().push(indice);
+                        colisao.entradas_grade += 1;
+                    }
+                }
+            }
+        }
+        colisao
+    }
+
+    fn candidatos(&self, x_malha: f32, z_malha: f32) -> impl Iterator<Item = &TriColisao> {
+        let chave = (
+            (x_malha / CELULA_COLISAO_M).floor() as i32,
+            (z_malha / CELULA_COLISAO_M).floor() as i32,
+        );
+        let celula: &[u32] = self.grade.get(&chave).map(|v| v.as_slice()).unwrap_or(&[]);
+        celula
+            .iter()
+            .chain(self.grandes.iter())
+            .map(|&i| &self.tris[i as usize])
+    }
+
+    /// Quantos triangulos uma consulta neste ponto testa.
+    /// Prova de indice: perto de parede testa a celula, nao
+    /// a cidade inteira.
+    pub fn candidatos_em(&self, x: f32, z: f32, deslocamento: [f32; 3]) -> usize {
+        self.candidatos(x - deslocamento[0], z - deslocamento[2])
+            .count()
+    }
+
+    /// Maior piso da cidade sobre o ponto, ate `teto_y`.
+    /// Posicao e teto em coordenada local da janela,
+    /// deslocamento o vigente da cidade.
+    pub fn piso_em(
+        &self,
+        x: f32,
+        z: f32,
+        teto_y: f32,
+        deslocamento: [f32; 3],
+    ) -> Option<f32> {
+        let mx = x - deslocamento[0];
+        let mz = z - deslocamento[2];
+        let teto = teto_y - deslocamento[1];
+        let mut melhor: Option<f32> = None;
+        for tri in self.candidatos(mx, mz) {
+            if !tri.piso {
+                continue;
+            }
+            if let Some(y) = piso_triangulo_y(tri, mx, mz) {
+                if y <= teto + 1e-4 && melhor.map(|m| y > m).unwrap_or(true) {
+                    melhor = Some(y);
+                }
+            }
+        }
+        melhor.map(|y| y + deslocamento[1])
+    }
+
+    /// Capsula do jogador encostada em parede, muralha ou
+    /// estrutura. O segmento vai de um degrau acima dos pes
+    /// ate perto do topo da cabeca, com o raio somado na
+    /// distancia: soleira e degrau nao travam, verga baixa
+    /// e folha fechada travam.
+    pub fn bloqueado_em(
+        &self,
+        x: f32,
+        z: f32,
+        pes_y: f32,
+        altura: f32,
+        deslocamento: [f32; 3],
+    ) -> bool {
+        let mx = x - deslocamento[0];
+        let mz = z - deslocamento[2];
+        let base = pes_y - deslocamento[1] + PASSO_JOGADOR_M;
+        let topo = (pes_y - deslocamento[1] + altura - RAIO_JOGADOR_M).max(base);
+        let a = [mx, base, mz];
+        let b = [mx, topo, mz];
+        self.candidatos(mx, mz).any(|tri| {
+            tri.bloqueio
+                && distancia_segmento_triangulo(a, b, tri) < RAIO_JOGADOR_M
+        })
+    }
+
+    /// Chao de caminhada no ponto: terreno ou piso da
+    /// cidade ate um degrau acima dos pes, o maior. Ponte
+    /// sobre o rio devolve o tabuleiro, sob a ponte devolve
+    /// o leito, dentro de casa o piso, no telhado o telhado.
+    pub fn chao_em(
+        &self,
+        x: f32,
+        z: f32,
+        pes_y: f32,
+        deslocamento: [f32; 3],
+        chao_terreno: &dyn Fn(f32, f32) -> f32,
+    ) -> f32 {
+        let terreno = chao_terreno(x, z);
+        match self.piso_em(x, z, pes_y + PASSO_JOGADOR_M, deslocamento) {
+            Some(piso) => terreno.max(piso),
+            None => terreno,
+        }
+    }
+
+    /// Movimento horizontal eixo a eixo, subpasso de no
+    /// maximo 0,20 m, deslizando ao longo da parede em vez
+    /// de travar os dois eixos. Subida de terreno segue a
+    /// regra antiga, 1,5 vezes o subpasso; subida para piso
+    /// da cidade vale ate um degrau. Quem nasce dentro de
+    /// parede, teleporte ou voo que pousa dentro, sai sem
+    /// travar: bloqueio so vale para quem estava fora.
+    pub fn mover(
+        &self,
+        pes: [f32; 3],
+        delta: [f32; 2],
+        altura: f32,
+        deslocamento: [f32; 3],
+        chao_terreno: &dyn Fn(f32, f32) -> f32,
+    ) -> MovimentoCidade {
+        let mut xz = [pes[0], pes[2]];
+        let mut pes_y = pes[1];
+        let mut bateu = false;
+        let preso = self.bloqueado_em(xz[0], xz[1], pes_y, altura, deslocamento);
+        for eixo in 0..2 {
+            let total = delta[eixo];
+            if total == 0.0 || !total.is_finite() {
+                continue;
+            }
+            let subpassos = ((total.abs() / 0.20).ceil() as usize).clamp(1, 256);
+            let passo = total / subpassos as f32;
+            for _ in 0..subpassos {
+                let mut candidato = xz;
+                candidato[eixo] += passo;
+                let chao_atual =
+                    self.chao_em(xz[0], xz[1], pes_y, deslocamento, chao_terreno);
+                let terreno_novo = chao_terreno(candidato[0], candidato[1]);
+                let piso_novo = self.piso_em(
+                    candidato[0],
+                    candidato[1],
+                    pes_y + PASSO_JOGADOR_M,
+                    deslocamento,
+                );
+                let chao_novo = match piso_novo {
+                    Some(piso) => terreno_novo.max(piso),
+                    None => terreno_novo,
+                };
+                let subida_terreno_ok =
+                    chao_novo - chao_atual <= 1.5 * passo.abs() + 0.05;
+                let subida_piso_ok = piso_novo
+                    .map(|piso| piso >= terreno_novo - 0.01 && piso - pes_y <= PASSO_JOGADOR_M)
+                    .unwrap_or(false);
+                if !subida_terreno_ok && !subida_piso_ok {
+                    bateu = true;
+                    break;
+                }
+                // Capsula ja na altura do destino: subir o
+                // degrau nao bate no espelho dele.
+                let pes_candidato = pes_y.max(chao_novo.min(pes_y + PASSO_JOGADOR_M));
+                if !preso
+                    && self.bloqueado_em(
+                        candidato[0],
+                        candidato[1],
+                        pes_candidato,
+                        altura,
+                        deslocamento,
+                    )
+                {
+                    bateu = true;
+                    break;
+                }
+                xz = candidato;
+                if chao_novo >= pes_y - PASSO_JOGADOR_M {
+                    pes_y = chao_novo;
+                }
+            }
+        }
+        MovimentoCidade {
+            xz,
+            chao: self.chao_em(xz[0], xz[1], pes_y, deslocamento, chao_terreno),
+            bateu,
+        }
+    }
+}
+
+/// Auditoria de construcao sobre agua: triangulo de parede,
+/// telhado ou tecido, fora de grupo `caminho_*`, com o
+/// centroide sobre profundidade maior que 0,35 m e abaixo
+/// de um pe-direito acima do nivel. Ponte de caminho, agua
+/// do canal e grade de muralha nao contam. Quem dispoe
+/// lote e o Marduk; o EET conta e avisa, nao apaga
+/// geometria para esconder o erro.
+#[derive(Clone, Debug, Default)]
+pub struct AuditoriaMargem {
+    pub triangulos_sobre_agua: usize,
+    pub por_grupo: Vec<(String, usize)>,
+}
+
+pub fn auditar_construcao_sobre_agua(
+    cidade: &Cidade,
+    deslocamento: [f32; 3],
+    agua_em: &dyn Fn(f32, f32) -> Option<(f32, f32)>,
+) -> AuditoriaMargem {
+    let mut por_grupo: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total = 0usize;
+    for t in &cidade.triangulos {
+        let material = cidade
+            .materiais
+            .get(t.material)
+            .map(|m| m.nome.as_str())
+            .unwrap_or("");
+        if !matches!(material, "parede" | "parede2" | "telhado" | "tecido") {
+            continue;
+        }
+        let grupo = cidade.grupos.get(t.grupo).map(|g| g.as_str()).unwrap_or("");
+        if grupo.starts_with("caminho_") {
+            continue;
+        }
+        let v = [
+            cidade.vertices[t.indices[0] as usize],
+            cidade.vertices[t.indices[1] as usize],
+            cidade.vertices[t.indices[2] as usize],
+        ];
+        let centro = [
+            (v[0][0] + v[1][0] + v[2][0]) / 3.0 + deslocamento[0],
+            (v[0][1] + v[1][1] + v[2][1]) / 3.0 + deslocamento[1],
+            (v[0][2] + v[1][2] + v[2][2]) / 3.0 + deslocamento[2],
+        ];
+        if let Some((profundidade, nivel)) = agua_em(centro[0], centro[2]) {
+            if profundidade > 0.35 && centro[1] < nivel + 4.0 {
+                total += 1;
+                *por_grupo.entry(grupo.to_string()).or_default() += 1;
+            }
+        }
+    }
+    AuditoriaMargem {
+        triangulos_sobre_agua: total,
+        por_grupo: por_grupo.into_iter().collect(),
+    }
+}
+
+/// Cidade sintetica de colisao do smoke: casa com porta
+/// aberta e vao escuro, porta fechada, muralha com portao,
+/// ponte com rampa, fascia e guarda-corpo, plataforma e
+/// uma parede sobre agua para a auditoria de margem, com
+/// ponte de caminho sobre agua que nao conta. Nao e saida
+/// do Marduk, so fixture declarada com a mesma semantica
+/// de material e grupo.
+pub fn fixture_cidade_colisao(pasta: &Path) -> Result<PacoteCidade, String> {
+    std::fs::create_dir_all(pasta).map_err(|e| e.to_string())?;
+    std::fs::write(
+        pasta.join("cidade.mtl"),
+        "newmtl parede\nKd 0.9 0.7 0.5\nnewmtl madeira\nKd 0.5 0.3 0.1\n\
+         newmtl tijolo\nKd 0.7 0.3 0.2\nnewmtl pedra\nKd 0.6 0.6 0.6\n\
+         newmtl grama\nKd 0.3 0.7 0.3\nnewmtl vao_escuro\nKd 0.1 0.1 0.1\n\
+         newmtl agua\nKd 0.1 0.4 0.9\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut linhas: Vec<String> = vec!["mtllib cidade.mtl".to_string()];
+    let mut verts: Vec<[f32; 3]> = Vec::new();
+    fn quad(
+        linhas: &mut Vec<String>,
+        verts: &mut Vec<[f32; 3]>,
+        material: &str,
+        cantos: [[f32; 3]; 4],
+    ) {
+        let base = verts.len() + 1;
+        verts.extend_from_slice(&cantos);
+        linhas.push(format!("usemtl {material}"));
+        linhas.push(format!("f {base} {} {} {}", base + 1, base + 2, base + 3));
+    }
+    // Piso horizontal com normal para cima: x0z0, x0z1, x1z1, x1z0.
+    fn piso(
+        linhas: &mut Vec<String>,
+        verts: &mut Vec<[f32; 3]>,
+        material: &str,
+        x0: f32,
+        x1: f32,
+        y: f32,
+        z0: f32,
+        z1: f32,
+    ) {
+        quad(
+            linhas,
+            verts,
+            material,
+            [[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]],
+        );
+    }
+    // Parede vertical ao longo de x em z fixo, ou de z em x fixo.
+    fn parede_x(
+        linhas: &mut Vec<String>,
+        verts: &mut Vec<[f32; 3]>,
+        material: &str,
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+        z: f32,
+    ) {
+        quad(
+            linhas,
+            verts,
+            material,
+            [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]],
+        );
+    }
+    fn parede_z(
+        linhas: &mut Vec<String>,
+        verts: &mut Vec<[f32; 3]>,
+        material: &str,
+        x: f32,
+        y0: f32,
+        y1: f32,
+        z0: f32,
+        z1: f32,
+    ) {
+        quad(
+            linhas,
+            verts,
+            material,
+            [[x, y0, z0], [x, y0, z1], [x, y1, z1], [x, y1, z0]],
+        );
+    }
+    linhas.push("o assentamento_0_capital".to_string());
+    piso(&mut linhas, &mut verts, "grama", -30.0, 30.0, 0.0, -30.0, 30.0);
+    // Casa: frente com vao de porta de 1,2 m, verga, fundo
+    // escuro atras do vao e folha aberta em angulo.
+    parede_x(&mut linhas, &mut verts, "parede", -6.0, -0.6, 0.0, 3.0, 0.0);
+    parede_x(&mut linhas, &mut verts, "parede", 0.6, 6.0, 0.0, 3.0, 0.0);
+    parede_x(&mut linhas, &mut verts, "parede", -0.6, 0.6, 2.4, 3.0, 0.0);
+    parede_x(&mut linhas, &mut verts, "vao_escuro", -0.6, 0.6, 0.0, 2.4, 0.1);
+    quad(
+        &mut linhas,
+        &mut verts,
+        "madeira",
+        [[0.6, 0.0, 0.0], [1.4, 0.0, -0.9], [1.4, 2.3, -0.9], [0.6, 2.3, 0.0]],
+    );
+    parede_z(&mut linhas, &mut verts, "parede", -6.0, 0.0, 3.0, 0.0, 8.0);
+    parede_z(&mut linhas, &mut verts, "parede", 6.0, 0.0, 3.0, 0.0, 8.0);
+    parede_x(&mut linhas, &mut verts, "parede", -6.0, 6.0, 0.0, 3.0, 8.0);
+    piso(&mut linhas, &mut verts, "madeira", -6.0, 6.0, 0.1, 0.0, 8.0);
+    piso(&mut linhas, &mut verts, "pedra", -0.8, 0.8, 0.18, -0.4, 0.4);
+    // Porta fechada: folha de madeira no vao, escuro atras.
+    parede_x(&mut linhas, &mut verts, "parede", 10.0, 12.4, 0.0, 3.0, 12.0);
+    parede_x(&mut linhas, &mut verts, "parede", 13.6, 16.0, 0.0, 3.0, 12.0);
+    parede_x(&mut linhas, &mut verts, "parede", 12.4, 13.6, 2.4, 3.0, 12.0);
+    parede_x(&mut linhas, &mut verts, "madeira", 12.4, 13.6, 0.0, 2.4, 12.0);
+    parede_x(&mut linhas, &mut verts, "vao_escuro", 12.4, 13.6, 0.0, 2.4, 12.1);
+    // Muralha de 10 m com portao de 5 m, verga a 6 m, topo
+    // caminhavel e parapeito, folhas abertas encostadas.
+    parede_x(&mut linhas, &mut verts, "tijolo", -20.0, -2.5, 0.0, 10.0, -15.0);
+    parede_x(&mut linhas, &mut verts, "tijolo", 2.5, 20.0, 0.0, 10.0, -15.0);
+    parede_x(&mut linhas, &mut verts, "tijolo", -2.5, 2.5, 6.0, 10.0, -15.0);
+    piso(&mut linhas, &mut verts, "pedra", -20.0, 20.0, 10.0, -16.5, -13.5);
+    parede_x(&mut linhas, &mut verts, "tijolo", -20.0, 20.0, 10.0, 10.75, -13.5);
+    quad(
+        &mut linhas,
+        &mut verts,
+        "madeira",
+        [[-2.5, 0.0, -15.0], [-4.0, 0.0, -13.8], [-4.0, 4.0, -13.8], [-2.5, 4.0, -15.0]],
+    );
+    quad(
+        &mut linhas,
+        &mut verts,
+        "madeira",
+        [[2.5, 0.0, -15.0], [4.0, 0.0, -13.8], [4.0, 4.0, -13.8], [2.5, 4.0, -15.0]],
+    );
+    // Ponte: rampa de subida, tabuleiro a 2 m, fascia,
+    // guarda-corpo dos dois lados e rampa de descida.
+    quad(
+        &mut linhas,
+        &mut verts,
+        "pedra",
+        [[16.0, 0.0, -2.0], [16.0, 0.0, 2.0], [20.0, 2.0, 2.0], [20.0, 2.0, -2.0]],
+    );
+    piso(&mut linhas, &mut verts, "pedra", 20.0, 40.0, 2.0, -2.0, 2.0);
+    quad(
+        &mut linhas,
+        &mut verts,
+        "pedra",
+        [[40.0, 2.0, -2.0], [40.0, 2.0, 2.0], [44.0, 0.0, 2.0], [44.0, 0.0, -2.0]],
+    );
+    parede_x(&mut linhas, &mut verts, "pedra", 20.0, 40.0, 0.0, 2.0, 2.0);
+    parede_x(&mut linhas, &mut verts, "pedra", 20.0, 40.0, 0.0, 2.0, -2.0);
+    parede_x(&mut linhas, &mut verts, "madeira", 20.0, 40.0, 2.0, 3.1, 1.8);
+    parede_x(&mut linhas, &mut verts, "madeira", 20.0, 40.0, 2.0, 3.1, -1.8);
+    // Parede sobre agua para a auditoria, e agua desenhada.
+    parede_z(&mut linhas, &mut verts, "parede", 55.0, 0.0, 3.0, -2.0, 2.0);
+    piso(&mut linhas, &mut verts, "agua", 50.0, 60.0, 0.5, -5.0, 5.0);
+    linhas.push("o caminho_0_1_depth1".to_string());
+    parede_z(&mut linhas, &mut verts, "parede", 55.0, 0.0, 3.0, 8.0, 12.0);
+    let mut obj = String::new();
+    for v in &verts {
+        obj.push_str(&format!("v {} {} {}\n", v[0], v[1], v[2]));
+    }
+    obj.push_str("vn 0 1 0\n");
+    for linha in &linhas {
+        obj.push_str(linha);
+        obj.push('\n');
+    }
+    std::fs::write(pasta.join("cidade.obj"), obj).map_err(|e| e.to_string())?;
+    carregar_pacote(pasta)
+}
+
 /// Manifesto do Marduk, campos que o EET confere. Leitura por
 /// chave numerica, sem dependencia nova: o manifesto e pequeno e
 /// o formato e do gerador, chave ausente vira None e a conferencia

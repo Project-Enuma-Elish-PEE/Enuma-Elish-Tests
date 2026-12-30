@@ -1655,3 +1655,55 @@ fora de vista mais antigo quando o orcamento aperta e
 grupo distante esperando em vez de estourar memoria.
 LOD0 perto, LOD1 longe e culling por grupo seguem como
 antes, agora decidindo tambem o que fica residente.
+
+## Colisao e navegacao na cidade 0.18.4
+
+Auditoria da caminhada na cidade do Marduk, Enki intocado:
+o `walk` so colidia com o chao do terreno, entao o player
+atravessava parede, muralha e estrutura, afundava na
+plataforma e na rua desenhadas e caia no rio ao cruzar a
+ponte, porque tabuleiro nao era chao.
+
+Correcao: indice espacial de colisao sobre o LOD0 nas
+coordenadas da malha, grade de 8 m e lista curta de
+triangulos grandes. Piso caminhavel e triangulo com normal
+para cima, rua, praca, plataforma, piso interior, degrau,
+rampa e tabuleiro de ponte; o chao da caminhada e o maior
+piso ate um degrau de 0,62 m acima dos pes, ou o terreno.
+Bloqueio e triangulo inclinado ou vertical, parede,
+muralha, estrutura, folha de porta e guarda-corpo, com
+capsula vertical de raio 0,32 m contra o triangulo em 3D,
+movimento eixo a eixo deslizando e subpasso de 0,20 m.
+`vao_escuro` nao colide, e o fundo do vao de porta fechada,
+a folha fechada bloqueia e a aberta deixa o vao livre;
+`agua` e `folha` tambem nao. Vao de porta e portao de
+muralha passam pela ausencia de geometria. A troca de
+regiao do streaming so muda o deslocamento da cidade, o
+indice nao e reconstruido, e o pouso na troca usa o piso
+da cidade, em cima da ponte nao derruba no rio. Arvore em
+rua, estrutura, caminho e ponte segue apagada pelas zonas
+de limpeza do Marduk. Auditoria de margem nova no preparo
+de cidade `mundo_enki`: conta triangulo de parede, telhado
+ou tecido sobre agua profunda fora de grupo `caminho_*` e
+avisa forte, sem apagar geometria; disposicao de lote e
+do gerador.
+
+Medido headless nesta VM, sem GPU: smoke com 111 checagens
+passou, as novas provando parede segurando, porta aberta
+passando no piso interior, porta fechada segurando,
+muralha segurando, portao passando, ponte atravessada
+sobre canal de leito 3 m abaixo do tabuleiro, guarda-corpo
+segurando a lateral, soleira subivel, porta passando com
+deslocamento de regiao e auditoria de margem contando so
+parede de assentamento sobre agua. Na malha real de
+537362 triangulos da `saida` do Marduk o indice monta em
+33,5 ms, 113682 pisos, 417046 bloqueios, 16384 sem
+colisao, 939547 entradas de grade, cerca de 23,5 MiB, e
+20000 passos de movimento custam 28 microssegundos por
+passo; a varredura na muralha real bloqueia na parede e
+passa pelo portao, parando depois nos postes da estrada
+central, obstaculo legitimo com passagem entre eles.
+Limite honesto: voo continua sem colisao de proposito,
+pulo monta parapeito e guarda-corpo baixo, e quadro
+visual e tempo de GPU seguem prova na maquina de Mateus,
+esta VM nao tem GPU nem display.

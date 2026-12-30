@@ -957,6 +957,45 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         }
     }
 
+    // Auditoria de margem: construcao sobre rio ou lago na
+    // regiao carregada. So cidade mundo_enki, onde malha e
+    // terreno estao alinhados de verdade; generica transposta
+    // nao tem rio certo para conferir. Conta e avisa, quem
+    // dispoe lote e o Marduk, apagar geometria aqui so
+    // esconderia o erro com buraco na cidade.
+    if let Some(pacote) = &cidade {
+        if pacote.coordenadas_mundo_enki() && !op.preparo_regiao_rapido {
+            let n = servidor.mundo.n;
+            let lado = servidor.mundo.mundo_m;
+            let profundidade = &servidor.superficie.profundidade;
+            let nivel = &servidor.superficie.nivel;
+            let auditoria = crate::marduk::auditar_construcao_sobre_agua(
+                &pacote.lod0,
+                cidade_deslocamento,
+                &|x, z| {
+                    if x < 0.0 || z < 0.0 || x > lado || z > lado || n < 2 {
+                        return None;
+                    }
+                    let celula = lado / (n - 1) as f32;
+                    let i = ((x / celula).round() as usize).min(n - 1);
+                    let j = ((z / celula).round() as usize).min(n - 1);
+                    let k = j * n + i;
+                    Some((profundidade[k], nivel[k]))
+                },
+            );
+            if auditoria.triangulos_sobre_agua == 0 {
+                println!(
+                    "auditoria de margem Marduk: nenhum triangulo de parede, telhado ou tecido sobre agua profunda na regiao carregada, ponte de caminho fora da conta"
+                );
+            } else {
+                println!(
+                    "AVISO FORTE: auditoria de margem Marduk: {} triangulos de parede, telhado ou tecido sobre agua profunda na regiao carregada, por grupo {:?}; disposicao do lote e do gerador, geometria nao apagada no EET",
+                    auditoria.triangulos_sobre_agua, auditoria.por_grupo
+                );
+            }
+        }
+    }
+
     let mundo_ishtar = Arc::new(mundo_ishtar);
     // Fundo com a mesma cor do detalhe: textura de terreno da
     // Ishtar sobre a amostra do mundo inteiro, mesmo caminho
@@ -5101,6 +5140,10 @@ struct Jogo {
     arvores_gpu: Option<ArvoresIshtar>,
     cidade: Option<Arc<crate::marduk::PacoteCidade>>,
     cidade_deslocamento: [f32; 3],
+    /// Colisao da cidade em grade espacial, coordenadas da
+    /// malha: a troca de regiao so muda o deslocamento,
+    /// o indice nao e reconstruido no streaming.
+    cidade_colisao: Arc<crate::marduk::ColisaoCidade>,
     cidade_gpu: Option<CidadeMarduk>,
     fundo_gpu: Option<FundoMundo>,
     /// Assentamentos no mundo, capital primeiro, e o atual
@@ -5197,6 +5240,20 @@ impl Jogo {
             self.minimapa_mundo
                 .ground_at(x + self.origem_m[0], z + self.origem_m[1])
         }
+    }
+
+    /// Chao de caminhada: terreno ou piso da cidade ate um
+    /// degrau acima dos pes, tabuleiro de ponte, rua,
+    /// plataforma, piso interior e topo de muralha. Sem
+    /// cidade e o terreno de sempre.
+    fn chao_caminhada_at(&self, x: f32, z: f32, pes_y: f32) -> f32 {
+        self.cidade_colisao.chao_em(
+            x,
+            z,
+            pes_y,
+            self.cidade_deslocamento,
+            &|x, z| self.chao_at(x, z),
+        )
     }
 
     /// Nivel da agua da Ishtar em coordenada local, bilinear.
@@ -5634,6 +5691,12 @@ impl Jogo {
         } else {
             prep.cidade_assentamentos
         };
+        if self.cidade.is_some() && self.cidade_colisao.total_malha == 0 {
+            if let Some(pacote) = &self.cidade {
+                self.cidade_colisao =
+                    Arc::new(crate::marduk::ColisaoCidade::de_cidade(&pacote.lod0));
+            }
+        }
         self.origem_m = prep.origem_m;
         self.mundo_total_m = prep.mundo_total_m;
         self.world_size = prep.mundo_ishtar.world;
@@ -5643,7 +5706,13 @@ impl Jogo {
         self.regiao_ultima_troca = Instant::now();
 
         if self.walking {
-            let chao = self.chao_at(self.cam.eye[0], self.cam.eye[2]);
+            // Chao com piso da cidade: trocar de regiao em
+            // cima da ponte nao derruba o player no rio.
+            let chao = self.chao_caminhada_at(
+                self.cam.eye[0],
+                self.cam.eye[2],
+                self.cam.eye[1] - EYE_H,
+            );
             let nivel = self.nivel_agua_at(self.cam.eye[0], self.cam.eye[2]);
             let alvo = if nivel > chao + 1.2 {
                 nivel + 0.35
@@ -5707,7 +5776,12 @@ impl Jogo {
             fwd[1] * axes[1] + right[1] * axes[0],
         ];
         let (ex, ez) = (self.cam.eye[0], self.cam.eye[2]);
-        let depth_here = (self.nivel_agua_at(ex, ez) - self.chao_at(ex, ez)).max(0.0);
+        let eye_h_atual = if crouch { EYE_H * 0.45 } else { EYE_H };
+        let pes_y = self.cam.eye[1] - eye_h_atual;
+        // Sobre o tabuleiro da ponte nao nada: profundidade
+        // e contra o chao de caminhada, nao contra o leito.
+        let depth_here =
+            (self.nivel_agua_at(ex, ez) - self.chao_caminhada_at(ex, ez, pes_y)).max(0.0);
         // Roda do mouse e velocidade de voo: andando o
         // multiplicador tem teto, pe nao vira aviao.
         let mut spd = self.walk_speed * self.speed_mult.min(4.0);
@@ -5728,51 +5802,57 @@ impl Jogo {
             let step = spd * dt;
             let mag = len.min(1.0);
             mv = [mv[0] / len * mag, mv[1] / len * mag];
-            for (axis, m) in mv.iter().enumerate() {
-                let d = m * step;
-                if d == 0.0 {
-                    continue;
-                }
-                let (cx, cz) = (self.cam.eye[0], self.cam.eye[2]);
-                let (mut nx, mut nz) = if axis == 0 { (cx + d, cz) } else { (cx, cz + d) };
-                // Chao de caminhada e a regiao detalhada. A
-                // recentragem dispara a cerca de 650 m da
-                // borda e prepara em segundo plano; se o
-                // player chegar antes, espera na margem em
-                // vez de pisar no fundo amostrado. Ja fora da
-                // regiao, vindo do voo, so o limite do mundo
-                // inteiro vale ate a troca chegar.
-                if self.dentro_regiao_detalhada(cx, cz) {
-                    let (minimo, maximo) =
-                        limites_caminhada(self.origem_m, self.world_size, self.mundo_total_m);
-                    let antes = (nx, nz);
-                    nx = nx.clamp(minimo[0], maximo[0]);
-                    nz = nz.clamp(minimo[1], maximo[1]);
-                    if (nx, nz) != antes && !self.aviso_margem_regiao {
-                        self.aviso_margem_regiao = true;
-                        eprintln!(
-                            "[streaming] margem da regiao detalhada: aguardando a regiao seguinte para nao pisar no fundo amostrado"
-                        );
-                    }
-                } else {
-                    nx = nx.clamp(
-                        2.0 - self.origem_m[0],
+            let mut delta = [mv[0] * step, mv[1] * step];
+            // Chao de caminhada e a regiao detalhada. A
+            // recentragem dispara a cerca de 650 m da borda
+            // e prepara em segundo plano; se o player chegar
+            // antes, espera na margem em vez de pisar no
+            // fundo amostrado. Ja fora da regiao, vindo do
+            // voo, so o limite do mundo inteiro vale ate a
+            // troca chegar.
+            let (minimo, maximo) = if self.dentro_regiao_detalhada(ex, ez) {
+                limites_caminhada(self.origem_m, self.world_size, self.mundo_total_m)
+            } else {
+                (
+                    [2.0 - self.origem_m[0], 2.0 - self.origem_m[1]],
+                    [
                         self.mundo_total_m - 2.0 - self.origem_m[0],
-                    );
-                    nz = nz.clamp(
-                        2.0 - self.origem_m[1],
                         self.mundo_total_m - 2.0 - self.origem_m[1],
-                    );
-                }
-                let climb = self.chao_at(nx, nz) - self.chao_at(cx, cz);
-                if climb <= 1.5 * d.abs() + 0.05 {
-                    self.cam.eye[0] = nx;
-                    self.cam.eye[2] = nz;
-                }
+                    ],
+                )
+            };
+            let delta_preso = [
+                delta[0].clamp(minimo[0] - ex, maximo[0] - ex),
+                delta[1].clamp(minimo[1] - ez, maximo[1] - ez),
+            ];
+            if delta_preso != delta
+                && self.dentro_regiao_detalhada(ex, ez)
+                && !self.aviso_margem_regiao
+            {
+                self.aviso_margem_regiao = true;
+                eprintln!(
+                    "[streaming] margem da regiao detalhada: aguardando a regiao seguinte para nao pisar no fundo amostrado"
+                );
             }
+            delta = delta_preso;
+            // Parede, muralha e estrutura seguram, vao de
+            // porta e portao passam, ponte e piso: capsula
+            // contra a malha do Marduk em grade espacial,
+            // eixo a eixo deslizando, subpasso curto para
+            // nao atravessar plano fino correndo.
+            let altura = if crouch { 0.95 } else { 1.85 };
+            let resultado = self.cidade_colisao.mover(
+                [ex, pes_y, ez],
+                delta,
+                altura,
+                self.cidade_deslocamento,
+                &|x, z| self.chao_at(x, z),
+            );
+            self.cam.eye[0] = resultado.xz[0];
+            self.cam.eye[2] = resultado.xz[1];
         }
         let (x, z) = (self.cam.eye[0], self.cam.eye[2]);
-        let g = self.chao_at(x, z);
+        let g = self.chao_caminhada_at(x, z, pes_y);
         let wl = self.nivel_agua_at(x, z);
         let eye_h = if crouch { EYE_H * 0.45 } else { EYE_H };
         let target = if wl > g + 1.2 { wl + 0.35 } else { g + eye_h };
@@ -6461,6 +6541,23 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         }
         None => (None, None),
     };
+    let cidade_colisao = match &prep.cidade {
+        Some(pacote) => {
+            let inicio = Instant::now();
+            let colisao = crate::marduk::ColisaoCidade::de_cidade(&pacote.lod0);
+            eprintln!(
+                "[cidade Marduk] colisao do jogador: {} triangulos da malha, {} pisos caminhaveis, {} bloqueios de parede, muralha e estrutura, {} sem colisao, {} entradas na grade espacial, em {:.1} ms; vao de porta e portao livres, ponte caminhavel",
+                colisao.total_malha,
+                colisao.pisos,
+                colisao.bloqueios,
+                colisao.ignorados,
+                colisao.entradas_grade,
+                inicio.elapsed().as_secs_f64() * 1000.0
+            );
+            Arc::new(colisao)
+        }
+        None => Arc::new(crate::marduk::ColisaoCidade::vazia()),
+    };
     let mut jogo = Jogo {
         mundo: prep.mundo_ishtar,
         mascara_mundo: prep.mascara_mundo,
@@ -6507,6 +6604,7 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         arvores_gpu: None,
         cidade: prep.cidade,
         cidade_deslocamento: prep.cidade_deslocamento,
+        cidade_colisao,
         cidade_gpu: None,
         fundo_gpu: None,
         assentamentos,

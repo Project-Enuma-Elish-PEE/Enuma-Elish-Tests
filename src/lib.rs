@@ -2911,6 +2911,8 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 raio_m: 160.0,
                 objetos: None,
                 casas: None,
+                depth: None,
+                pai: None,
             },
             [4000.0, 7000.0],
         );
@@ -3222,12 +3224,13 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         let assentamentos = pacote.assentamentos_no_mundo([0.0; 3]);
         conferir(
             pacote.coordenadas_mundo_enki()
-                && pacote.lod0.triangulos.len() == 9
+                && pacote.lod0.triangulos.len() == 11
                 && pacote.lod0.grupos
                     == vec![
                         "assentamento_0_capital".to_string(),
                         "assentamento_1_vila".to_string(),
                         "assentamento_2_aldeia".to_string(),
+                        "caminho_0_1_depth1".to_string(),
                     ]
                 && pacote.lod1.as_ref().map(|l| l.grupos.clone())
                     == Some(pacote.lod0.grupos.clone())
@@ -3237,7 +3240,7 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                     .iter()
                     .map(|g| g.triangulos)
                     .collect::<Vec<_>>()
-                    == vec![3, 3, 3]
+                    == vec![3, 3, 3, 2]
                 && m.assentamentos.len() == 3
                 && m.assentamentos[0].tipo == "capital"
                 && m.objetos == Some(30)
@@ -3259,6 +3262,76 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 pacote.conferencia
             ),
         )?;
+        conferir(
+            m.ligacoes_caminhos == Some(2)
+                && m.pontes_estruturais == Some(1)
+                && m.todos_ligados == Some(true)
+                && m.depth_maximo == Some(2)
+                && assentamentos[0].depth == Some(0)
+                && assentamentos[1].depth == Some(1)
+                && assentamentos[1].pai == Some(0)
+                && assentamentos[2].depth == Some(2)
+                && pacote.zonas_limpeza.len() == 2
+                && pacote
+                    .conferencia
+                    .iter()
+                    .any(|l| l.contains("rede de caminhos Marduk")
+                        && l.contains("confere")),
+            format!(
+                "rede Marduk no manifesto: ligacoes {:?}, pontes {:?}, depth {:?}, zonas {}",
+                m.ligacoes_caminhos,
+                m.pontes_estruturais,
+                assentamentos.iter().map(|a| a.depth).collect::<Vec<_>>(),
+                pacote.zonas_limpeza.len()
+            ),
+        )?;
+        // Limpeza apaga so arvore em rua, estrutura e caminho:
+        // arvore dentro do circulo e do segmento sai, arvore
+        // fora fica e prop que nao e arvore dentro fica.
+        {
+            let arvore = servidor
+                .props
+                .iter()
+                .find(|q| {
+                    enki::terrain::scatter::species_kind(q.species)
+                        == enki::terrain::scatter::Kind::Tree
+                })
+                .expect("arvore do scatter");
+            let outro = servidor
+                .props
+                .iter()
+                .find(|q| {
+                    enki::terrain::scatter::species_kind(q.species)
+                        != enki::terrain::scatter::Kind::Tree
+                })
+                .expect("prop nao arvore do scatter");
+            let prop = |base: &enki::terrain::scatter::Prop, x: f32, z: f32| {
+                enki::render::PropInst {
+                    species: base.species,
+                    pos: [x, 50.0, z],
+                    height: 8.0,
+                    rot: 0.0,
+                }
+            };
+            let props_teste = vec![
+                prop(arvore, 1000.0, 1000.0),
+                prop(arvore, 2500.0, 1250.0),
+                prop(arvore, 2500.0, 1800.0),
+                prop(outro, 1000.0, 1000.0),
+            ];
+            let (mantidos, removidas) = crate::marduk::filtrar_arvores_limpeza(
+                &props_teste,
+                &pacote.zonas_limpeza,
+                [0.0; 3],
+            );
+            conferir(
+                removidas == 2 && mantidos.len() == 2,
+                format!(
+                    "limpeza de arvores: {removidas} arvores removidas em estrutura e caminho, {} props mantidos incluindo nao arvore dentro da zona",
+                    mantidos.len()
+                ),
+            )?;
+        }
         let via_manifesto =
             crate::marduk::carregar_pacote(&pasta.join("manifesto.json"))?;
         let via_lod1 =
@@ -3273,11 +3346,11 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             .err()
             .unwrap_or_default();
         conferir(
-            via_manifesto.lod0.triangulos.len() == 9
-                && via_lod1.lod0.triangulos.len() == 9
-                && via_lod1.lod1.as_ref().map(|l| l.triangulos.len()) == Some(3)
-                && via_pasta.lod0.triangulos.len() == 9
-                && via_obj.lod0.triangulos.len() == 9
+            via_manifesto.lod0.triangulos.len() == 11
+                && via_lod1.lod0.triangulos.len() == 11
+                && via_lod1.lod1.as_ref().map(|l| l.triangulos.len()) == Some(5)
+                && via_pasta.lod0.triangulos.len() == 11
+                && via_obj.lod0.triangulos.len() == 11
                 && erro_bin.contains("nao encontrada")
                 && erro_bin.contains("cidade.obj"),
             format!(
@@ -3291,16 +3364,16 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
             .expect("lod1 da fixture")
             .preparo_gpu_por_grupo([0.0; 3]);
         conferir(
-            faixas.len() == 3
-                && faixas.iter().map(|f| f.triangulos).sum::<usize>() == 9
+            faixas.len() == 4
+                && faixas.iter().map(|f| f.triangulos).sum::<usize>() == 11
                 && faixas.iter().map(|f| f.quantidade).sum::<usize>() == indices_gpu.len()
                 && (faixas[0].centro[0] - 1000.0).abs() < 0.01
                 && (faixas[0].centro[2] - 1000.0).abs() < 0.01
                 && faixas[0].raio_m > 80.0
-                && crate::render3d::faixa_para_grupo(&faixas_lod1, "assentamento_1_vila", 1, 3)
+                && crate::render3d::faixa_para_grupo(&faixas_lod1, "assentamento_1_vila", 1, 4)
                     .map(|f| f.nome.as_str())
                     == Some("assentamento_1_vila")
-                && crate::render3d::faixa_para_grupo(&faixas_lod1, "nome_trocado", 2, 3)
+                && crate::render3d::faixa_para_grupo(&faixas_lod1, "nome_trocado", 2, 4)
                     .map(|f| f.nome.as_str())
                     == Some("assentamento_2_aldeia")
                 && crate::render3d::faixa_para_grupo(&faixas_lod1, "nome_trocado", 2, 7)

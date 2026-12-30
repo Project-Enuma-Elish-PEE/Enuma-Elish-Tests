@@ -1516,3 +1516,17 @@ Smoke com 102 checagens, fundo com vertices so da amostra
 e zero triangulo com canto fora da mascara. Quadro visual
 nao verificado nesta VM sem GPU: prova e foto de Mateus
 olhando para fora do mundo, horizonte limpo.
+
+## Rede de caminhos e limpeza de arvores 0.17.11
+
+Cidade do Marduk agora traz a rede de caminhos em raiz nos grupos
+`caminho_*` dos dois LODs, com depth e pai por assentamento no
+manifesto. A conferencia separa grupo de assentamento de grupo de
+caminho e confere ligacoes, extras entre vilas, pontes estruturais,
+depth maximo e todos ligados.
+
+O pacote tambem le `limpeza-arvores.csv` ao lado do OBJ. No preparo
+3D, arvore do scatter da Haruna dentro de circulo ou segmento de
+rua, estrutura, praca, canal, muralha ou caminho e removida antes
+de desenhar. Pedra, arbusto, graminea e demais props ficam. Pacote
+antigo sem o CSV continua abrindo, sem zonas.

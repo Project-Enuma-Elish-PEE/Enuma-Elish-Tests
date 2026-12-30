@@ -24,6 +24,12 @@
 //! grama, folha e folha, azul e ouro e pedra com tinta forte e
 //! brilho. Nome desconhecido cai em pedra com a tinta dele,
 //! contado no resumo, nunca descartado em silencio.
+//!
+//! A rede de caminhos do Marduk vem em grupos `caminho_*` nos
+//! dois LODs, com depth e pontes no manifesto. Rua, estrutura,
+//! caminho e ponte exportam zonas em `limpeza-arvores.csv`: o
+//! EET apaga so arvore do scatter dentro da zona, com indice
+//! espacial, e mantem pedra, arbusto e graminea onde estavam.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -209,6 +215,164 @@ pub struct Assentamento {
     pub raio_m: f64,
     pub objetos: Option<i64>,
     pub casas: Option<i64>,
+    /// Depth na rede de caminhos do Marduk: 0 capital, pai
+    /// mais um ao ligar pelo tronco. Ausente em pacote antigo.
+    pub depth: Option<i64>,
+    pub pai: Option<i64>,
+}
+
+/// Zona de limpeza de arvore exportada pelo Marduk, nas
+/// coordenadas da malha: circulo de estrutura ou praca e
+/// segmento com largura de rua, canal, caminho e ponte.
+#[derive(Clone, Copy, Debug)]
+pub enum ZonaLimpeza {
+    Circulo { x: f32, z: f32, raio: f32 },
+    Segmento { x0: f32, z0: f32, x1: f32, z1: f32, largura: f32 },
+}
+impl ZonaLimpeza {
+    fn caixa(&self) -> (f32, f32, f32, f32) {
+        match *self {
+            ZonaLimpeza::Circulo { x, z, raio } => (x - raio, z - raio, x + raio, z + raio),
+            ZonaLimpeza::Segmento { x0, z0, x1, z1, largura } => {
+                let m = largura / 2.0;
+                (x0.min(x1) - m, z0.min(z1) - m, x0.max(x1) + m, z0.max(z1) + m)
+            }
+        }
+    }
+    fn contem(&self, x: f32, z: f32) -> bool {
+        match *self {
+            ZonaLimpeza::Circulo { x: cx, z: cz, raio } => {
+                (x - cx).hypot(z - cz) <= raio
+            }
+            ZonaLimpeza::Segmento { x0, z0, x1, z1, largura } => {
+                let (vx, vz) = (x1 - x0, z1 - z0);
+                let t = (((x - x0) * vx + (z - z0) * vz)
+                    / (vx * vx + vz * vz).max(0.001))
+                .clamp(0.0, 1.0);
+                (x - (x0 + vx * t)).hypot(z - (z0 + vz * t)) <= largura / 2.0
+            }
+        }
+    }
+}
+
+/// Apaga so arvore dentro de zona de limpeza do Marduk.
+/// Props chegam em coordenadas locais da janela carregada e
+/// zonas nas coordenadas da malha; `deslocamento` e o mesmo
+/// da cidade, somado a zona para cair no quadro local. Indice
+/// em grade de 128 m: zona longa entra em toda celula que a
+/// caixa dela cruza, prop so testa zona da propria celula.
+/// Devolve props mantidos e quantas arvores sairam.
+pub fn filtrar_arvores_limpeza(
+    props: &[enki::render::PropInst],
+    zonas: &[ZonaLimpeza],
+    deslocamento: [f32; 3],
+) -> (Vec<enki::render::PropInst>, usize) {
+    if zonas.is_empty() {
+        return (props.to_vec(), 0);
+    }
+    const CELULA: f32 = 128.0;
+    let mut grade: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+    for (i, zona) in zonas.iter().enumerate() {
+        let (x0, z0, x1, z1) = zona.caixa();
+        let (x0, z0) = (x0 + deslocamento[0], z0 + deslocamento[2]);
+        let (x1, z1) = (x1 + deslocamento[0], z1 + deslocamento[2]);
+        for gx in (x0 / CELULA).floor() as i32..=(x1 / CELULA).floor() as i32 {
+            for gz in (z0 / CELULA).floor() as i32..=(z1 / CELULA).floor() as i32 {
+                grade.entry((gx, gz)).or_default().push(i);
+            }
+        }
+    }
+    let mut mantidos = Vec::with_capacity(props.len());
+    let mut removidas = 0usize;
+    for q in props {
+        let arvore = enki::terrain::scatter::species_kind(q.species)
+            == enki::terrain::scatter::Kind::Tree;
+        let dentro = arvore && {
+            let chave = (
+                (q.pos[0] / CELULA).floor() as i32,
+                (q.pos[2] / CELULA).floor() as i32,
+            );
+            grade.get(&chave).is_some_and(|indices| {
+                indices.iter().any(|&i| {
+                    // Zona deslocada para o quadro local dos props.
+                    let zona = match zonas[i] {
+                        ZonaLimpeza::Circulo { x, z, raio } => ZonaLimpeza::Circulo {
+                            x: x + deslocamento[0],
+                            z: z + deslocamento[2],
+                            raio,
+                        },
+                        ZonaLimpeza::Segmento { x0, z0, x1, z1, largura } => {
+                            ZonaLimpeza::Segmento {
+                                x0: x0 + deslocamento[0],
+                                z0: z0 + deslocamento[2],
+                                x1: x1 + deslocamento[0],
+                                z1: z1 + deslocamento[2],
+                                largura,
+                            }
+                        }
+                    };
+                    zona.contem(q.pos[0], q.pos[2])
+                })
+            })
+        };
+        if dentro {
+            removidas += 1;
+        } else {
+            mantidos.push(*q);
+        }
+    }
+    (mantidos, removidas)
+}
+
+/// Le `limpeza-arvores.csv` ao lado do OBJ. Ausente e pacote
+/// antigo, zonas vazias. Linha invalida e erro com numero,
+/// nunca zona descartada em silencio.
+pub fn ler_limpeza_arvores(caminho: &Path) -> Result<Vec<ZonaLimpeza>, String> {
+    if !caminho.is_file() {
+        return Ok(Vec::new());
+    }
+    let texto = std::fs::read_to_string(caminho)
+        .map_err(|e| format!("limpeza de arvores {}: {e}", caminho.display()))?;
+    let mut zonas = Vec::new();
+    for (numero, linha) in texto.lines().enumerate() {
+        if numero == 0 && linha.starts_with("tipo,") {
+            continue;
+        }
+        if linha.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = linha.split(',').collect();
+        let numero_campo = |i: usize| -> Result<f32, String> {
+            f.get(i)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    format!("limpeza de arvores linha {}: campo invalido", numero + 1)
+                })
+        };
+        match f.first().copied() {
+            Some("circulo") if f.len() >= 4 => zonas.push(ZonaLimpeza::Circulo {
+                x: numero_campo(1)?,
+                z: numero_campo(2)?,
+                raio: numero_campo(3)?.max(0.0),
+            }),
+            Some("segmento") if f.len() >= 6 => zonas.push(ZonaLimpeza::Segmento {
+                x0: numero_campo(1)?,
+                z0: numero_campo(2)?,
+                largura: numero_campo(3)?.max(0.0),
+                x1: numero_campo(4)?,
+                z1: numero_campo(5)?,
+            }),
+            _ => {
+                return Err(format!(
+                    "limpeza de arvores linha {}: tipo desconhecido {:?}",
+                    numero + 1,
+                    f.first()
+                ))
+            }
+        }
+    }
+    Ok(zonas)
 }
 
 /// Malha de cidade lida e validada, em metros. Coordenadas
@@ -467,6 +631,13 @@ pub struct Manifesto {
     /// centro da capital igual ao centro do mundo declarado.
     /// Vazio em manifesto antigo de cidade unica.
     pub assentamentos: Vec<Assentamento>,
+    /// Rede de caminhos do Marduk, quando o manifesto traz.
+    pub ligacoes_caminhos: Option<i64>,
+    pub extras_vilas: Option<i64>,
+    pub pontes_estruturais: Option<i64>,
+    pub zonas_limpeza_arvores: Option<i64>,
+    pub todos_ligados: Option<bool>,
+    pub depth_maximo: Option<i64>,
 }
 
 fn numero_manifesto(texto: &str, chave: &str) -> Option<f64> {
@@ -649,6 +820,8 @@ fn ler_assentamentos(texto: &str) -> Vec<Assentamento> {
             raio_m: numero_manifesto(objeto, "raio_m").unwrap_or(0.0).max(0.0),
             objetos: numero_manifesto(objeto, "objetos").map(|v| v as i64),
             casas: numero_manifesto(objeto, "casas").map(|v| v as i64),
+            depth: numero_manifesto(objeto, "depth").map(|v| v as i64),
+            pai: numero_manifesto(objeto, "pai").map(|v| v as i64),
         });
     }
     saida
@@ -691,6 +864,19 @@ pub fn ler_manifesto(caminho: &Path) -> Result<Manifesto, String> {
         mundo_grade: inteiro("mundo_grade"),
         mundo_m: numero_manifesto(&texto, "mundo_m"),
         mar_m: numero_manifesto(&texto, "mar_m"),
+        ligacoes_caminhos: numero_manifesto(&texto, "ligacoes").map(|v| v as i64),
+        extras_vilas: numero_manifesto(&texto, "extras_vilas").map(|v| v as i64),
+        pontes_estruturais: numero_manifesto(&texto, "pontes_estruturais").map(|v| v as i64),
+        zonas_limpeza_arvores: numero_manifesto(&texto, "zonas_limpeza_arvores")
+            .map(|v| v as i64),
+        todos_ligados: if texto.contains("\"todos_ligados\":true") {
+            Some(true)
+        } else if texto.contains("\"todos_ligados\":false") {
+            Some(false)
+        } else {
+            None
+        },
+        depth_maximo: numero_manifesto(&texto, "depth_maximo").map(|v| v as i64),
         assentamentos,
     })
 }
@@ -702,6 +888,8 @@ pub struct PacoteCidade {
     pub lod0: Cidade,
     pub lod1: Option<Cidade>,
     pub manifesto: Option<Manifesto>,
+    /// Zonas onde arvore do scatter nao fica, coordenadas da malha.
+    pub zonas_limpeza: Vec<ZonaLimpeza>,
     /// Conferencia do manifesto contra a malha, texto pronto
     /// para o console e para o smoke.
     pub conferencia: Vec<String>,
@@ -772,13 +960,17 @@ impl PacoteCidade {
                         raio_m: if a.raio_m > 0.0 { a.raio_m } else { 60.0 },
                         objetos: a.objetos,
                         casas: a.casas,
+                        depth: a.depth,
+                        pai: a.pai,
                     })
                     .collect();
             }
         }
         let grupos = self.lod0.grupos_info();
-        let nomeados: Vec<&GrupoCidade> =
-            grupos.iter().filter(|g| !g.nome.is_empty()).collect();
+        let nomeados: Vec<&GrupoCidade> = grupos
+            .iter()
+            .filter(|g| g.nome.starts_with("assentamento_"))
+            .collect();
         if !nomeados.is_empty() {
             return nomeados
                 .iter()
@@ -799,6 +991,8 @@ impl PacoteCidade {
                         raio_m: g.raio_m as f64,
                         objetos: None,
                         casas: None,
+                        depth: None,
+                        pai: None,
                     }
                 })
                 .collect();
@@ -817,6 +1011,8 @@ impl PacoteCidade {
                 .max(30.0),
             objetos: None,
             casas: None,
+            depth: None,
+            pai: None,
         }]
     }
 
@@ -1196,9 +1392,17 @@ fn conferir_manifesto(pacote: &PacoteCidade) -> Vec<String> {
             "manifesto coordenadas desconhecidas {outra:?}: tratada como local generica"
         )),
     }
+    let grupos_todos = pacote.lod0.grupos_info();
+    let grupos_caminho = grupos_todos
+        .iter()
+        .filter(|g| g.nome.starts_with("caminho_"))
+        .count();
     if !m.assentamentos.is_empty() {
-        let grupos = pacote.lod0.grupos_info();
-        let nomeados = grupos.iter().filter(|g| !g.nome.is_empty()).count();
+        let grupos = &grupos_todos;
+        let nomeados = grupos
+            .iter()
+            .filter(|g| g.nome.starts_with("assentamento_"))
+            .count();
         linhas.push(format!(
             "manifesto assentamentos {} contra grupos nomeados da malha {}: {}, capital {} ({}) centro ({:.0}, {:.0}) cota {:.1} m raio {:.0} m",
             m.assentamentos.len(),
@@ -1214,6 +1418,30 @@ fn conferir_manifesto(pacote: &PacoteCidade) -> Vec<String> {
             m.assentamentos[0].centro_z,
             m.assentamentos[0].cota_base_m,
             m.assentamentos[0].raio_m,
+        ));
+    }
+    if grupos_caminho > 0 {
+        linhas.push(format!(
+            "grupos caminho_* da rede na malha: {grupos_caminho}"
+        ));
+    }
+    if m.ligacoes_caminhos.is_some() || !pacote.zonas_limpeza.is_empty() {
+        linhas.push(format!(
+            "rede de caminhos Marduk: {:?} ligacoes, {:?} extras entre vilas, {:?} pontes estruturais, depth maximo {:?}, todos ligados {:?}, {} zonas de limpeza de arvore lidas: {}",
+            m.ligacoes_caminhos,
+            m.extras_vilas,
+            m.pontes_estruturais,
+            m.depth_maximo,
+            m.todos_ligados,
+            pacote.zonas_limpeza.len(),
+            if m.zonas_limpeza_arvores
+                .map(|v| v == pacote.zonas_limpeza.len() as i64)
+                .unwrap_or(true)
+            {
+                "confere"
+            } else {
+                "DIVERGE"
+            }
         ));
     }
     if let Some(t) = m.maior_transposicao_m2 {
@@ -1353,10 +1581,12 @@ pub fn carregar_pacote(caminho: &Path) -> Result<PacoteCidade, String> {
         .find(|c| c.is_file())
         .map(|c| ler_manifesto(&c))
         .transpose()?;
+    let zonas_limpeza = ler_limpeza_arvores(&pasta.join("limpeza-arvores.csv"))?;
     let mut pacote = PacoteCidade {
         lod0,
         lod1,
         manifesto,
+        zonas_limpeza,
         conferencia: Vec::new(),
     };
     pacote.conferencia = conferir_manifesto(&pacote);
@@ -1487,7 +1717,10 @@ pub fn fixture_cidade_assentamentos(pasta: &Path) -> Result<PacoteCidade, String
          v 6970 90 5970\nv 7030 90 5970\nv 7030 90 6030\nv 6970 90 6030\n\
          v 6985 90 5985\nv 7015 90 5985\nv 7000 104 6000\n\
          usemtl parede\nf 15//1 16//1 17//1 18//1\n\
-         usemtl telhado\nf 19 20 21\n",
+         usemtl telhado\nf 19 20 21\n\
+         o caminho_0_1_depth1\n\
+         v 1000 52 1000\nv 4000 72 1500\nv 4000 72 1510\nv 1000 52 1010\n\
+         usemtl parede\nf 22//1 23//1 24//1 25//1\n",
     )
     .map_err(|e| e.to_string())?;
     std::fs::write(
@@ -1502,19 +1735,28 @@ pub fn fixture_cidade_assentamentos(pasta: &Path) -> Result<PacoteCidade, String
          usemtl parede\nf 4//1 5//1 6//1\n\
          g assentamento_2_aldeia\n\
          v 6970 90 5970\nv 7030 90 5970\nv 7000 104 6000\n\
-         usemtl parede\nf 7//1 8//1 9//1\n",
+         usemtl parede\nf 7//1 8//1 9//1\n\
+         o caminho_0_1_depth1\n\
+         v 1000 52 1000\nv 4000 72 1500\nv 4000 72 1510\nv 1000 52 1010\n\
+         usemtl parede\nf 10//1 11//1 12//1 13//1\n",
     )
     .map_err(|e| e.to_string())?;
     std::fs::write(
         pasta.join("manifesto.json"),
-        "{\"semente\":7,\"objetos\":30,\"casas\":12,\"vertices\":21,\"triangulos\":9,\"triangulos_lod1\":3,\
+        "{\"semente\":7,\"objetos\":30,\"casas\":12,\"vertices\":25,\"triangulos\":11,\"triangulos_lod1\":5,\
          \"coordenadas\":\"mundo_enki\",\"centro_mundo_x\":1000,\"centro_mundo_z\":1000,\"cota_base_m\":50,\
          \"mundo_arquivo\":\"mundo-fixture.bin\",\"mundo_chave\":\"ab54a98ceb1f0ad2\",\
          \"mundo_grade\":8100,\"mundo_m\":12000,\"mar_m\":0,\
          \"assentamentos\":[\
-         {\"nome\":\"Capital Fixture\",\"tipo\":\"capital\",\"terreno\":\"planicie\",\"centro_mundo_x\":1000,\"centro_mundo_z\":1000,\"cota_base_m\":50,\"raio_m\":120,\"objetos\":18,\"casas\":7},\
-         {\"nome\":\"Vila Fixture\",\"tipo\":\"vila\",\"terreno\":\"colina\",\"centro_mundo_x\":4000,\"centro_mundo_z\":1500,\"cota_base_m\":70,\"raio_m\":80,\"objetos\":8,\"casas\":3},\
-         {\"nome\":\"Aldeia Fixture\",\"tipo\":\"aldeia\",\"terreno\":\"mata\",\"centro_mundo_x\":7000,\"centro_mundo_z\":6000,\"cota_base_m\":90,\"raio_m\":50,\"objetos\":4,\"casas\":2}]}",
+         {\"nome\":\"Capital Fixture\",\"tipo\":\"capital\",\"terreno\":\"planicie\",\"centro_mundo_x\":1000,\"centro_mundo_z\":1000,\"cota_base_m\":50,\"raio_m\":120,\"objetos\":18,\"casas\":7,\"depth\":0,\"pai\":null},\
+         {\"nome\":\"Vila Fixture\",\"tipo\":\"vila\",\"terreno\":\"colina\",\"centro_mundo_x\":4000,\"centro_mundo_z\":1500,\"cota_base_m\":70,\"raio_m\":80,\"objetos\":8,\"casas\":3,\"depth\":1,\"pai\":0},\
+         {\"nome\":\"Aldeia Fixture\",\"tipo\":\"aldeia\",\"terreno\":\"mata\",\"centro_mundo_x\":7000,\"centro_mundo_z\":6000,\"cota_base_m\":90,\"raio_m\":50,\"objetos\":4,\"casas\":2,\"depth\":2,\"pai\":1}],\
+         \"rede_caminhos\":{\"ligacoes\":2,\"extras_vilas\":0,\"pontes_estruturais\":1,\"zonas_limpeza_arvores\":2,\"todos_ligados\":true,\"depth_maximo\":2}}",
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        pasta.join("limpeza-arvores.csv"),
+        "tipo,x,z,raio_ou_largura,x1,z1\ncirculo,1000,1000,60,,\nsegmento,1000,1000,12,4000,1500\n",
     )
     .map_err(|e| e.to_string())?;
     std::fs::write(pasta.join("cidade.bin"), b"fixture eet, nao e binario do marduk\n")

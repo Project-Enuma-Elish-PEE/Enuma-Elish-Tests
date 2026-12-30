@@ -1088,6 +1088,8 @@ mod testes {
             raio_m: 100.0,
             objetos: None,
             casas: None,
+            depth: None,
+            pai: None,
         }
     }
 

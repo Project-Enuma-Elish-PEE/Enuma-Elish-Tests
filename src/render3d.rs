@@ -755,7 +755,7 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     // props: assentados no terreno dela, altura real da especie
     let tamanho = enki::terrain::tuning::tun().scatter_size;
     let w = &servidor.mundo_enki;
-    let props = servidor
+    let mut props: Vec<PropInst> = servidor
         .props
         .iter()
         .map(|q| PropInst {
@@ -865,6 +865,28 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         }
         None => (None, [0.0; 3], Vec::new()),
     };
+
+    // Arvore nao fica em rua, estrutura, caminho nem ponte:
+    // zonas do Marduk apagam so arvore do scatter dela, com o
+    // mesmo deslocamento da malha para o quadro local.
+    if let Some(pacote) = &cidade {
+        if !pacote.zonas_limpeza.is_empty() {
+            let (filtrados, removidas) = crate::marduk::filtrar_arvores_limpeza(
+                &props,
+                &pacote.zonas_limpeza,
+                cidade_deslocamento,
+            );
+            if !op.preparo_regiao_rapido {
+                println!(
+                    "limpeza de arvores Marduk: {} zonas, {} arvores removidas de rua, estrutura, caminho e ponte, {} props mantidos",
+                    pacote.zonas_limpeza.len(),
+                    removidas,
+                    filtrados.len()
+                );
+            }
+            props = filtrados;
+        }
+    }
 
     let mundo_ishtar = Arc::new(mundo_ishtar);
     // Fundo com a mesma cor do detalhe: textura de terreno da

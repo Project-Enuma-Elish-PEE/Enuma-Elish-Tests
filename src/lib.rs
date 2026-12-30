@@ -3413,7 +3413,10 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 && crate::marduk::decisao_grupo(10000.0, 120.0, 20000.0, true, false)
                     == Some(1)
                 && crate::marduk::decisao_grupo(10000.0, 120.0, 20000.0, false, false)
-                    == Some(0),
+                    == Some(0)
+                && crate::marduk::decisao_grupo_histerese(750.0, 0.0, 20000.0, true, true, Some(0)) == Some(0)
+                && crate::marduk::decisao_grupo_histerese(660.0, 0.0, 20000.0, true, true, Some(1)) == Some(1)
+                && crate::marduk::decisao_grupo_histerese(800.0, 0.0, 20000.0, true, true, Some(0)) == Some(1),
             "culling e LOD por grupo em funcao pura: perto LOD0, longe LOD1, alem de 2500 m da borda ou do far corta, sem grupos nunca corta".to_string(),
         )?;
         let capital = &assentamentos[0];

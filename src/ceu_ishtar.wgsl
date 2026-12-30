@@ -70,13 +70,8 @@ fn fbm(p: vec2<f32>) -> f32 {
   return soma;
 }
 
-struct FOut {
-  @location(0) cor: vec4<f32>,
-  @builtin(frag_depth) profundidade: f32,
-};
-
 @fragment
-fn fs(i: VOut) -> FOut {
+fn fs(i: VOut) -> @location(0) vec4<f32> {
   let fwd = normalize(cam.fwd.xyz);
   let right = normalize(cam.right.xyz);
   let up = normalize(cam.up.xyz);
@@ -86,9 +81,18 @@ fn fs(i: VOut) -> FOut {
   let u = atan2(dir.z, dir.x) / (2.0 * 3.14159265) + 0.5;
   let v = acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265;
   let uv = vec2<f32>(u, v);
-  let velho = textureSample(ceu_atual, ceu_smp, uv).rgb;
-  let novo = textureSample(ceu_novo, ceu_smp, uv).rgb;
-  var col = mix(velho, novo, clamp(cam.params.w, 0.0, 1.0));
+  // Fora da transicao amostra so o panorama vigente. A
+  // mistura e uniforme, entao o ramo nao quebra derivada.
+  let mistura = clamp(cam.params.w, 0.0, 1.0);
+  var col: vec3<f32>;
+  if (mistura <= 0.0) {
+    col = textureSample(ceu_atual, ceu_smp, uv).rgb;
+  } else if (mistura >= 1.0) {
+    col = textureSample(ceu_novo, ceu_smp, uv).rgb;
+  } else {
+    col = mix(textureSample(ceu_atual, ceu_smp, uv).rgb,
+              textureSample(ceu_novo, ceu_smp, uv).rgb, mistura);
+  }
   // Veu de nuvem andando continuo entre geracoes: projecao no
   // plano da camada, deriva pelo vento e tempo real, forma
   // mudando com fbm em duas escalas. Alfa baixo, cor forte.
@@ -107,8 +111,8 @@ fn fs(i: VOut) -> FOut {
   // Nevoa de horizonte leve e azul viva, panorama intacto.
   let hz = 1.0 - smoothstep(-0.02, 0.22, dir.y);
   col = mix(col, vec3<f32>(0.34, 0.57, 0.94), hz * cam.params.z);
-  var o: FOut;
-  o.cor = vec4<f32>(col, 1.0);
-  o.profundidade = 1.0;
-  return o;
+  // Sem frag_depth: o clip ja nasce em z igual a 1 e o
+  // teste Equal so pinta onde nao ha geometria. Escrever
+  // profundidade desligava o early-z sem mudar o quadro.
+  return vec4<f32>(col, 1.0);
 }

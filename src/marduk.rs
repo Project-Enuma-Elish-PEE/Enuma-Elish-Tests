@@ -1763,3 +1763,25 @@ pub fn fixture_cidade_assentamentos(pasta: &Path) -> Result<PacoteCidade, String
         .map_err(|e| e.to_string())?;
     carregar_pacote(&pasta.join("cidade.bin"))
 }
+
+/// Decisao com histerese de dez por cento nas fronteiras de
+/// LOD e culling: andar sobre a linha dos 700 m nao alterna
+/// malha quadro a quadro. Sem decisao anterior vale a pura.
+pub fn decisao_grupo_histerese(
+    distancia_centro_m: f32,
+    raio_m: f32,
+    far_m: f32,
+    tem_lod1: bool,
+    tem_grupos: bool,
+    anterior: Option<usize>,
+) -> Option<usize> {
+    let pura = decisao_grupo(distancia_centro_m, raio_m, far_m, tem_lod1, tem_grupos);
+    let Some(anterior) = anterior else { return pura };
+    let borda = (distancia_centro_m - raio_m.max(0.0)).max(0.0);
+    let referencia = if tem_grupos { borda } else { distancia_centro_m };
+    match (anterior, pura) {
+        (0, Some(1)) if referencia <= DISTANCIA_LOD1_M * 1.10 => Some(0),
+        (1, Some(0)) if referencia >= DISTANCIA_LOD1_M * 0.90 => Some(1),
+        _ => pura,
+    }
+}

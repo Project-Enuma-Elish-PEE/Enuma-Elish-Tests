@@ -1551,3 +1551,20 @@ redundante do minimapa removido. Tentativa de trocar a
 serializacao de bytes de buffer por reserva manual foi medida
 e revertida: o `collect` atual foi mais rapido no microteste
 de um milhao de f32 nesta VM, mediana 0,11 ms contra 0,70 ms.
+
+## Simulacao 3D 0.17.14
+
+Repasse da simulacao 3D, Enki intocado: rajada da agua
+calculada uma vez por vertice em vez de uma por onda curta,
+ceu sem escrita de profundidade e amostrando so o panorama
+vigente fora da transicao, tufo ordenado pela mesma distancia
+3D da contagem, janela de props renovando perto do olho para
+o LOD nao ficar centrado atras, fundo sem usar o campo
+`water` gabarito do Enki, agua andando em tempo real e nao
+no relogio do simulador, hora que nunca volta com panorama
+de snapshot antigo, caminhada em subpassos com teto de
+multiplicador a pe, HUD rasterizando so quando olho, rumo ou
+assentamento mudam e LOD da cidade com histerese de dez por
+cento na fronteira. Limite honesto: quadro visual e tempo de
+quadro na GPU seguem prova na maquina do Mateus, esta VM nao
+tem GPU.

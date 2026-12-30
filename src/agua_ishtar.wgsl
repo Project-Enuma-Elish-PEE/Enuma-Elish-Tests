@@ -175,6 +175,9 @@ fn vs(i: VIn) -> VOut {
   var horiz = vec2<f32>(0.0);
   var grad = vec2<f32>(0.0);
   var dobra = 0.0;
+  // Rajada igual para toda onda curta: fbm uma vez por vertice,
+  // nao uma por onda. Resultado identico, custo de vertice cai.
+  let rajada = 0.3 + 1.4 * fbm((p - dir_vento * forca * tempo * 0.5) / 25.0);
   for (var j = 0; j < 64; j++) {
     let o = ONDAS[j];
     let lambda = o.x;
@@ -183,7 +186,7 @@ fn vs(i: VIn) -> VOut {
     // Rajadas: onda curta cresce e some em areas que andam com
     // metade do vento, lisas e crespas lado a lado.
     if (lambda < 3.0) {
-      a *= 0.3 + 1.4 * fbm((p - dir_vento * forca * tempo * 0.5) / 25.0);
+      a *= rajada;
     }
     // Horizonte: onda menor que poucos pixels some, sem listrado.
     a *= smoothstep(2.0, 4.0, lambda / pixel);

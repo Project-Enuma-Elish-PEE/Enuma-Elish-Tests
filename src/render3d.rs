@@ -1923,6 +1923,9 @@ impl ArvoresIshtar {
     /// instancias e sobe uma vez. Nada por quadro. Devolve
     /// milissegundos da geracao de instancias.
     pub fn definir_janela(&mut self, r: &Renderer, props: &[PropInst], centro: [f32; 3]) -> f64 {
+        // Timer desde o inicio: crescimento de modelo tambem
+        // e custo da janela, log nao pode esconder o hitch.
+        let inicio = Instant::now();
         let chaves: Vec<u32> = props
             .iter()
             .filter(|q| {
@@ -1936,7 +1939,6 @@ impl ArvoresIshtar {
         for chave in chaves {
             self.garantir_modelo(r, chave);
         }
-        let inicio = Instant::now();
         let alturas: HashMap<u32, f32> = self
             .modelos
             .iter()
@@ -1966,8 +1968,11 @@ impl ArvoresIshtar {
                 ) < 2
             });
             instancias.sort_by(|a, b| {
-                let da = (a[0] - centro[0]).powi(2) + (a[2] - centro[2]).powi(2);
-                let db = (b[0] - centro[0]).powi(2) + (b[2] - centro[2]).powi(2);
+                // Mesma distancia 3D da contagem de tufo: em
+                // encosta, ordenar so XZ punha tufo na arvore
+                // errada e tirava da certa.
+                let da = (a[0] - centro[0]).powi(2) + (a[1] - centro[1]).powi(2) + (a[2] - centro[2]).powi(2);
+                let db = (b[0] - centro[0]).powi(2) + (b[1] - centro[1]).powi(2) + (b[2] - centro[2]).powi(2);
                 da.total_cmp(&db)
             });
         }
@@ -2262,7 +2267,10 @@ pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
                 w.height[j.saturating_sub(1) * n + i],
                 w.height[(j + 1).min(n - 1) * n + i],
             ]);
-            let y = w.height[k].max(w.water[k]) - sag;
+            // water do Enki e gabarito, nunca apresentacao:
+            // fundo usa altura e nivel do mar, igual a regra
+            // da agua da Ishtar no detalhe.
+            let y = w.height[k].max(w.sea) - sag;
             let i0 = i.saturating_sub(1);
             let i1 = (i + 1).min(n - 1);
             let j0 = j.saturating_sub(1);
@@ -2608,6 +2616,8 @@ pub struct CidadeMarduk {
     /// Ultimo resumo desenhado, grupos em LOD0, LOD1 e
     /// cortados, para o log so falar quando muda.
     ultimo_desenho: std::cell::Cell<(usize, usize, usize)>,
+    /// LOD anterior por grupo, para histerese na fronteira.
+    lod_anterior: Vec<std::cell::Cell<Option<usize>>>,
 }
 
 /// Array de texturas dos materiais da Ishtar da cidade, cor ou
@@ -2936,6 +2946,7 @@ impl CidadeMarduk {
                 .map(|m| m.nome())
                 .collect::<Vec<_>>()
         );
+        let total_grupos = grupos_lod0.len();
         Some(CidadeMarduk {
             pipe,
             bind,
@@ -2950,6 +2961,7 @@ impl CidadeMarduk {
             triangulos_lod0: triangulos[0],
             triangulos_lod1: triangulos[1],
             ultimo_desenho: std::cell::Cell::new((usize::MAX, usize::MAX, usize::MAX)),
+            lod_anterior: (0..total_grupos).map(|_| std::cell::Cell::new(None)).collect(),
         })
     }
 
@@ -2987,12 +2999,13 @@ impl CidadeMarduk {
             let dy = cam.eye[1] - grupo.centro[1];
             let dz = cam.eye[2] - grupo.centro[2];
             let distancia = (dx * dx + dy * dy + dz * dz).sqrt();
-            match crate::marduk::decisao_grupo(
+            match crate::marduk::decisao_grupo_histerese(
                 distancia,
                 grupo.raio_m,
                 far,
                 self.lods.len() > 1,
                 self.tem_grupos,
+                self.lod_anterior.get(indice).and_then(|c| c.get()),
             ) {
                 Some(lod) => {
                     // Faixa do LOD pedido casada pelo nome ou
@@ -3009,6 +3022,9 @@ impl CidadeMarduk {
                         Some(f) => (lod, f),
                         None => (0, &self.lods[0].faixas[indice]),
                     };
+                    if let Some(c) = self.lod_anterior.get(indice) {
+                        c.set(Some(lod));
+                    }
                     if lod == 1 {
                         em_lod1 += 1;
                     } else {
@@ -4681,6 +4697,9 @@ struct Jogo {
     minimapa_rgba: Vec<u8>,
     bussola_rgba: Vec<u8>,
     minimapa_ultima: Option<Instant>,
+    /// Chave quantizada do ultimo raster do HUD: olho,
+    /// rumo e assentamento. Parado nao rasteriza de novo.
+    minimapa_chave: Option<(i64, i64, i64, Option<usize>)>,
     cursor: (f64, f64),
     semente: i64,
     animacao: bool,
@@ -5254,7 +5273,9 @@ impl Jogo {
         ];
         let (ex, ez) = (self.cam.eye[0], self.cam.eye[2]);
         let depth_here = (self.nivel_agua_at(ex, ez) - self.chao_at(ex, ez)).max(0.0);
-        let mut spd = self.walk_speed * self.speed_mult;
+        // Roda do mouse e velocidade de voo: andando o
+        // multiplicador tem teto, pe nao vira aviao.
+        let mut spd = self.walk_speed * self.speed_mult.min(4.0);
         if self.keys.contains(&KeyCode::ShiftLeft) {
             spd *= 3.0;
         }
@@ -5636,11 +5657,15 @@ impl ApplicationHandler for Jogo {
                 }
             }
             WindowEvent::RedrawRequested => {
+                // Refresh curto: tufo vive a 260 m do olho, entao
+                // janela centrada 600 m atras deixava arvore da
+                // frente sem tufo. Andando renova a 150 m, voando
+                // a 400 m, LOD sempre em volta do olho atual.
                 let (raio, passo_atual) = if self.walking {
-                    (600.0, 3)
+                    (150.0, 3)
                 } else {
-                    let (longe, passo) = self.voo_passo();
-                    (((longe - VOO_PERTO) * 0.7).clamp(1500.0, 6000.0), passo)
+                    let (_longe, passo) = self.voo_passo();
+                    (400.0, passo)
                 };
                 let longe = match self.props_centro {
                     Some((cx, cz)) => {
@@ -5678,7 +5703,13 @@ impl ApplicationHandler for Jogo {
                 let right = [-fwd[1], fwd[0]];
                 let olho_antes = self.cam.eye;
                 if self.walking {
-                    self.walk(dt, fwd, right, axes, jump, crouch);
+                    // Subpassos de no maximo 1/120 s: dt grande
+                    // nao atravessa crista fina nem sobe parede
+                    // num passo so de colisao.
+                    let passos = ((dt / (1.0 / 120.0)).ceil() as usize).clamp(1, 12);
+                    for _ in 0..passos {
+                        self.walk(dt / passos as f32, fwd, right, axes, jump, crouch);
+                    }
                 } else {
                     let mut speed = 260.0 * (self.world_size / 4096.0) * dt * self.speed_mult;
                     if self.keys.contains(&KeyCode::ShiftLeft) {
@@ -5742,8 +5773,6 @@ impl ApplicationHandler for Jogo {
                             self.hora_simulada = (self.hora_simulada as f64
                                 + dt_simulado / 3600.0)
                                 .rem_euclid(24.0) as f32;
-                            self.tempo_agua = (self.tempo_agua as f64 + dt_simulado)
-                                .rem_euclid(3600.0) as f32;
                         }
                         if let Some(tx) = self.relogio_tx.clone() {
                             let _ = tx.send(ComandoRelogio3d::Avancar {
@@ -5754,8 +5783,14 @@ impl ApplicationHandler for Jogo {
                             });
                         }
                     }
-                    if self.relogio_tx.is_none() && self.animacao {
-                        self.tempo_agua += dt * self.velocidade_tempo;
+                    // Agua anda em tempo real, nao no relogio do
+                    // simulador: pausar o ceu nao congela o rio e
+                    // 86400 nao vira agua estroboscopica. Sem
+                    // animacao fica parada de verdade.
+                    if self.animacao {
+                        self.tempo_agua = (self.tempo_agua as f64
+                            + dt as f64 * self.velocidade_tempo as f64)
+                            .rem_euclid(3600.0) as f32;
                     }
                     // Drena trocas e fica com a mais nova: ceu
                     // atrasado nao entra depois do novo.
@@ -5781,9 +5816,13 @@ impl ApplicationHandler for Jogo {
                         }
                     }
                     if let Some(atualizacao) = atualizacao {
-                        self.hora_simulada = atualizacao.hora;
-                        self.tempo_simulado_s =
-                            self.tempo_simulado_s.max(atualizacao.tempo_simulado_s);
+                        // Panorama gerado de snapshot antigo nao
+                        // faz a hora voltar: tempo so anda para
+                        // frente, hora acompanha o maior tempo.
+                        if atualizacao.tempo_simulado_s >= self.tempo_simulado_s {
+                            self.hora_simulada = atualizacao.hora;
+                            self.tempo_simulado_s = atualizacao.tempo_simulado_s;
+                        }
                         self.tempo_atm_atual = atualizacao.tempo_atm;
                         self.astronomia_atual = atualizacao.astronomia;
                         self.sol = atualizacao.sol;
@@ -5858,14 +5897,26 @@ impl ApplicationHandler for Jogo {
                     // Raster no maximo a cada 100 ms, textura
                     // so sobe quando muda. Olho global para
                     // casar com assentamentos globais.
+                    let olho_global = [
+                        self.cam.eye[0] + self.origem_m[0],
+                        self.cam.eye[1],
+                        self.cam.eye[2] + self.origem_m[1],
+                    ];
+                    // Raster do HUD so quando olho, rumo ou
+                    // assentamento mudam de verdade, no maximo
+                    // a cada 100 ms. Parado, zero raster e zero
+                    // upload de textura por quadro.
+                    let chave_hud = (
+                        (olho_global[0] / 10.0).round() as i64,
+                        (olho_global[2] / 10.0).round() as i64,
+                        (self.cam.yaw.to_degrees() / 2.0).round() as i64,
+                        self.assentamento_atual,
+                    );
                     let atualizar_minimapa = self.minimapa_rgba.is_empty()
-                        || self.minimapa_ultima.map(|t| t.elapsed() >= Duration::from_millis(100)).unwrap_or(true);
+                        || (self.minimapa_chave != Some(chave_hud)
+                            && self.minimapa_ultima.map(|t| t.elapsed() >= Duration::from_millis(100)).unwrap_or(true));
                     if atualizar_minimapa {
-                        let olho_global = [
-                            self.cam.eye[0] + self.origem_m[0],
-                            self.cam.eye[1],
-                            self.cam.eye[2] + self.origem_m[1],
-                        ];
+                        self.minimapa_chave = Some(chave_hud);
                         self.minimapa_rgba = crate::minimapa::gerar_mapa_rgba(
                             &self.minimapa_mundo,
                             &self.assentamentos,
@@ -6027,6 +6078,7 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         minimapa_rgba: Vec::new(),
         bussola_rgba: Vec::new(),
         minimapa_ultima: None,
+        minimapa_chave: None,
         cursor: (0.0, 0.0),
         semente: prep.semente,
         props: prep.props,

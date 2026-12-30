@@ -1436,3 +1436,38 @@ passou, nova provando textura identica celula a celula entre
 fundo e detalhe e sol do fundo igual ao SUN dela. Quadro
 visual nao verificado nesta VM sem GPU: prova e foto de
 Mateus no mesmo lugar.
+
+## Streaming continuo na caminhada 0.17.8
+
+Mateus em 2026-12-29: a parte escura nao podia ficar em modo
+caminhada, parecia fora do mundo. Causa: em mundo grande o
+Jogar 3D extraia uma regiao detalhada fixa de 1536 celulas e a
+caminhada vivia presa nela, com o fundo amostrado do mundo
+inteiro desenhado alem da borda. Andando ate a borda, o chao
+detalhado acabava e o fundo virava o chao, fora do mundo.
+
+Correcao: a regiao detalhada acompanha o jogador. Ao entrar
+na margem de 30 por cento da regiao, a proxima regiao e
+extraida do arquivo e preparada em segundo plano, com
+antecipacao pela velocidade, e a troca acontece atomica entre
+quadros preservando olho global, rumo, modo, relogio, ceu,
+tempo atmosferico, astronomia e cidade. Caminhando, o chao
+vem sempre do terreno detalhado: a margem interna segura o
+player a 24 m da borda enquanto a regiao seguinte prepara e
+a borda verdadeira do mundo segura a 2 m. O fundo amostrado
+fica so alem do detalhe, no horizonte, com a mesma textura e
+sol da 0.17.7. Voando para longe, a regiao tambem segue e a
+colisao ao pousar usa o chao detalhado da regiao nova, com a
+amostra do mundo inteiro so como aproximacao enquanto a
+troca prepara. Cidade do Marduk em coordenadas do mundo
+converte pela origem nova, cidade generica fica onde estava.
+
+Smoke com 101 checagens passou, nova de streaming continuo:
+sem troca no meio da regiao, troca quantizada na margem,
+sem troca inutil na borda do mundo, limites de caminhada de
+24 m na borda interna e 2 m na borda do mundo e caminhada
+simulada ate a borda leste com recentragens sem o olho local
+passar da margem de chao detalhado. Quadro visual nao
+verificado nesta VM sem GPU: prova e Mateus andar ate a
+antiga borda no mesmo mundo e mandar foto, sem parte escura
+fora do mundo e sem cair do chao.

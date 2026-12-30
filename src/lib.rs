@@ -2998,6 +2998,82 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 ),
             )?;
         }
+        // Streaming continuo na caminhada: a regiao detalhada
+        // recentra antes da borda, o fundo amostrado fica so
+        // longe e o chao de caminhada nunca entra nele. Foto
+        // de Mateus em 2026-12-29: parte escura fora da regiao
+        // fixa nao podia ficar em modo caminhada.
+        {
+            let celula = 12000.0f32 / 8099.0;
+            let lado = 1536usize;
+            let lado_m = celula * (lado as f32 - 1.0);
+            let mut origem = [8950.0f32, 3505.0];
+            let centro_sem_troca = crate::render3d::centro_regiao_seguinte(
+                [10087.0, 4640.0],
+                origem,
+                lado,
+                celula,
+                8100,
+            );
+            let centro_troca = crate::render3d::centro_regiao_seguinte(
+                [10650.0, 4640.0],
+                origem,
+                lado,
+                celula,
+                8100,
+            );
+            let centro_borda_mundo = crate::render3d::centro_regiao_seguinte(
+                [11900.0, 4640.0],
+                [(7332 - 768) as f32 * celula, (3136 - 768) as f32 * celula],
+                lado,
+                celula,
+                8100,
+            );
+            let (minimo, maximo) =
+                crate::render3d::limites_caminhada(origem, lado_m, 12000.0);
+            let (minimo_borda, maximo_borda) = crate::render3d::limites_caminhada(
+                [0.0, 12000.0 - lado_m],
+                lado_m,
+                12000.0,
+            );
+            // Caminhada simulada para leste cruzando varias
+            // regioes: a troca dispara na margem e o olho local
+            // nunca passa da margem de chao detalhado.
+            let mut olho_x = 10087.0f32;
+            let mut trocas = 0usize;
+            let mut maior_local = 0.0f32;
+            while olho_x < 11960.0 {
+                olho_x += 10.0;
+                if let Some(centro) = crate::render3d::centro_regiao_seguinte(
+                    [olho_x, 4640.0],
+                    origem,
+                    lado,
+                    celula,
+                    8100,
+                ) {
+                    origem = [
+                        (centro.0 - lado as i64 / 2) as f32 * celula,
+                        (centro.1 - lado as i64 / 2) as f32 * celula,
+                    ];
+                    trocas += 1;
+                }
+                maior_local = maior_local.max(olho_x - origem[0]);
+            }
+            conferir(
+                centro_sem_troca.is_none()
+                    && centro_troca == Some((7168, 3136))
+                    && centro_borda_mundo.is_none()
+                    && minimo == [24.0, 24.0]
+                    && (maximo[0] - (lado_m - 24.0)).abs() < 0.01
+                    && minimo_borda[0] == 2.0
+                    && (maximo_borda[1] - (lado_m - 2.0)).abs() < 0.01
+                    && trocas >= 2
+                    && maior_local <= lado_m - crate::render3d::MARGEM_CHAO_DETALHADO_M,
+                format!(
+                    "streaming continuo na caminhada: centro sem troca no meio {centro_sem_troca:?}, troca na margem {centro_troca:?}, borda do mundo sem troca {centro_borda_mundo:?}, limites {minimo:?} a {maximo:?}, caminhada ate a borda leste com {trocas} recentragens e maior olho local {maior_local:.0} m de {lado_m:.0} m, fundo so longe"
+                ),
+            )?;
+        }
         // A chave chega do Marduk como texto hex de 16 digitos e
         // manifesto antigo pode trazer numero decimal: os dois
         // formatos leem o mesmo u64 acima do i64, sem float.

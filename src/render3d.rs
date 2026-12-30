@@ -171,6 +171,25 @@ pub struct Opcoes3d {
     /// divisao diagonal escura na borda da regiao, foto de
     /// Mateus em 2026-12-29.
     pub fundo_amostra: Option<Arc<crate::Mundo>>,
+    /// Mundo grande aberto por streaming, para a regiao
+    /// detalhada acompanhar o jogador no `jogar3d` sem
+    /// reiniciar o processo. Sem ele a janela anda so no
+    /// mundo carregado, como antes.
+    pub streaming: Option<Arc<crate::streaming::MundoStream>>,
+    /// Lado da regiao detalhada em celulas no streaming.
+    pub regiao_lado: usize,
+    /// Tempo simulado acumulado e estado vivo do relogio,
+    /// para recentrar a regiao sem resetar ceu, tempo
+    /// atmosferico nem astronomia.
+    pub tempo_simulado_s: f64,
+    /// Preparo rapido de recentragem: ceu, cidade, fundo e
+    /// texturas de agua atuais sao reaproveitados pela
+    /// janela, entao o trabalhador so refaz o que depende
+    /// da regiao nova.
+    pub preparo_regiao_rapido: bool,
+    pub cidade_pacote: Option<Arc<crate::marduk::PacoteCidade>>,
+    pub textura_agua_reuso: Option<ishtar::Textura>,
+    pub textura_normal_reuso: Option<ishtar::Textura>,
 }
 
 impl Default for Opcoes3d {
@@ -204,6 +223,13 @@ impl Default for Opcoes3d {
             assentamento_inicial: 0,
             minimapa_mundo: None,
             fundo_amostra: None,
+            streaming: None,
+            regiao_lado: 1536,
+            tempo_simulado_s: 0.0,
+            preparo_regiao_rapido: false,
+            cidade_pacote: None,
+            textura_agua_reuso: None,
+            textura_normal_reuso: None,
         }
     }
 }
@@ -415,6 +441,113 @@ pub fn grupo_na_janela(centro: [f32; 3], raio_m: f32, lado_m: f32) -> bool {
         && centro[2] <= lado_m + raio_m
 }
 
+/// Margem da regiao detalhada que dispara a recentragem,
+/// fracao do lado em celulas. Com 1536 celulas e celula de
+/// cerca de 1,48 m sao cerca de 650 m de folga: andando a
+/// 24 m/s correndo, o trabalhador tem dezenas de segundos
+/// para preparar a regiao nova antes da borda.
+pub const MARGEM_RECENTRAGEM_FRACAO: f32 = 0.30;
+/// Distancia minima da borda detalhada em caminhada. O
+/// fundo amostrado e so horizonte longe, nunca chao de
+/// caminhada: se a regiao nova ainda nao chegou, o player
+/// espera nesta margem em vez de pisar fora do mundo.
+pub const MARGEM_CHAO_DETALHADO_M: f32 = 24.0;
+
+/// Centro novo da regiao detalhada em celulas, quando o
+/// olho global entra na margem da regiao atual. O centro
+/// desejado e o olho previsto, preso para a regiao caber
+/// no mundo e quantizado em 64 celulas. Perto da borda do
+/// mundo o centro preso pode ser o atual: ai nao ha troca,
+/// a regiao ja encosta na borda de verdade.
+pub fn centro_regiao_seguinte(
+    olho_global_m: [f32; 2],
+    origem_m: [f32; 2],
+    lado_celulas: usize,
+    celula_m: f32,
+    grade_total: usize,
+) -> Option<(i64, i64)> {
+    if lado_celulas == 0 || celula_m <= 0.0 || grade_total <= lado_celulas {
+        return None;
+    }
+    let lado_m = celula_m * (lado_celulas as f32 - 1.0);
+    let margem_m = lado_m * MARGEM_RECENTRAGEM_FRACAO;
+    let local = [
+        olho_global_m[0] - origem_m[0],
+        olho_global_m[1] - origem_m[1],
+    ];
+    let dentro_margem = local[0] >= margem_m
+        && local[0] <= lado_m - margem_m
+        && local[1] >= margem_m
+        && local[1] <= lado_m - margem_m;
+    if dentro_margem {
+        return None;
+    }
+    let metade = lado_celulas as i64 / 2;
+    let maximo = grade_total as i64 - metade;
+    let quantizar = |v: i64| ((v + 32) / 64 * 64).clamp(metade, maximo);
+    let desejado = (
+        quantizar((olho_global_m[0] / celula_m).round() as i64),
+        quantizar((olho_global_m[1] / celula_m).round() as i64),
+    );
+    let atual = (
+        (origem_m[0] / celula_m).round() as i64 + metade,
+        (origem_m[1] / celula_m).round() as i64 + metade,
+    );
+    if desejado == atual {
+        return None;
+    }
+    let deslocamento_minimo = (lado_celulas / 5).max(64) as i64;
+    // Perto da borda do mundo o centro desejado encosta no
+    // limite e o deslocamento pode ser pequeno, mas e ele
+    // que leva a regiao ate a borda verdadeira. Sem esta
+    // excecao o player passava da regiao antes da troca.
+    let encosta_borda_mundo = desejado.0 == metade
+        || desejado.0 == maximo
+        || desejado.1 == metade
+        || desejado.1 == maximo;
+    if !encosta_borda_mundo
+        && (desejado.0 - atual.0).abs() < deslocamento_minimo
+        && (desejado.1 - atual.1).abs() < deslocamento_minimo
+    {
+        return None;
+    }
+    Some(desejado)
+}
+
+/// Limites locais da caminhada sobre o terreno detalhado.
+/// Na borda verdadeira do mundo vale o limite antigo de
+/// 2 m; nas outras bordas vale a margem de seguranca,
+/// para o player nao entrar no fundo amostrado enquanto
+/// a regiao nova nao troca.
+pub fn limites_caminhada(
+    origem_m: [f32; 2],
+    lado_m: f32,
+    mundo_total_m: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let margem = if mundo_total_m > lado_m + 1.0 {
+        MARGEM_CHAO_DETALHADO_M
+    } else {
+        2.0
+    };
+    let minimo = [
+        if origem_m[0] <= 1.0 { 2.0 } else { margem },
+        if origem_m[1] <= 1.0 { 2.0 } else { margem },
+    ];
+    let maximo = [
+        if origem_m[0] + lado_m >= mundo_total_m - 1.0 {
+            lado_m - 2.0
+        } else {
+            lado_m - margem
+        },
+        if origem_m[1] + lado_m >= mundo_total_m - 1.0 {
+            lado_m - 2.0
+        } else {
+            lado_m - margem
+        },
+    ];
+    (minimo, maximo)
+}
+
 /// Carrega o mundo, roda o scatter real dela dentro do `Servidor` e
 /// prepara cor, ceu e props. Aponta `ENKI_SKY` para o panorama da
 /// Ishtar: tem que ser chamado antes de `Renderer::new`, que e quem
@@ -460,6 +593,8 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     servidor.astronomia = op.astronomia;
     servidor.relogio_velocidade = op.relogio_velocidade;
     servidor.relogio_pausado = op.relogio_pausado;
+    servidor.tempo_simulado_s = op.tempo_simulado_s;
+    servidor.hora_slider = op.hora;
     if op.astronomia.is_some() {
         let estado = servidor.estado_astronomia()?.expect("estado").clone();
         for (i, sol) in estado.sois.iter().enumerate() {
@@ -577,8 +712,14 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     pedido_agua.sol_azim = azim;
     pedido_agua.astronomia = op.astronomia;
     pedido_agua.tempo = op.hora;
-    let textura_agua = ishtar::gerar(pedido_agua)?;
-    let textura_normal = ishtar::mapa_normal_agua(op.semente, 512, 512, op.hora)?;
+    let textura_agua = match &op.textura_agua_reuso {
+        Some(textura) => textura.clone(),
+        None => ishtar::gerar(pedido_agua)?,
+    };
+    let textura_normal = match &op.textura_normal_reuso {
+        Some(textura) => textura.clone(),
+        None => ishtar::mapa_normal_agua(op.semente, 512, 512, op.hora)?,
+    };
 
     // ceu: panorama equiretangular 2:1 da Ishtar em 1024x512, resolucao
     // cheia (sem meia resolucao), PNG temporario reaproveitado por
@@ -594,11 +735,20 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         op.genero_nuvem.nome(),
         ishtar::fnv1a64(format!("{:?}|{:?}", op.tempo_atm, op.astronomia).as_bytes())
     ));
-    let ceu_textura = servidor.textura_ceu(1024, 512)?;
-    if !ceu_png.is_file() {
-        ishtar::escrever_png(&ceu_textura, &ceu_png).map_err(|e| e.to_string())?;
+    // Recentragem mantem o panorama vivo da janela e o
+    // trabalhador do relogio gera o proximo: gerar outro
+    // 1024x512 aqui so atrasaria a troca de regiao.
+    let ceu_textura = if op.preparo_regiao_rapido {
+        servidor.textura_ceu(2, 1)?
+    } else {
+        servidor.textura_ceu(1024, 512)?
+    };
+    if !op.preparo_regiao_rapido {
+        if !ceu_png.is_file() {
+            ishtar::escrever_png(&ceu_textura, &ceu_png).map_err(|e| e.to_string())?;
+        }
+        std::env::set_var("ENKI_SKY", &ceu_png);
     }
-    std::env::set_var("ENKI_SKY", &ceu_png);
 
     // props: assentados no terreno dela, altura real da especie
     let tamanho = enki::terrain::tuning::tun().scatter_size;
@@ -626,10 +776,16 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     let mundo_total_m = servidor.mundo.mundo_total_m;
     let (cidade, cidade_deslocamento, cidade_assentamentos) = match &op.cidade {
         Some(caminho) => {
-            let pacote = crate::marduk::carregar_pacote(caminho)?;
-            println!("{}", pacote.resumo());
-            for linha in &pacote.conferencia {
-                println!("cidade Marduk: {linha}");
+            let pacote_arc = match &op.cidade_pacote {
+                Some(pacote) => Arc::clone(pacote),
+                None => Arc::new(crate::marduk::carregar_pacote(caminho)?),
+            };
+            let pacote = &*pacote_arc;
+            if op.cidade_pacote.is_none() {
+                println!("{}", pacote.resumo());
+                for linha in &pacote.conferencia {
+                    println!("cidade Marduk: {linha}");
+                }
             }
             // Spawn so para a generica: terra seca perto do
             // centro pelo find_spawn do Enki, porque o centro
@@ -652,8 +808,10 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
                 chao,
                 origem_m,
             );
-            for linha in linhas {
-                println!("{linha}");
+            if !op.preparo_regiao_rapido {
+                for linha in linhas {
+                    println!("{linha}");
+                }
             }
             // Lista em coordenada global: minimapa, bussola,
             // titulo e log falam do mundo inteiro. Camera e
@@ -675,11 +833,16 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
             } else {
                 (spawn_local_x, spawn_local_z)
             };
-            println!(
-                "cidade Marduk assentamentos ({}): camera inicial perto do primeiro, tecla T cicla assentamentos, teclas 1..9 vao direto",
-                assentamentos.len()
-            );
+            if !op.preparo_regiao_rapido {
+                println!(
+                    "cidade Marduk assentamentos ({}): camera inicial perto do primeiro, tecla T cicla assentamentos, teclas 1..9 vao direto",
+                    assentamentos.len()
+                );
+            }
             for (i, a) in assentamentos.iter().enumerate() {
+                if op.preparo_regiao_rapido {
+                    break;
+                }
                 let dx = a.centro_x - spawn_ref_x as f64;
                 let dz = a.centro_z - spawn_ref_z as f64;
                 println!(
@@ -696,7 +859,7 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
                     spawn_ref_z
                 );
             }
-            (Some(Arc::new(pacote)), deslocamento, assentamentos)
+            (Some(pacote_arc), deslocamento, assentamentos)
         }
         None => (None, [0.0; 3], Vec::new()),
     };
@@ -708,7 +871,10 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
     // contra textura Ishtar no detalhe era a divisao escura
     // diagonal da foto de Mateus em 2026-12-29.
     let minimapa_mundo = match (&op.minimapa_mundo, &op.fundo_amostra) {
-        (Some(mapa), Some(amostra)) if fundo_amostra_valida(mundo_total_m, mapa.world, servidor.mundo.mundo_m) => {
+        (Some(mapa), Some(amostra))
+            if !op.preparo_regiao_rapido
+                && fundo_amostra_valida(mundo_total_m, mapa.world, servidor.mundo.mundo_m) =>
+        {
             match fundo_cores_ishtar(amostra, op.semente, op.hora) {
                 Ok(cores) if cores.len() == mapa.color.len() => {
                     let mut w = crate::mundo_enki(amostra);
@@ -842,6 +1008,10 @@ pub struct AtualizacaoRelogio3d {
     pub largura_ceu: u32,
     pub geracao_ms: f64,
     pub terreno: Option<Arc<World>>,
+    /// Estado vivo para recentrar a regiao sem resetar o
+    /// relogio: tempo atmosferico acumulado e efemeride.
+    pub tempo_atm: Option<ishtar::TempoAtmosferico>,
+    pub astronomia: Option<ishtar::Astronomia>,
 }
 
 /// Mundo dela com a cor da textura de terreno dada, reamostrada
@@ -999,6 +1169,8 @@ fn trabalhador_relogio_3d(
                     largura_ceu: largura,
                     geracao_ms: inicio.elapsed().as_secs_f64() * 1000.0,
                     terreno,
+                    tempo_atm: servidor.tempo_atm,
+                    astronomia: servidor.astronomia,
                 };
                 if tx.send(atualizacao).is_err() {
                     break;
@@ -4326,6 +4498,15 @@ fn shot3d_preparado(op: &Opcoes3d, servidor: Servidor, prep: Preparado) -> Resul
 /// pulo, colisao com subida limitada e agua que freia e nada, contas
 /// iguais as do app dela. O desenho e o `Renderer` dela, com a cor e
 /// o ceu da Ishtar e os props do scatter dela ja dentro.
+/// Regiao detalhada nova pronta para troca atomica: servidor
+/// vivo para o relogio, preparo completo e centro pedido.
+struct RegiaoPreparada {
+    servidor: Servidor,
+    prep: Preparado,
+    centro_celulas: (i64, i64),
+    geracao_ms: f64,
+}
+
 struct Jogo {
     mundo: Arc<World>,
     /// Nivel da superficie da Ishtar na grade do mundo, para nadar.
@@ -4351,6 +4532,22 @@ struct Jogo {
     relogio_velocidade: f64,
     relogio_pausado: bool,
     hora_simulada: f32,
+    tempo_simulado_s: f64,
+    tempo_atm_atual: Option<ishtar::TempoAtmosferico>,
+    astronomia_atual: Option<ishtar::Astronomia>,
+    /// Streaming continuo da regiao detalhada: mundo aberto,
+    /// lado em celulas e preparo da regiao seguinte em
+    /// segundo plano. A troca e atomica no quadro, com o
+    /// olho global preservado e convertido para a origem
+    /// nova. Sem isso a caminhada chegava na borda fixa da
+    /// regiao e a parte escura virava fora do mundo.
+    streaming: Option<Arc<crate::streaming::MundoStream>>,
+    regiao_lado: usize,
+    regiao_pendente: Option<Receiver<Result<RegiaoPreparada, String>>>,
+    regiao_pedida_centro: Option<(i64, i64)>,
+    regiao_falha: Option<((i64, i64), Instant)>,
+    regiao_ultima_troca: Instant,
+    aviso_margem_regiao: bool,
     /// dt real acumulado entre envios ao trabalhador, em lote
     /// a cada 50 ms para nao encher o canal quadro a quadro.
     dt_real_acumulado_s: f64,
@@ -4430,8 +4627,48 @@ impl Jogo {
         (longe, passo_voo(longe, self.mundo.world, self.props.len()))
     }
 
-    /// Nivel da agua da Ishtar em coordenada de mundo, bilinear.
+    fn olho_global_m(&self) -> [f32; 2] {
+        [
+            self.cam.eye[0] + self.origem_m[0],
+            self.cam.eye[2] + self.origem_m[1],
+        ]
+    }
+
+    fn dentro_regiao_detalhada(&self, x: f32, z: f32) -> bool {
+        x >= 0.0 && x <= self.world_size && z >= 0.0 && z <= self.world_size
+    }
+
+    /// Chao de colisao em coordenada local da regiao. Dentro
+    /// dela e o terreno detalhado. Fora, so acontece ao
+    /// alternar para caminhada depois de voar para longe ou
+    /// enquanto a regiao nova prepara: usa a amostra do
+    /// mundo inteiro em coordenada global como aproximacao
+    /// temporaria, nunca a borda presa do detalhe.
+    fn chao_at(&self, x: f32, z: f32) -> f32 {
+        if self.dentro_regiao_detalhada(x, z)
+            || self.mundo_total_m <= self.world_size + 1.0
+        {
+            self.mundo.ground_at(x, z)
+        } else {
+            self.minimapa_mundo
+                .ground_at(x + self.origem_m[0], z + self.origem_m[1])
+        }
+    }
+
+    /// Nivel da agua da Ishtar em coordenada local, bilinear.
+    /// Fora da regiao detalhada nao inventa lago da borda:
+    /// mar aberto no nivel do mar e terra seca no chao.
     fn nivel_agua_at(&self, x: f32, z: f32) -> f32 {
+        if !self.dentro_regiao_detalhada(x, z)
+            && self.mundo_total_m > self.world_size + 1.0
+        {
+            let chao = self.chao_at(x, z);
+            return if chao < self.mundo.sea {
+                self.mundo.sea
+            } else {
+                chao
+            };
+        }
         let n = self.mundo.n;
         let cs = self.mundo.cell_size();
         let max = (n - 1) as f32;
@@ -4647,17 +4884,276 @@ impl Jogo {
         );
     }
 
+    /// Preparado minimo para recriar os passes GPU depois de
+    /// uma troca de regiao, com o estado vivo da janela.
+    fn preparado_passes(&self) -> Preparado {
+        Preparado {
+            mundo_ishtar: self.mundo.clone(),
+            mundo_original: self.mundo.clone(),
+            props: Vec::new(),
+            ceu_png: PathBuf::new(),
+            superficie_nivel: self.superficie_nivel.clone(),
+            superficie_profundidade: self.superficie_profundidade.clone(),
+            fluxo_vx: self.fluxo_vx.clone(),
+            fluxo_vy: self.fluxo_vy.clone(),
+            sombra_vis: self.sombra_vis.clone(),
+            sois: self.sois.clone(),
+            sombras_sois: self.sombras_sois.clone(),
+            ceu_textura: self.ceu_textura.clone(),
+            textura_agua: self.textura_agua.clone(),
+            textura_normal: self.textura_normal.clone(),
+            sol: self.sol,
+            quedas: self.quedas.clone(),
+            semente: self.semente,
+            cidade: self.cidade.clone(),
+            cidade_deslocamento: self.cidade_deslocamento,
+            cidade_assentamentos: self.assentamentos.clone(),
+            origem_m: self.origem_m,
+            mundo_total_m: self.mundo_total_m,
+            minimapa_mundo: self.minimapa_mundo.clone(),
+        }
+    }
+
+    /// Pede a regiao detalhada seguinte em segundo plano
+    /// quando o olho entra na margem da atual. O centro
+    /// desejado leva a velocidade em conta, com antecipacao
+    /// curta e teto de um quarto da regiao, para voo rapido
+    /// nao pedir regiao ja vencida.
+    fn talvez_pedir_regiao(&mut self, velocidade_xz: [f32; 2]) {
+        if self.regiao_pendente.is_some() {
+            return;
+        }
+        let Some(stream) = self.streaming.clone() else {
+            return;
+        };
+        let celula_m = stream.cab.celula_m();
+        let olho = self.olho_global_m();
+        let antecipacao_s = if self.walking { 2.0 } else { 3.0 };
+        let teto = self.world_size * 0.25;
+        let previsto = [
+            olho[0] + (velocidade_xz[0] * antecipacao_s).clamp(-teto, teto),
+            olho[1] + (velocidade_xz[1] * antecipacao_s).clamp(-teto, teto),
+        ];
+        let Some(centro) = centro_regiao_seguinte(
+            previsto,
+            self.origem_m,
+            self.regiao_lado,
+            celula_m,
+            stream.cab.n,
+        ) else {
+            return;
+        };
+        if let Some((falha_centro, quando)) = self.regiao_falha {
+            if falha_centro == centro && quando.elapsed() < Duration::from_secs(10) {
+                return;
+            }
+        }
+        let mut op = self.op_reinicio.clone();
+        op.hora = self.hora_simulada;
+        op.tempo_simulado_s = self.tempo_simulado_s;
+        op.tempo_atm = self.tempo_atm_atual.or(op.tempo_atm);
+        op.astronomia = self.astronomia_atual.or(op.astronomia);
+        op.relogio_velocidade = self.relogio_velocidade;
+        op.relogio_pausado = self.relogio_pausado;
+        op.walk = self.walking;
+        op.assentamento_inicial = self.assentamento_atual.unwrap_or(0);
+        op.preparo_regiao_rapido = true;
+        op.cidade_pacote = self.cidade.clone();
+        op.textura_agua_reuso = Some(self.textura_agua.clone());
+        op.textura_normal_reuso = Some(self.textura_normal.clone());
+        op.minimapa_mundo = Some(self.minimapa_mundo.clone());
+        let lado = self.regiao_lado;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let inicio = Instant::now();
+            let resultado = stream
+                .extrair_mundo(centro.0, centro.1, lado)
+                .and_then(|mundo| preparar_de_mundo(mundo, &op))
+                .map(|(servidor, prep)| RegiaoPreparada {
+                    servidor,
+                    prep,
+                    centro_celulas: centro,
+                    geracao_ms: inicio.elapsed().as_secs_f64() * 1000.0,
+                });
+            let _ = tx.send(resultado);
+        });
+        self.regiao_pendente = Some(rx);
+        self.regiao_pedida_centro = Some(centro);
+        eprintln!(
+            "[streaming] olho global ({:.0}, {:.0}) entrou na margem da regiao detalhada: preparando regiao centrada em celulas ({}, {}) em segundo plano",
+            olho[0], olho[1], centro.0, centro.1
+        );
+    }
+
+    /// Colhe a regiao preparada e troca atomicamente. Olho
+    /// global, rumo, modo, velocidade, relogio, ceu e agua
+    /// animada ficam; origem, terreno, scatter, superficie,
+    /// cidade convertida e fundo passam para a regiao nova.
+    fn colher_regiao(&mut self) {
+        let Some(rx) = self.regiao_pendente.as_ref() else {
+            return;
+        };
+        let resultado = match rx.try_recv() {
+            Ok(resultado) => resultado,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let centro = self.regiao_pedida_centro.take();
+                self.regiao_pendente = None;
+                if let Some(centro) = centro {
+                    self.regiao_falha = Some((centro, Instant::now()));
+                }
+                eprintln!("[streaming] trabalhador da regiao morreu sem entregar, tentando de novo em 10 s");
+                return;
+            }
+        };
+        self.regiao_pendente = None;
+        let centro_pedido = self.regiao_pedida_centro.take();
+        let preparada = match resultado {
+            Ok(preparada) => preparada,
+            Err(erro) => {
+                if let Some(centro) = centro_pedido {
+                    self.regiao_falha = Some((centro, Instant::now()));
+                }
+                eprintln!("[streaming] preparo da regiao seguinte falhou: {erro}");
+                return;
+            }
+        };
+        let olho_global = self.olho_global_m();
+        let nova_origem = preparada.prep.origem_m;
+        let novo_lado_m = preparada.prep.mundo_ishtar.world;
+        let local_novo = [
+            olho_global[0] - nova_origem[0],
+            olho_global[1] - nova_origem[1],
+        ];
+        if local_novo[0] < 0.0
+            || local_novo[0] > novo_lado_m
+            || local_novo[1] < 0.0
+            || local_novo[1] > novo_lado_m
+        {
+            eprintln!(
+                "[streaming] regiao preparada descartada: olho global ({:.0}, {:.0}) ja saiu dela durante o preparo, pedindo outra",
+                olho_global[0], olho_global[1]
+            );
+            return;
+        }
+
+        let RegiaoPreparada {
+            servidor,
+            prep,
+            centro_celulas,
+            geracao_ms,
+        } = preparada;
+        let cidade_generica = self
+            .cidade
+            .as_ref()
+            .map(|pacote| !pacote.coordenadas_mundo_enki())
+            .unwrap_or(false);
+        let deslocamento_anterior = self.cidade_deslocamento;
+        let assentamentos_anteriores = self.assentamentos.clone();
+
+        if let Some(tx) = self.relogio_tx.take() {
+            let _ = tx.send(ComandoRelogio3d::Encerrar);
+        }
+        self.relogio_rx = None;
+        self.terreno_pendente = None;
+
+        self.mundo = prep.mundo_ishtar.clone();
+        self.superficie_nivel = prep.superficie_nivel;
+        self.superficie_profundidade = prep.superficie_profundidade;
+        self.fluxo_vx = prep.fluxo_vx;
+        self.fluxo_vy = prep.fluxo_vy;
+        self.sombra_vis = prep.sombra_vis;
+        self.sois = prep.sois;
+        self.sombras_sois = prep.sombras_sois;
+        self.sol = prep.sol;
+        self.quedas = prep.quedas;
+        self.props = prep.props;
+        self.props_centro = None;
+        self.cidade = prep.cidade;
+        self.cidade_deslocamento = if cidade_generica {
+            deslocamento_anterior
+        } else {
+            prep.cidade_deslocamento
+        };
+        self.assentamentos = if cidade_generica {
+            assentamentos_anteriores
+        } else {
+            prep.cidade_assentamentos
+        };
+        self.origem_m = prep.origem_m;
+        self.mundo_total_m = prep.mundo_total_m;
+        self.world_size = prep.mundo_ishtar.world;
+        self.cam.eye[0] = local_novo[0];
+        self.cam.eye[2] = local_novo[1];
+        self.aviso_margem_regiao = false;
+        self.regiao_ultima_troca = Instant::now();
+
+        if self.walking {
+            let chao = self.chao_at(self.cam.eye[0], self.cam.eye[2]);
+            let nivel = self.nivel_agua_at(self.cam.eye[0], self.cam.eye[2]);
+            let alvo = if nivel > chao + 1.2 {
+                nivel + 0.35
+            } else {
+                chao + EYE_H
+            };
+            if self.grounded || self.cam.eye[1] < alvo {
+                self.cam.eye[1] = alvo;
+                self.vy = 0.0;
+                self.grounded = true;
+            }
+        }
+
+        let (tx, rx) = iniciar_relogio_3d(servidor);
+        self.relogio_tx = Some(tx);
+        self.relogio_rx = Some(rx);
+        self.relogio_morto.set(false);
+
+        if let Some(mut renderer) = self.gpu.take() {
+            let formato = self
+                .config
+                .as_ref()
+                .map(|cfg| cfg.format)
+                .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
+            renderer.set_world(self.mundo.clone(), self.mesh, self.current_view());
+            let prep_passes = self.preparado_passes();
+            self.agua_gpu = Some(AguaIshtar::novo(
+                &renderer,
+                formato,
+                &prep_passes,
+                self.mesh,
+                self.vento_dir,
+                self.vento_forca,
+                self.altura_onda,
+            ));
+            self.arvores_gpu = Some(ArvoresIshtar::novo(&renderer, formato, &prep_passes));
+            self.cidade_gpu = CidadeMarduk::novo(&renderer, formato, &prep_passes);
+            self.fundo_gpu = FundoMundo::novo(&renderer, formato, &prep_passes);
+            self.gpu = Some(renderer);
+            self.refresh_props();
+        }
+        eprintln!(
+            "[streaming] regiao detalhada trocou em {:.0} ms de preparo: centro celulas ({}, {}), origem global ({:.0}, {:.0}), olho global ({:.0}, {:.0}) local ({:.0}, {:.0}), fundo amostrado so alem da regiao",
+            geracao_ms,
+            centro_celulas.0,
+            centro_celulas.1,
+            self.origem_m[0],
+            self.origem_m[1],
+            olho_global[0],
+            olho_global[1],
+            self.cam.eye[0],
+            self.cam.eye[2]
+        );
+    }
+
     /// Um passo de caminhada, espelho do app dela: colisao com o chao,
     /// subida limitada, gravidade, pulo e agua.
     fn walk(&mut self, dt: f32, fwd: [f32; 2], right: [f32; 2], axes: [f32; 2], jump: bool, crouch: bool) {
-        let w = self.mundo.clone();
-        let lim = w.world - 2.0;
         let mut mv = [
             fwd[0] * axes[1] + right[0] * axes[0],
             fwd[1] * axes[1] + right[1] * axes[0],
         ];
         let (ex, ez) = (self.cam.eye[0], self.cam.eye[2]);
-        let depth_here = (self.nivel_agua_at(ex, ez) - w.ground_at(ex, ez)).max(0.0);
+        let depth_here = (self.nivel_agua_at(ex, ez) - self.chao_at(ex, ez)).max(0.0);
         let mut spd = self.walk_speed * self.speed_mult;
         if self.keys.contains(&KeyCode::ShiftLeft) {
             spd *= 3.0;
@@ -4682,9 +5178,37 @@ impl Jogo {
                     continue;
                 }
                 let (cx, cz) = (self.cam.eye[0], self.cam.eye[2]);
-                let (nx, nz) = if axis == 0 { (cx + d, cz) } else { (cx, cz + d) };
-                let (nx, nz) = (nx.clamp(2.0, lim), nz.clamp(2.0, lim));
-                let climb = w.ground_at(nx, nz) - w.ground_at(cx, cz);
+                let (mut nx, mut nz) = if axis == 0 { (cx + d, cz) } else { (cx, cz + d) };
+                // Chao de caminhada e a regiao detalhada. A
+                // recentragem dispara a cerca de 650 m da
+                // borda e prepara em segundo plano; se o
+                // player chegar antes, espera na margem em
+                // vez de pisar no fundo amostrado. Ja fora da
+                // regiao, vindo do voo, so o limite do mundo
+                // inteiro vale ate a troca chegar.
+                if self.dentro_regiao_detalhada(cx, cz) {
+                    let (minimo, maximo) =
+                        limites_caminhada(self.origem_m, self.world_size, self.mundo_total_m);
+                    let antes = (nx, nz);
+                    nx = nx.clamp(minimo[0], maximo[0]);
+                    nz = nz.clamp(minimo[1], maximo[1]);
+                    if (nx, nz) != antes && !self.aviso_margem_regiao {
+                        self.aviso_margem_regiao = true;
+                        eprintln!(
+                            "[streaming] margem da regiao detalhada: aguardando a regiao seguinte para nao pisar no fundo amostrado"
+                        );
+                    }
+                } else {
+                    nx = nx.clamp(
+                        2.0 - self.origem_m[0],
+                        self.mundo_total_m - 2.0 - self.origem_m[0],
+                    );
+                    nz = nz.clamp(
+                        2.0 - self.origem_m[1],
+                        self.mundo_total_m - 2.0 - self.origem_m[1],
+                    );
+                }
+                let climb = self.chao_at(nx, nz) - self.chao_at(cx, cz);
                 if climb <= 1.5 * d.abs() + 0.05 {
                     self.cam.eye[0] = nx;
                     self.cam.eye[2] = nz;
@@ -4692,7 +5216,7 @@ impl Jogo {
             }
         }
         let (x, z) = (self.cam.eye[0], self.cam.eye[2]);
-        let g = w.ground_at(x, z);
+        let g = self.chao_at(x, z);
         let wl = self.nivel_agua_at(x, z);
         let eye_h = if crouch { EYE_H * 0.45 } else { EYE_H };
         let target = if wl > g + 1.2 { wl + 0.35 } else { g + eye_h };
@@ -5051,6 +5575,7 @@ impl ApplicationHandler for Jogo {
                 let flat = (d[0] * d[0] + d[2] * d[2]).sqrt().max(1e-3);
                 let fwd = [d[0] / flat, d[2] / flat];
                 let right = [-fwd[1], fwd[0]];
+                let olho_antes = self.cam.eye;
                 if self.walking {
                     self.walk(dt, fwd, right, axes, jump, crouch);
                 } else {
@@ -5067,6 +5592,19 @@ impl ApplicationHandler for Jogo {
                         self.cam.eye[1] -= speed;
                     }
                 }
+                // Streaming continuo: pede a regiao seguinte
+                // na margem e colhe a pronta antes de desenhar.
+                // Fundo amostrado fica so alem do detalhe.
+                let velocidade_xz = if dt > 1e-5 {
+                    [
+                        (self.cam.eye[0] - olho_antes[0]) / dt,
+                        (self.cam.eye[2] - olho_antes[2]) / dt,
+                    ]
+                } else {
+                    [0.0, 0.0]
+                };
+                self.talvez_pedir_regiao(velocidade_xz);
+                self.colher_regiao();
                 if let (Some(s), Some(g), Some(cfg), Some(depth)) = (
                     self.surface.as_ref(),
                     self.gpu.as_mut(),
@@ -5099,6 +5637,7 @@ impl ApplicationHandler for Jogo {
                             dt_real * self.relogio_velocidade
                         };
                         if dt_simulado > 0.0 {
+                            self.tempo_simulado_s += dt_simulado;
                             self.hora_simulada = (self.hora_simulada as f64
                                 + dt_simulado / 3600.0)
                                 .rem_euclid(24.0) as f32;
@@ -5142,6 +5681,10 @@ impl ApplicationHandler for Jogo {
                     }
                     if let Some(atualizacao) = atualizacao {
                         self.hora_simulada = atualizacao.hora;
+                        self.tempo_simulado_s =
+                            self.tempo_simulado_s.max(atualizacao.tempo_simulado_s);
+                        self.tempo_atm_atual = atualizacao.tempo_atm;
+                        self.astronomia_atual = atualizacao.astronomia;
                         self.sol = atualizacao.sol;
                         self.sois = atualizacao.sois.clone();
                         if let Some(agua) = self.agua_gpu.as_mut() {
@@ -5343,6 +5886,16 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
         relogio_velocidade: op.relogio_velocidade,
         relogio_pausado: op.relogio_pausado,
         hora_simulada: op.hora,
+        tempo_simulado_s: op.tempo_simulado_s,
+        tempo_atm_atual: op.tempo_atm,
+        astronomia_atual: op.astronomia,
+        streaming: op.streaming.clone(),
+        regiao_lado: op.regiao_lado,
+        regiao_pendente: None,
+        regiao_pedida_centro: None,
+        regiao_falha: None,
+        regiao_ultima_troca: Instant::now(),
+        aviso_margem_regiao: false,
         dt_real_acumulado_s: 0.0,
         terreno_pendente: None,
         ultima_troca_terreno: Instant::now(),

@@ -576,6 +576,13 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                 assentamento_inicial: op.assentamento.saturating_sub(1),
                 minimapa_mundo: None,
                 fundo_amostra: None,
+                streaming: None,
+                regiao_lado: 1536,
+                tempo_simulado_s: 0.0,
+                preparo_regiao_rapido: false,
+                cidade_pacote: None,
+                textura_agua_reuso: None,
+                textura_normal_reuso: None,
             };
             if let Some(stream) = streaming_ativo(op)? {
                 // 3D sobre a regiao pedida, extraida por leitura
@@ -636,6 +643,13 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
                     lado, lado, centro_i, centro_j, stream.cab.n
                 );
                 progresso(0.15, "regiao extraida, scatter e Ishtar sobre a regiao", 0.0);
+                // A janela guarda o mundo aberto por streaming
+                // para recentrar a regiao detalhada no jogador
+                // em segundo plano. Sem isso andar ate a borda
+                // colocava o player sobre o fundo amostrado,
+                // a parte escura fora do mundo da foto.
+                op3d.regiao_lado = lado;
+                op3d.streaming = Some(std::sync::Arc::new(stream));
                 if comando == "shot3d" {
                     eet::render3d::shot3d_de_mundo(&op3d, mundo)?;
                 } else {

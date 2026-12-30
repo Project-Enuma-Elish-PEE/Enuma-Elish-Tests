@@ -1531,4 +1531,23 @@ rua, estrutura, praca, canal, muralha ou caminho e removida antes
 de desenhar. Pedra, arbusto, graminea e demais props ficam. Pacote
 antigo sem o CSV continua abrindo, sem zonas.
 
-Ideias reimplementadas do Space3d (Apache-2.0) e do Ravine (MIT), sem codigo deles: amostrador canonico unico, sag medido pela curvatura, detalhe derivado por hash do scatter, agua de queda em duas escalas e banco de prova com mediana e p99.
+## Amostrador canonico e sag medido 0.17.12
+
+Ideias reimplementadas do Space3d (Apache-2.0) e do Ravine
+(MIT), sem codigo deles: amostrador canonico unico sobre o
+`sample_at` da Haruna, sag do fundo medido pela curvatura
+local em vez de meio metro fixo, detalhe derivado por hash do
+scatter sem campo novo no `.bin`, agua de queda em duas
+escalas e banco de prova de quadros com mediana e p99 para
+camera fixa. Ceu HD segue sem degradacao silenciosa.
+
+## Repasse de qualidade 0.17.13
+
+Auditoria do que e nosso, Enki intocado para a Haruna: uso da
+CLI listando `tempo` e `preview-server` que faltavam, clone
+de `Pedido` que ja e `Copy` removido, `drop` em tipo sem
+`Drop` trocado por fim de emprestimo explicito e lifetime
+redundante do minimapa removido. Tentativa de trocar a
+serializacao de bytes de buffer por reserva manual foi medida
+e revertida: o `collect` atual foi mais rapido no microteste
+de um milhao de f32 nesta VM, mediana 0,11 ms contra 0,70 ms.

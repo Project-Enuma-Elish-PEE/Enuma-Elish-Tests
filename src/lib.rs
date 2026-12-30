@@ -1408,7 +1408,7 @@ impl Servidor {
         match camada {
             Camada::Tipo => ishtar::gerar_campos(&campos, false, elev, azim),
             Camada::Iluminacao => {
-                drop(campos);
+                let _ = campos;
                 self.terreno_iluminado(lado)
             }
             Camada::Agua => {
@@ -1435,7 +1435,7 @@ impl Servidor {
                 Ok(aplicar_overlay(base, overlay.as_ref().unwrap()))
             }
             Camada::Composto => {
-                drop(campos);
+                let _ = campos;
                 let base = self.terreno_iluminado(lado)?;
                 let cp = self.campos_preview(lado);
                 let misturar2 = |mut base: Textura, agua: &Textura| -> Textura {
@@ -1462,7 +1462,7 @@ impl Servidor {
             }
             Camada::Sombra => {
                 let base = ishtar::gerar_campos(&campos, false, elev, azim)?;
-                drop(campos);
+                let _ = campos;
                 self.textura_sombra(lado, base)
             }
             Camada::Fluxo => Ok(Self::textura_fluxo(

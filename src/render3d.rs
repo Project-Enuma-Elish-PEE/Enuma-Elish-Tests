@@ -5410,17 +5410,17 @@ impl ApplicationHandler for Jogo {
             sois: self.sois.clone(),
             sombras_sois: self.sombras_sois.clone(),
             ceu_textura: ishtar::Textura {
-                pedido: self.ceu_textura.pedido.clone(),
+                pedido: self.ceu_textura.pedido,
                 rgba: self.ceu_textura.rgba.clone(),
                 tempo_geracao: std::time::Duration::ZERO,
             },
             textura_agua: ishtar::Textura {
-                pedido: self.textura_agua.pedido.clone(),
+                pedido: self.textura_agua.pedido,
                 rgba: self.textura_agua.rgba.clone(),
                 tempo_geracao: std::time::Duration::ZERO,
             },
             textura_normal: ishtar::Textura {
-                pedido: self.textura_normal.pedido.clone(),
+                pedido: self.textura_normal.pedido,
                 rgba: self.textura_normal.rgba.clone(),
                 tempo_geracao: std::time::Duration::ZERO,
             },

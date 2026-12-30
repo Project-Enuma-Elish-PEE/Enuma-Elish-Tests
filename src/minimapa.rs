@@ -100,10 +100,10 @@ pub fn distancia_m(olho_global: [f32; 3], a: &Assentamento) -> f64 {
 }
 
 /// Assentamentos ordenados por distancia ao jogador.
-pub fn proximos<'a>(
+pub fn proximos(
     olho_global: [f32; 3],
-    assentamentos_globais: &'a [Assentamento],
-) -> Vec<(usize, &'a Assentamento, f64)> {
+    assentamentos_globais: &[Assentamento],
+) -> Vec<(usize, &Assentamento, f64)> {
     let mut v: Vec<(usize, &Assentamento, f64)> = assentamentos_globais
         .iter()
         .enumerate()

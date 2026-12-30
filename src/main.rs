@@ -1,7 +1,8 @@
 //! Enuma Elish Tests (EET), linha de comando.
 //!
-//! Comandos do EET: `fixture`, `render`, `smoke`, `serve`, `cliente`,
-//! `shot3d` e `jogar3d`. A interface Java chama `render` e mostra as
+//! Comandos do EET: `fixture`, `fixture-stream`, `render`,
+//! `animacao`, `tempo`, `preview-server`, `stream`, `smoke`,
+//! `serve`, `cliente`, `shot3d` e `jogar3d`. A interface Java chama `render` e mostra as
 //! camadas, e o botao Jogar 3D chama `jogar3d`; o `serve` sobe o
 //! servidor em loopback e o `cliente` pede camada a ele.
 //!
@@ -663,7 +664,7 @@ fn executar(comando: &str, op: &Opcoes) -> Result<(), String> {
             Ok(())
         }
         outro => Err(format!(
-            "comando desconhecido {outro}. Use fixture, fixture-stream, render, animacao, stream, smoke, serve, cliente, shot3d ou jogar3d."
+            "comando desconhecido {outro}. Use fixture, fixture-stream, render, animacao, tempo, preview-server, stream, smoke, serve, cliente, shot3d ou jogar3d."
         )),
     }
 }
@@ -722,7 +723,7 @@ fn limitar_nucleos(args: &[String]) -> Result<Option<ExitCode>, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(comando) = args.first() else {
-        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-dt dias] [--astro-dfase rad] [--walk] [--speed N] [--mesh N] [--cidade|--marduk pasta|cidade.obj|cidade.bin|manifesto.json] [--assentamento N] [--centro-x-m M] [--centro-z-m M] [--nucleos 1/8|1/4|1/2|todos|N]");
+        eprintln!("uso: eet <fixture|fixture-stream|render|animacao|tempo|preview-server|stream|smoke|serve|cliente|shot3d|jogar3d> [--bin mundo.bin] [--seed N] [--hora H] [--grade N] [--out caminho] [--centro-i N] [--centro-j N] [--lado N] [--chunk N] [--cache-mb N] [--fila N] [--stream] [--genero nome] [--tempo-atm preset] [--astronomia preset] [--astro-dt dias] [--astro-dfase rad] [--walk] [--speed N] [--mesh N] [--cidade|--marduk pasta|cidade.obj|cidade.bin|manifesto.json] [--assentamento N] [--centro-x-m M] [--centro-z-m M] [--nucleos 1/8|1/4|1/2|todos|N]");
         eprintln!("     eet <run|shot|gen|map|params|species|plant> [opcoes do Enki, ex.: --world-file mundo.bin --walk]");
         return ExitCode::FAILURE;
     };

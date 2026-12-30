@@ -240,16 +240,16 @@ public final class Eet extends JFrame {
     // numero absoluto tambem valem.
     private final JComboBox<String> nucleos = new JComboBox<>(
         new String[] {"1/8", "1/4", "1/2", "3/4", "todos", "1", "2", "4"});
-    private final JCheckBox aoVivo = new JCheckBox("Atualizar ao vivo ao mudar seed e hora", true);
+    private final JCheckBox aoVivo = new JCheckBox("Atualizar ao vivo", true);
     private final JSpinner mesh = spin(1024, 64, 8192, 64, "0");
     private final JSpinner view = spin(0.0, 0.0, 400_000.0, 500.0, "0");
     private final JSpinner speed = spin(8.0, 0.5, 400.0, 0.5, "0.0");
     private final JSpinner width = spin(1600, 640, 7680, 80, "0");
     private final JSpinner height = spin(900, 360, 4320, 60, "0");
     private final JCheckBox walk = new JCheckBox("Começar andando no chão (F alterna voar/andar)", false);
-    private final JCheckBox animacaoAgua = new JCheckBox("Água se movendo (vazão visível)", true);
+    private final JCheckBox animacaoAgua = new JCheckBox("Água se movendo", true);
     private final JSpinner velocidadeTempo = spin(1.0, 0.1, 8.0, 0.1, "0.0");
-    private final JCheckBox goticulas = new JCheckBox("Gotículas nas quedas dágua", true);
+    private final JCheckBox goticulas = new JCheckBox("Gotículas nas quedas", true);
     private final JSpinner ventoDir = spin(35.0, 0.0, 360.0, 5.0, "0");
     private final JSpinner ventoForca = spin(6.0, 0.0, 30.0, 0.5, "0.0");
     private final JSpinner alturaOnda = spin(0.35, 0.0, 3.0, 0.05, "0.00");
@@ -476,7 +476,7 @@ public final class Eet extends JFrame {
         lower.setDividerLocation(430);
         JSplitPane main = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, settingsScroll(), lower);
         main.setResizeWeight(0.30);
-        main.setDividerLocation(430);
+        main.setDividerLocation(470);
 
         setLayout(new BorderLayout());
         add(toolbar(), BorderLayout.NORTH);
@@ -760,9 +760,9 @@ public final class Eet extends JFrame {
         y = section(p, "Tempo atmosférico (nuvens candidatas)", y);
         y = row(p, "Preset de tempo", presetTempo, y);
         y = row(p, "Temperatura do ar (°C)", tempAr, y);
-        y = row(p, "Umidade baixa / média / alta", urBaixa, y);
-        y = row(p, "", urMedia, y);
-        y = row(p, "", urAlta, y);
+        y = row(p, "Umidade baixa", urBaixa, y);
+        y = row(p, "Umidade média", urMedia, y);
+        y = row(p, "Umidade alta", urAlta, y);
         y = row(p, "CAPE (J/kg)", cape, y);
         y = row(p, "Avançar tempo simulado (s)", dtSim, y);
         y = section(p, "Astronomia (céu da Ishtar)", y);
@@ -831,9 +831,11 @@ public final class Eet extends JFrame {
         c.gridy = y;
         c.weighty = 1;
         p.add(Box.createVerticalGlue(), c);
+        p.setPreferredSize(new Dimension(430, p.getPreferredSize().height));
         JScrollPane sc = new JScrollPane(p);
         sc.setBorder(BorderFactory.createTitledBorder("Configurações"));
         sc.getVerticalScrollBar().setUnitIncrement(18);
+        sc.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         return sc;
     }
 
@@ -849,6 +851,8 @@ public final class Eet extends JFrame {
 
     private JPanel sizeRow() {
         JPanel p = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        width.setPreferredSize(new Dimension(105, 26));
+        height.setPreferredSize(new Dimension(105, 26));
         p.add(width);
         p.add(new JLabel("x"));
         p.add(height);
@@ -2064,6 +2068,7 @@ public final class Eet extends JFrame {
     private static JSpinner spin(Number valor, Comparable<?> min, Comparable<?> max, Number passo, String formato) {
         JSpinner sp = new JSpinner(new SpinnerNumberModel(valor, min, max, passo));
         sp.setEditor(new JSpinner.NumberEditor(sp, formato));
+        sp.setPreferredSize(new Dimension(120, 26));
         // valor digitado não confirmado é commitado ao sair do campo
         ((JSpinner.DefaultEditor) sp.getEditor()).getTextField()
             .setFocusLostBehavior(JFormattedTextField.COMMIT_OR_REVERT);
@@ -2394,6 +2399,22 @@ public final class Eet extends JFrame {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length >= 2 && args[0].equals("--interface-png")) {
+            int w = args.length >= 4 ? Integer.parseInt(args[2]) : 1280;
+            int h = args.length >= 4 ? Integer.parseInt(args[3]) : 840;
+            try { UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName()); } catch (Exception ignored) {}
+            SwingUtilities.invokeAndWait(() -> {
+                Eet f = new Eet(Path.of("../target/release/eet"), null, null, null);
+                f.setSize(w, h); f.setVisible(true); f.validate(); f.getContentPane().doLayout();
+                try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+                Graphics2D g = img.createGraphics(); f.getContentPane().paintAll(g); g.dispose();
+                try { ImageIO.write(img, "png", Path.of(args[1]).toFile()); }
+                catch (IOException e) { throw new RuntimeException(e); }
+                f.dispose();
+            });
+            System.exit(0);
+        }
         for (String arg : args) {
             if (arg.equals("--teste-progresso")) {
                 System.exit(testeProgresso());

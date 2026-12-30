@@ -1498,3 +1498,21 @@ checagem do fundo conferindo a marca de mar vertice a
 vertice. Quadro visual nao verificado nesta VM sem GPU:
 prova e foto de Mateus olhando para fora do mundo, sem
 plano azul listrado.
+
+## Vazio fora do mundo sem agua nem chao 0.17.10
+
+Mateus em 2026-12-30: ainda havia agua fora do mundo, agora
+com chao debaixo. Causa: o plano largo de mar do fundo
+cobria o vazio fora da mascara e a mascara preenchida da
+regiao detalhada desenhava terreno debaixo dele.
+
+Correcao: plano largo removido, mascara real intacta no
+mundo entregue ao render e altura fora da mascara descendo
+so para a saia de chunk ficar abaixo do horizonte. Fora da
+forma do mundo e vazio e ceu, sem agua e sem chao. Mar so
+dentro da mascara, abaixo do nivel dela.
+
+Smoke com 102 checagens, fundo com vertices so da amostra
+e zero triangulo com canto fora da mascara. Quadro visual
+nao verificado nesta VM sem GPU: prova e foto de Mateus
+olhando para fora do mundo, horizonte limpo.

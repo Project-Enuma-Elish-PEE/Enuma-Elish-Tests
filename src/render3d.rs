@@ -690,24 +690,16 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         }
     }
 
-    // Regiao extraida: fora da mascara o Renderer dela nao
-    // desenha o quad, mas desenha a saia de todo chunk. Sem
-    // chao embaixo isso vira grade branca fora da ilha, foto
-    // de Mateus em 2026-12-29. Na janela local o fora da
-    // mascara desce bem abaixo do plano de horizonte e ganha
-    // a cor da nevoa do ceu, mask cheia so no mundo entregue
-    // ao render: scatter, agua da Ishtar e cidade ja foram
-    // decididos sobre a mascara real, guardada acima. Fundo
-    // de mar plano a quatro metros do nivel virava plano
-    // azul com listras da textura esticada fora do mundo,
-    // foto seguinte de Mateus em 2026-12-29.
-    if servidor.mundo.mundo_total_m > servidor.mundo.mundo_m + 1.0 {
-        for k in 0..mundo_ishtar.mask.len() {
-            if mundo_ishtar.mask[k] == 0 {
-                mundo_ishtar.height[k] = mundo_ishtar.height[k].min(mundo_ishtar.sea - 40.0);
-                mundo_ishtar.color[k] = [148, 166, 189];
-                mundo_ishtar.mask[k] = 1;
-            }
+    // Fora da mascara e vazio: mascara real intacta no mundo
+    // entregue ao render, para o Renderer dela nao desenhar
+    // quad de terreno fora da forma do mundo. Preencher a
+    // mascara criava chao debaixo da agua fora do mundo,
+    // foto de Mateus em 2026-12-30. So a altura fora desce,
+    // para a saia de chunk da borda ficar abaixo do horizonte
+    // em vez de virar parede solta no vazio.
+    for k in 0..mundo_ishtar.mask.len() {
+        if mundo_ishtar.mask[k] == 0 {
+            mundo_ishtar.height[k] = mundo_ishtar.height[k].min(mundo_ishtar.sea - 40.0);
         }
     }
 
@@ -2143,9 +2135,8 @@ impl ArvoresIshtar {
 /// coordenada local da regiao, normal por gradiente e cor
 /// sRGB crua igual a do terreno dela, convertida no shader.
 /// Triangulo de terra so nasce com os quatro cantos dentro
-/// da mascara. Fora dela nao ha plano quadrado branco: um
-/// plano de mar largo, centrado no mundo e tres metros e
-/// meio abaixo do nivel dela, fecha o horizonte. Vertice
+/// da mascara. Fora dela nao ha plano nenhum: vazio e ceu
+/// no horizonte, sem agua nem chao fora do mundo. Vertice
 /// tem posicao, normal, cor e marca de mar, dez floats: mar
 /// e horizonte liso na cor do ceu, sem ruido procedural nem
 /// textura esticada em listras fora do mundo.
@@ -2188,7 +2179,7 @@ pub fn agua_quad_dentro_mascara(mascara: &[u8], n: usize, cantos: [(usize, usize
 pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
     let n = w.n;
     let cs = w.world / (n - 1).max(1) as f32;
-    let mut verts: Vec<f32> = Vec::with_capacity((n * n + 4) * 10);
+    let mut verts: Vec<f32> = Vec::with_capacity(n * n * 10);
     for j in 0..n {
         for i in 0..n {
             let k = j * n + i;
@@ -2241,27 +2232,11 @@ pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
             }
         }
     }
-    // Plano de mar largo sob a ilha, sem borda quadrada do
-    // mundo: centro global convertido pela origem, metade de
-    // dois lados do mundo para cada lado.
-    let centro_x = fundo_vertice_local(w.world * 0.5, origem_m[0]);
-    let centro_z = fundo_vertice_local(w.world * 0.5, origem_m[1]);
-    let metade = w.world * 2.0;
-    let base = (verts.len() / 10) as u32;
-    for (x, z) in [
-        (centro_x - metade, centro_z - metade),
-        (centro_x + metade, centro_z - metade),
-        (centro_x - metade, centro_z + metade),
-        (centro_x + metade, centro_z + metade),
-    ] {
-        verts.extend_from_slice(&[
-            x, w.sea - 3.5, z,
-            0.0, 1.0, 0.0,
-            36.0 / 255.0, 115.0 / 255.0, 199.0 / 255.0,
-            1.0,
-        ]);
-    }
-    idx.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
+    // Sem plano de mar largo: fora da mascara e vazio e o
+    // horizonte fecha no ceu. O plano cobria o vazio com
+    // agua e o chao preenchido aparecia debaixo dela, foto
+    // de Mateus em 2026-12-30. Mar so dentro da mascara,
+    // onde a altura fica abaixo do nivel dela.
     (verts, idx)
 }
 

@@ -2941,35 +2941,40 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
         )?;
         // Encaixe exato do fundo: pontos conhecidos da
         // amostra global convertidos pela origem da regiao,
-        // terra so dentro da mascara e plano de mar largo sem
-        // quadrado branco fora da ilha.
+        // triangulo so com os quatro cantos dentro da
+        // mascara e nenhum vertice alem da amostra: sem
+        // plano de mar largo cobrindo o vazio fora do mundo
+        // com agua e chao debaixo, foto de Mateus em
+        // 2026-12-30.
         {
             let amostra_fundo = crate::mundo_enki(&crate::fixture(7, 65));
             let (verts_fundo, idx_fundo) =
                 crate::render3d::fundo_malha(&amostra_fundo, [8950.0, 3505.0]);
             let nv = verts_fundo.len() / 10;
-            let mar = &verts_fundo[(nv - 4) * 10..(nv - 4) * 10 + 10];
+            let triangulos_fora = idx_fundo.chunks_exact(3).filter(|t| {
+                t.iter().any(|&ix| amostra_fundo.mask[ix as usize] == 0)
+            }).count();
             conferir(
-                (verts_fundo[0] + 8950.0).abs() < 0.01
+                nv == 65 * 65
+                    && (verts_fundo[0] + 8950.0).abs() < 0.01
                     && (verts_fundo[2] + 3505.0).abs() < 0.01
                     && (verts_fundo[64 * 10] - (12000.0 - 8950.0)).abs() < 0.01
                     && (verts_fundo[(64 * 65 * 10) + 2] - (12000.0 - 3505.0)).abs() < 0.01
-                    && (mar[0] - (6000.0 - 24000.0 - 8950.0)).abs() < 0.01
-                    && (mar[1] - (amostra_fundo.sea - 3.5)).abs() < 0.01
-                    && mar[9] == 1.0
-                    && verts_fundo.chunks_exact(10).skip(nv - 4).all(|v| v[9] == 1.0)
-                    && verts_fundo.chunks_exact(10).take(65 * 65).enumerate().all(|(k, v)| {
+                    && verts_fundo.chunks_exact(10).enumerate().all(|(k, v)| {
                         let esperado = if amostra_fundo.mask[k] == 0
                             || amostra_fundo.height[k] < amostra_fundo.sea
                         { 1.0 } else { 0.0 };
                         v[9] == esperado
+                            && v[0] >= -8950.01 && v[0] <= 3050.01
+                            && v[2] >= -3505.01 && v[2] <= 8495.01
                     })
+                    && triangulos_fora == 0
                     && idx_fundo.len() % 3 == 0
                     && idx_fundo.iter().all(|&ix| (ix as usize) < nv),
                 format!(
-                    "fundo encaixado: canto global vira local ({:.0}, {:.0}), borda leste {:.0}, borda sul {:.0}, mar largo comeca em {:.0} na cota {:.1}, {} vertices {} triangulos sem indice fora",
+                    "fundo encaixado sem vazio coberto: canto global vira local ({:.0}, {:.0}), borda leste {:.0}, borda sul {:.0}, {} vertices so da amostra, {} triangulos, {} com canto fora da mascara, nenhum plano de mar largo",
                     verts_fundo[0], verts_fundo[2], verts_fundo[64 * 10],
-                    verts_fundo[(64 * 65 * 10) + 2], mar[0], mar[1], nv, idx_fundo.len() / 3
+                    verts_fundo[(64 * 65 * 10) + 2], nv, idx_fundo.len() / 3, triangulos_fora
                 ),
             )?;
         }
@@ -2988,7 +2993,7 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 3,
                 [(1, 0), (2, 0), (1, 1), (2, 1)],
             ) && !crate::render3d::agua_quad_dentro_mascara(&[1, 1], 3, [(0, 0), (1, 0), (0, 1), (1, 1)]),
-            "agua detalhada so dentro da mascara real: quad dentro passa, quad com canto fora do mundo e mascara curta rejeitados, horizonte fora sem textura esticada".to_string(),
+            "agua detalhada so dentro da mascara real: quad dentro passa, quad com canto fora do mundo e mascara curta rejeitados, horizonte fora e vazio sem agua nem chao".to_string(),
         )?;
         // Cor do fundo igual a do detalhe: mesma textura
         // Ishtar, nao cor crua do Enki. Era a divisao diagonal

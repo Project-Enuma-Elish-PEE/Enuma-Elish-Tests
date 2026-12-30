@@ -1530,3 +1530,5 @@ O pacote tambem le `limpeza-arvores.csv` ao lado do OBJ. No preparo
 rua, estrutura, praca, canal, muralha ou caminho e removida antes
 de desenhar. Pedra, arbusto, graminea e demais props ficam. Pacote
 antigo sem o CSV continua abrindo, sem zonas.
+
+Ideias reimplementadas do Space3d (Apache-2.0) e do Ravine (MIT), sem codigo deles: amostrador canonico unico, sag medido pela curvatura, detalhe derivado por hash do scatter, agua de queda em duas escalas e banco de prova com mediana e p99.

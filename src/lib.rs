@@ -3030,6 +3030,24 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 ),
             )?;
         }
+        // Amostrador canonico, sag medido, detalhe por hash
+        // e banco de prova: ideias do Space3d e do Ravine
+        // reimplementadas no nosso stack, sem codigo deles.
+        {
+            let w = crate::mundo_enki(&crate::fixture(7, 65));
+            let (h, dentro, normal) = crate::render3d::amostra_canonica(&w, 6000.0, 6000.0);
+            let (mediana, p99) = crate::render3d::banco_prova_quadros(&[10.0, 12.0, 11.0, 40.0]);
+            conferir(
+                h.is_finite() && dentro
+                    && (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2] - 1.0).abs() < 1e-4
+                    && crate::render3d::sag_medido(10.0, [10.0; 4]) == 0.02
+                    && crate::render3d::sag_medido(10.0, [0.0; 4]) == 0.60
+                    && crate::render3d::detalhe_hash(7, 42, 1) == crate::render3d::detalhe_hash(7, 42, 1)
+                    && crate::render3d::detalhe_hash(7, 42, 1) != crate::render3d::detalhe_hash(7, 42, 2)
+                    && mediana == 12.0 && p99 == 40.0,
+                format!("amostrador canonico altura {h:.1} normal unitaria, sag plano 0,02 e quebrado 0,60, detalhe hash deterministico, banco prova mediana {mediana:.0} ms p99 {p99:.0} ms"),
+            )?;
+        }
         // Streaming continuo na caminhada: a regiao detalhada
         // recentra antes da borda, o fundo amostrado fica so
         // longe e o chao de caminhada nunca entra nele. Foto

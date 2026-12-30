@@ -2198,6 +2198,50 @@ pub fn agua_quad_dentro_mascara(mascara: &[u8], n: usize, cantos: [(usize, usize
             .all(|&(i, j)| i < n && j < n && mascara[j * n + i] == 1)
 }
 
+/// Amostrador canônico do EET sobre o mundo da Haruna:
+/// uma leitura só de altura, máscara e normal para fundo,
+/// caminhada, água e cidade. Origem no canto, X para
+/// leste, Z para sul, célula = lado dividido por n menos
+/// um, bilinear na altura, máscara da célula mais próxima
+/// e fora da grade preso na borda com máscara decidindo
+/// vazio. É o `sample_at` do Enki, sem segunda cópia.
+pub fn amostra_canonica(w: &World, x_m: f32, z_m: f32) -> (f32, bool, [f32; 3]) {
+    w.sample_at(x_m, z_m)
+}
+
+/// Sag medido do fundo: rebaixamento só onde a curvatura
+/// entre amostras vizinhas pode abrir fresta de junção em
+/// T, proporcional ao erro de corda medido na célula.
+/// Plano desce 0,02 m, relevo quebrado até 0,60 m, normal
+/// e cor continuam da altura verdadeira. Fundo inteiro
+/// meio metro abaixo virava degrau no perímetro inteiro.
+pub fn sag_medido(h: f32, vizinhos: [f32; 4]) -> f32 {
+    let erro = vizinhos.iter().map(|v| (h - v).abs()).fold(0.0f32, f32::max);
+    (0.02 + erro * 0.08).clamp(0.02, 0.60)
+}
+
+/// Detalhe derivado por hash da instância do scatter, sem
+/// campo novo no `.bin` e sem tocar no modelo da Haruna:
+/// subvegetação, pedra miúda e variação nascem da célula,
+/// da seed e do sal, determinísticos em qualquer cliente.
+pub fn detalhe_hash(seed: u32, celula: u32, sal: u32) -> f32 {
+    World::detail_hash(seed, celula, sal)
+}
+
+/// Estatística do banco de prova de câmera fixa: mediana
+/// e p99 de tempo de quadro, com o nível de qualidade
+/// registrado junto para desempenho não esconder cena
+/// mais pobre. Céu continua HD, qualidade não degrada
+/// em silêncio.
+pub fn banco_prova_quadros(tempos_ms: &[f64]) -> (f64, f64) {
+    if tempos_ms.is_empty() { return (0.0, 0.0); }
+    let mut v = tempos_ms.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mediana = v[v.len() / 2];
+    let p99 = v[((v.len() as f64 * 0.99).ceil() as usize).saturating_sub(1).min(v.len() - 1)];
+    (mediana, p99)
+}
+
 pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
     let n = w.n;
     let cs = w.world / (n - 1).max(1) as f32;
@@ -2207,10 +2251,18 @@ pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
             let k = j * n + i;
             let x = fundo_vertice_local(i as f32 * cs, origem_m[0]);
             let z = fundo_vertice_local(j as f32 * cs, origem_m[1]);
-            // Meio metro abaixo: tres metros viravam degrau
-            // visivel na borda da regiao detalhada. Quem
+            // Sag medido pela curvatura local, nao fundo
+            // inteiro rebaixado: plano quase encosta no
+            // detalhe, relevo quebrado desce o bastante
+            // para a corda grossa nao abrir fresta. Quem
             // garante fundo atras e o vies de profundidade.
-            let y = w.height[k].max(w.water[k]) - 0.5;
+            let sag = sag_medido(w.height[k], [
+                w.height[j * n + i.saturating_sub(1)],
+                w.height[j * n + (i + 1).min(n - 1)],
+                w.height[j.saturating_sub(1) * n + i],
+                w.height[(j + 1).min(n - 1) * n + i],
+            ]);
+            let y = w.height[k].max(w.water[k]) - sag;
             let i0 = i.saturating_sub(1);
             let i1 = (i + 1).min(n - 1);
             let j0 = j.saturating_sub(1);

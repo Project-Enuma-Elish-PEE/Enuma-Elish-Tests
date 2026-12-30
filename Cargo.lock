@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "eet"
-version = "0.17.10"
+version = "0.17.12"
 dependencies = [
  "enki",
  "ishtar",

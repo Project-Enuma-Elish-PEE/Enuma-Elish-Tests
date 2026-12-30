@@ -10,6 +10,9 @@
 #                                 cidade.bin e manifesto.json)
 #   ./run.sh --cache pasta        abre listando os .bin dessa pasta
 #   ./run.sh smoke                compila e roda o smoke headless
+#   ./run.sh cpu --bin mundo.bin  joga CPU-only no terminal, sem GPU
+#   ./run.sh cpu-shot --bin mundo.bin --out cpu.png
+#                                 foto CPU-only, perfil automatico
 #
 # Detecta Rust, Java 17 ou maior e gfortran com OpenMP. Se faltar
 # gfortran, baixa uma toolchain portatil para a pasta do usuario, sem
@@ -25,6 +28,24 @@ MODO="interface"
 if [ "${1:-}" = "smoke" ]; then
     MODO="smoke"
     shift
+fi
+# CPU-only nao pede Java, gfortran nem GPU: binario separado em
+# cpu/, do EeePC 701 ao ThinkPad P, SPARC pela reserva C99.
+if [ "${1:-}" = "cpu" ] || [ "${1:-}" = "cpu-shot" ] || [ "${1:-}" = "cpu-smoke" ]; then
+    COMANDO_CPU=jogar
+    [ "$1" = "cpu-shot" ] && COMANDO_CPU=shot
+    [ "$1" = "cpu-smoke" ] && COMANDO_CPU=smoke
+    shift
+    if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
+        PATH="$HOME/.cargo/bin:$PATH"; export PATH
+    fi
+    if command -v cargo >/dev/null 2>&1; then
+        RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=generic" cargo build --release --manifest-path cpu/Cargo.toml
+        exec cpu/target/release/eet-cpu "$COMANDO_CPU" "$@"
+    fi
+    echo "cargo nao encontrado, usando reserva C99" >&2
+    cc -O2 -std=c99 -o cpu/eet-cpu-c cpu/eet_cpu.c -lm
+    exec cpu/eet-cpu-c "$COMANDO_CPU" "$@"
 fi
 
 erro() {

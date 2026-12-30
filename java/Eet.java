@@ -240,6 +240,9 @@ public final class Eet extends JFrame {
     // numero absoluto tambem valem.
     private final JComboBox<String> nucleos = new JComboBox<>(
         new String[] {"1/8", "1/4", "1/2", "3/4", "todos", "1", "2", "4"});
+    // CPU-only: do EeePC 701 ao ThinkPad P, SPARC pela reserva C99.
+    private final JComboBox<String> perfilCpu = new JComboBox<>(
+        new String[] {"auto", "eeepc701", "sparc-v8", "ultrasparc", "equilibrado", "thinkpad-p"});
     private final JCheckBox aoVivo = new JCheckBox("Atualizar ao vivo", true);
     private final JSpinner mesh = spin(1024, 64, 8192, 64, "0");
     private final JSpinner view = spin(0.0, 0.0, 400_000.0, 500.0, "0");
@@ -304,6 +307,7 @@ public final class Eet extends JFrame {
 
     // ---- ações e saída ----
     private final JButton play = new JButton("Jogar 3D");
+    private final JButton fotoCpu = new JButton("Foto CPU");
     private final JButton render = new JButton("Renderizar no servidor");
     private final JButton maps = new JButton("Gerar mapas 2D");
     private final JButton stop = new JButton("Parar");
@@ -601,6 +605,9 @@ public final class Eet extends JFrame {
         gerarCidades.setToolTipText("Um clique: gera assentamentos do Marduk para o mundo "
             + "selecionado e abre o Jogar 3D ja com as cidades, minimapa e bussola");
         tb.add(gerarCidades);
+        fotoCpu.addActionListener(e -> fotoCpu());
+        fotoCpu.setToolTipText("Render CPU-only sem GPU no perfil escolhido, do EeePC 701 ao ThinkPad P");
+        tb.add(fotoCpu);
         tb.addSeparator(new Dimension(8, 0));
         tb.add(render);
         tb.add(maps);
@@ -793,6 +800,7 @@ public final class Eet extends JFrame {
             + "Trocar reinicia o preview.</html>");
         nucleosNota.setForeground(Color.GRAY);
         y = row(p, "", nucleosNota, y);
+        y = row(p, "Perfil CPU-only", perfilCpu, y);
         y = section(p, "Cidade do Marduk", y);
         y = row(p, "Estilo das cidades", mardukEstilo, y);
         y = row(p, "", gerarCidadesRow(), y);
@@ -1612,6 +1620,26 @@ public final class Eet extends JFrame {
             + "Ctrl desce, F alterna andar/voar, roda muda a velocidade, "
             + "clique captura o mouse, Esc libera/sai.");
         startEngine(comandoJogar3d(), "3D");
+    }
+
+    private void fotoCpu() {
+        if (!validateWorld()) return;
+        List<String> comando = new ArrayList<>();
+        comando.add("./run.sh");
+        comando.add("cpu-shot");
+        String mundo = worldFile.getText().trim();
+        if (!mundo.isEmpty()) { comando.add("--bin"); comando.add(mundo); }
+        String cidade = marduk.getText().trim();
+        if (!cidade.isEmpty()) { comando.add("--cidade"); comando.add(cidade); }
+        comando.add("--perfil");
+        comando.add(String.valueOf(perfilCpu.getSelectedItem()));
+        comando.add("--hora");
+        comando.add(String.format(Locale.ROOT, "%.1f", hora.getValue() / 10.0));
+        comando.add("--out");
+        comando.add("amostras/cpu-interface.png");
+        append("foto CPU-only no perfil " + perfilCpu.getSelectedItem()
+            + ", sem GPU, em amostras/cpu-interface.png");
+        startEngine(comando, "CPU-only");
     }
 
     private void renderizar() {

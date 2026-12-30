@@ -1577,3 +1577,15 @@ na troca de regiao, yaw normalizado, Shift e Ctrl direitos,
 rumo da bussola nunca 360, alfa da agua subindo com a nevoa,
 deslocamento Gerstner apagando com o fade e especular da
 cidade so em face iluminada.
+
+## CPU-only 0.18.0
+
+Pedido de Mateus em 2026-12-30: compatibilidade do Asus EeePC
+701 ao ThinkPad linha P recente, com SPARC-V e UltraSPARC.
+Binario separado em `cpu/`, sem GPU, wgpu, winit, Fortran ou
+dependencias, lendo o mundo por amostragem com seek e desenhando
+em software com qualidade adaptativa. Perfis eeepc701, sparc-v8,
+ultrasparc, equilibrado e thinkpad-p, automatico por arquitetura
+e memoria. Reserva C99 para SPARC V8 e Solaris sem Rust. Detalhe
+e limites honestos em `docs/COMPATIBILIDADE-CPU.md`. Enki
+intocado.

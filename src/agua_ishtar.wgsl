@@ -195,7 +195,10 @@ fn vs(i: VIn) -> VOut {
     let fase = k * dot(dir, p) - omega * tempo + o.w;
     let sn = sin(fase);
     let cs = cos(fase);
-    let qi = 0.7 / max(k * a * 64.0, 0.000001);
+    // qi pela amplitude de referencia: fade de horizonte e
+    // margem apagam deslocamento junto, nao cancelam.
+    let a_ref = max(o.y * escala, 0.000001);
+    let qi = 0.7 / max(k * a_ref * 64.0, 0.000001);
     altura += a * sn;
     horiz += qi * a * dir * cs;
     grad += dir * k * a * cs;
@@ -378,6 +381,6 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
   let edge = smoothstep(0.0, 1.8, i.depth);
   let alpha = edge * clamp(0.62 + fres * 0.30
     + clamp(i.depth / 22.0, 0.0, 1.0) * 0.18, 0.0, 0.97)
-    * (1.0 - fog * 0.35);
+    * (0.65 + fog * 0.35);
   return vec4<f32>(col, alpha);
 }

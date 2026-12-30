@@ -1568,3 +1568,12 @@ assentamento mudam e LOD da cidade com histerese de dez por
 cento na fronteira. Limite honesto: quadro visual e tempo de
 quadro na GPU seguem prova na maquina do Mateus, esta VM nao
 tem GPU.
+
+## Simulacao 3D 0.17.15
+
+Segunda passada das auditorias: voo preso ao mundo, descarte
+de regiao com cooldown, cidade generica fixa no lugar global
+na troca de regiao, yaw normalizado, Shift e Ctrl direitos,
+rumo da bussola nunca 360, alfa da agua subindo com a nevoa,
+deslocamento Gerstner apagando com o fade e especular da
+cidade so em face iluminada.

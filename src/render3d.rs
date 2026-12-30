@@ -5148,8 +5148,9 @@ impl Jogo {
             || local_novo[1] < 0.0
             || local_novo[1] > novo_lado_m
         {
+            self.regiao_falha = Some((centro_pedido.unwrap_or((0, 0)), Instant::now()));
             eprintln!(
-                "[streaming] regiao preparada descartada: olho global ({:.0}, {:.0}) ja saiu dela durante o preparo, pedindo outra",
+                "[streaming] regiao preparada descartada: olho global ({:.0}, {:.0}) ja saiu dela durante o preparo, cooldown antes de pedir outra",
                 olho_global[0], olho_global[1]
             );
             return;
@@ -5167,6 +5168,7 @@ impl Jogo {
             .map(|pacote| !pacote.coordenadas_mundo_enki())
             .unwrap_or(false);
         let deslocamento_anterior = self.cidade_deslocamento;
+        let origem_anterior = self.origem_m;
         let assentamentos_anteriores = self.assentamentos.clone();
 
         if let Some(tx) = self.relogio_tx.take() {
@@ -5190,7 +5192,13 @@ impl Jogo {
         self.props_centro = None;
         self.cidade = prep.cidade;
         self.cidade_deslocamento = if cidade_generica {
-            deslocamento_anterior
+            // Cidade generica fica no mesmo lugar global:
+            // deslocamento local compensa a origem nova.
+            [
+                deslocamento_anterior[0] + origem_anterior[0] - prep.origem_m[0],
+                deslocamento_anterior[1],
+                deslocamento_anterior[2] + origem_anterior[1] - prep.origem_m[1],
+            ]
         } else {
             prep.cidade_deslocamento
         };
@@ -5276,7 +5284,7 @@ impl Jogo {
         // Roda do mouse e velocidade de voo: andando o
         // multiplicador tem teto, pe nao vira aviao.
         let mut spd = self.walk_speed * self.speed_mult.min(4.0);
-        if self.keys.contains(&KeyCode::ShiftLeft) {
+        if self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight) {
             spd *= 3.0;
         }
         if crouch {
@@ -5503,7 +5511,7 @@ impl ApplicationHandler for Jogo {
     fn device_event(&mut self, _ev: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
             if self.grabbed {
-                self.cam.yaw += delta.0 as f32 * 0.0022;
+                self.cam.yaw = (self.cam.yaw + delta.0 as f32 * 0.0022).rem_euclid(std::f32::consts::TAU);
                 self.cam.pitch -= delta.1 as f32 * 0.0022;
                 self.cam.pitch = self.cam.pitch.clamp(-1.45, 1.45);
             }
@@ -5695,7 +5703,7 @@ impl ApplicationHandler for Jogo {
                     axes[0] -= 1.0;
                 }
                 let jump = self.keys.contains(&KeyCode::Space);
-                let crouch = self.keys.contains(&KeyCode::ControlLeft);
+                let crouch = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
                 let axes = [axes[0].clamp(-1.0, 1.0), axes[1].clamp(-1.0, 1.0)];
                 let d = self.cam.dir();
                 let flat = (d[0] * d[0] + d[2] * d[2]).sqrt().max(1e-3);
@@ -5712,7 +5720,7 @@ impl ApplicationHandler for Jogo {
                     }
                 } else {
                     let mut speed = 260.0 * (self.world_size / 4096.0) * dt * self.speed_mult;
-                    if self.keys.contains(&KeyCode::ShiftLeft) {
+                    if self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight) {
                         speed *= 6.0;
                     }
                     self.cam.eye[0] += (fwd[0] * axes[1] + right[0] * axes[0]) * speed;
@@ -5723,6 +5731,13 @@ impl ApplicationHandler for Jogo {
                     if crouch {
                         self.cam.eye[1] -= speed;
                     }
+                }
+                if !self.walking {
+                    // Voo preso ao mundo inteiro e a altura
+                    // sã: olho fora nao dispara preparo em loop.
+                    self.cam.eye[0] = self.cam.eye[0].clamp(2.0 - self.origem_m[0], self.mundo_total_m - 2.0 - self.origem_m[0]);
+                    self.cam.eye[2] = self.cam.eye[2].clamp(2.0 - self.origem_m[1], self.mundo_total_m - 2.0 - self.origem_m[1]);
+                    self.cam.eye[1] = self.cam.eye[1].clamp(-50.0, 20000.0);
                 }
                 // Streaming continuo: pede a regiao seguinte
                 // na margem e colhe a pronta antes de desenhar.

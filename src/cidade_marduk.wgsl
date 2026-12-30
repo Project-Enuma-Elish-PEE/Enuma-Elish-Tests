@@ -97,7 +97,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let difusa = max(dot(n, l), 0.0);
     let meio = normalize(l + vista);
     let especular = pow(max(dot(n, meio), 0.0), mix(8.0, 90.0, brilho)) * brilho;
-    luz += cam.sois_cor[k].rgb * peso * (difusa * 0.78 + especular * 1.1);
+    luz += cam.sois_cor[k].rgb * peso * (difusa * 0.78 + especular * difusa * 1.1);
   }
   var col = albedo * luz;
   col = col / (vec3<f32>(1.0) + col * 0.18);

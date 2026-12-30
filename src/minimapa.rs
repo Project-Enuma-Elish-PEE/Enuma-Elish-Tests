@@ -781,7 +781,7 @@ pub fn gerar_bussola_rgba(
     }
 
     // Rumo numerico no canto superior direito da faixa.
-    let rumo_txt = format!("RUMO {:03.0}", rumo_atual_graus.rem_euclid(360.0));
+    let rumo_txt = format!("RUMO {:03.0}", rumo_atual_graus.rem_euclid(360.0).round().rem_euclid(360.0));
     let (w, _) = Tela::tamanho_etiqueta(&rumo_txt, 3);
     t.etiqueta(largura - 16 - w, 14, 3, OURO, &rumo_txt);
 

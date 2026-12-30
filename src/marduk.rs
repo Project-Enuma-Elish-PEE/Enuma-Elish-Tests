@@ -31,7 +31,7 @@
 //! EET apaga so arvore do scatter dentro da zona, com indice
 //! espacial, e mantem pedra, arbusto e graminea onde estavam.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Materiais da Ishtar usados pela cidade, ordem fixa da camada
@@ -201,6 +201,27 @@ pub struct FaixaGrupoGpu {
     pub inicio: usize,
     pub quantidade: usize,
     pub triangulos: usize,
+}
+
+/// Chunk de GPU de um grupo, indexado de verdade: vertice
+/// repetido entre triangulos do mesmo material entra uma vez
+/// so, com remapa local. O passe sobe chunks sob demanda por
+/// grupo e LOD, nunca a cidade inteira num buffer so: na
+/// UHD 620 do Mateus o LOD0 com vertice duplicado por
+/// triangulo passava de 417 MB contra teto de 256 MB por
+/// buffer e a janela fechava.
+#[derive(Clone, Debug)]
+pub struct ChunkGrupoCpu {
+    pub vertices: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub triangulos: usize,
+}
+
+impl ChunkGrupoCpu {
+    /// Bytes somados de vb e ib deste chunk.
+    pub fn bytes(&self) -> usize {
+        self.vertices.len() * 4 + self.indices.len() * 4
+    }
 }
 
 /// Assentamento declarado no manifesto novo do Marduk, ou
@@ -605,6 +626,96 @@ impl Cidade {
             });
         }
         (vertices, indices, faixas)
+    }
+
+    /// Chunks indexados de um grupo so, para subir sob demanda:
+    /// casa o grupo pelo nome e, sem nome igual, pela posicao
+    /// na ordem dos grupos com triangulo, o contrato entre
+    /// LOD0 e LOD1. Cada chunk respeita `max_bytes` somando vb
+    /// e ib, com folga para o pior triangulo seguinte, entao
+    /// nenhum buffer nasce acima do teto que o passe pediu.
+    /// Vertice entra uma vez por material: o mesmo vertice em
+    /// dois materiais continua duplicado, porque tinta, camada
+    /// e brilho moram no vertice do shader.
+    pub fn preparo_gpu_grupo(
+        &self,
+        deslocamento: [f32; 3],
+        nome: &str,
+        ordinal: usize,
+        max_bytes: usize,
+    ) -> Vec<ChunkGrupoCpu> {
+        let alvo = match self.grupos.iter().position(|g| g == nome) {
+            Some(i) => i,
+            None => {
+                let info = self.grupos_info();
+                match info.get(ordinal) {
+                    Some(g) => self
+                        .grupos
+                        .iter()
+                        .position(|n| n == &g.nome)
+                        .unwrap_or(0),
+                    None => return Vec::new(),
+                }
+            }
+        };
+        // Pior triangulo: 3 vertices novos de 48 bytes e 3
+        // indices de 4 bytes.
+        let teto = max_bytes.max(3 * 48 + 3 * 4);
+        let mut chunks: Vec<ChunkGrupoCpu> = Vec::new();
+        let mut vertices: Vec<f32> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut triangulos = 0usize;
+        let mut remapa: HashMap<(u32, usize), u32> = HashMap::new();
+        for t in self.triangulos.iter().filter(|t| t.grupo == alvo) {
+            let pior = vertices.len() * 4 + indices.len() * 4 + 3 * 48 + 3 * 4;
+            if triangulos > 0 && pior > teto {
+                chunks.push(ChunkGrupoCpu {
+                    vertices: std::mem::take(&mut vertices),
+                    indices: std::mem::take(&mut indices),
+                    triangulos,
+                });
+                triangulos = 0;
+                remapa.clear();
+            }
+            let mat = &self.materiais[t.material];
+            for &vi in &t.indices {
+                let chave = (vi, t.material);
+                let indice = match remapa.get(&chave) {
+                    Some(&i) => i,
+                    None => {
+                        let p = self.vertices[vi as usize];
+                        let n = self.normais[vi as usize];
+                        let i = (vertices.len() / 12) as u32;
+                        vertices.extend_from_slice(&[
+                            p[0] + deslocamento[0],
+                            p[1] + deslocamento[1],
+                            p[2] + deslocamento[2],
+                            n[0],
+                            n[1],
+                            n[2],
+                            mat.kd[0],
+                            mat.kd[1],
+                            mat.kd[2],
+                            mat.camada as f32,
+                            mat.escala_uv,
+                            mat.brilho,
+                        ]);
+                        remapa.insert(chave, i);
+                        i
+                    }
+                };
+                indices.push(indice);
+            }
+            triangulos += 1;
+        }
+        if triangulos > 0 {
+            chunks.push(ChunkGrupoCpu {
+                vertices,
+                indices,
+                triangulos,
+            });
+        }
+        chunks
     }
 }
 

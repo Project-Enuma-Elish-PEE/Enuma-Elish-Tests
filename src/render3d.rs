@@ -2827,13 +2827,36 @@ impl FundoMundo {
     }
 }
 
-/// Buffer de um LOD da cidade com a faixa de indices de
-/// cada grupo OBJ, na ordem dos grupos daquele LOD.
-struct LodCidade {
+/// Chunk residente de um grupo num LOD: buffers proprios,
+/// teto de bytes por chunk, nunca a cidade inteira num
+/// buffer so. Na UHD 620 o buffer unico do LOD0 pedia
+/// 417 MB contra teto de 256 MB e a janela fechava.
+struct ChunkCidadeGpu {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
-    faixas: Vec<crate::marduk::FaixaGrupoGpu>,
+    icount: u32,
 }
+
+/// Grupo residente na GPU, chunks dele num LOD, bytes
+/// somados e ultimo quadro em que foi desejado, para o
+/// despejo por orcamento tirar primeiro quem saiu de vista.
+struct GrupoResidente {
+    chunks: Vec<ChunkCidadeGpu>,
+    bytes: usize,
+    ultimo_uso: u64,
+}
+
+/// Orcamento residente da cidade na GPU, bytes somados de
+/// todos os grupos e LODs: perto entra LOD0, longe LOD1,
+/// alem do orcamento o grupo mais distante espera em vez
+/// de estourar memoria da integrada.
+pub const ORCAMENTO_CIDADE_GPU_BYTES: usize = 96 * 1024 * 1024;
+/// Teto de um chunk da cidade, vb mais ib somados.
+pub const CHUNK_CIDADE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Teto de subida por quadro, para teleporte nao travar o
+/// quadro subindo a cidade inteira de uma vez. O primeiro
+/// grupo desejado sempre sobe, mesmo acima do teto.
+pub const SUBIDA_CIDADE_QUADRO_BYTES: usize = 40 * 1024 * 1024;
 
 /// Faixa de um grupo num LOD, casada pelo nome do grupo e,
 /// sem nome igual, pela posicao quando a contagem bate, o
@@ -2873,8 +2896,22 @@ pub struct CidadeMarduk {
     pipe: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
-    /// Buffer e faixas por grupo de cada LOD, 0 e 1.
-    lods: Vec<LodCidade>,
+    /// Pacote da cidade compartilhado, fonte dos chunks sob
+    /// demanda: nada sobe na criacao do passe, grupo so entra
+    /// na GPU quando a camera chega perto dele.
+    pacote: Arc<crate::marduk::PacoteCidade>,
+    deslocamento: [f32; 3],
+    tem_lod1: bool,
+    /// Teto de chunk e orcamento residente derivados do
+    /// limite real do device, nunca acima das constantes.
+    chunk_max_bytes: usize,
+    orcamento_bytes: usize,
+    /// Grupos residentes por LOD e nome, com despejo por
+    /// orcamento. Interior mutavel porque desenhar recebe
+    /// referencia compartilhada nos dois caminhos, janela e
+    /// foto offscreen.
+    residentes: std::cell::RefCell<HashMap<(usize, String), GrupoResidente>>,
+    quadro: std::cell::Cell<u64>,
     /// Grupos do LOD0 com centro e raio no mundo, a lista
     /// que decide culling e LOD por assentamento.
     grupos: Vec<crate::marduk::FaixaGrupoGpu>,
@@ -3155,51 +3192,46 @@ impl CidadeMarduk {
             multiview_mask: None,
             cache: None,
         });
-        let buffer = |rotulo: &str, bytes: &[u8], uso: wgpu::BufferUsages, minimo: u64| {
-            let b = r.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(rotulo),
-                size: tamanho_buffer(bytes.len(), minimo),
-                usage: uso | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            if !bytes.is_empty() {
-                r.queue.write_buffer(&b, 0, bytes);
-            }
-            b
-        };
-        let mut lods = Vec::new();
-        let mut triangulos = [0usize; 2];
-        let mut grupos_lod0: Vec<crate::marduk::FaixaGrupoGpu> = Vec::new();
-        for lod in 0..2 {
-            if lod == 1 && pacote.lod1.is_none() {
-                break;
-            }
-            let cidade = pacote.cidade_lod(lod);
-            triangulos[lod] = cidade.triangulos.len();
-            let (vertices, indices, faixas) =
-                cidade.preparo_gpu_por_grupo(prep.cidade_deslocamento);
-            println!(
-                "cidade Marduk LOD{lod} na GPU: {} triangulos, {} vertices preparados, grupos {:?}",
-                cidade.triangulos.len(),
-                vertices.len() / 12,
-                faixas
-                    .iter()
-                    .map(|f| (f.nome.as_str(), f.triangulos))
-                    .collect::<Vec<_>>()
-            );
-            if lod == 0 {
-                grupos_lod0 = faixas.clone();
-            }
-            let bytes_v: Vec<u8> =
-                vertices.iter().flat_map(|f| f.to_le_bytes()).collect();
-            let bytes_i: Vec<u8> =
-                indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-            lods.push(LodCidade {
-                vb: buffer("cidade-marduk-vb", &bytes_v, wgpu::BufferUsages::VERTEX, 48),
-                ib: buffer("cidade-marduk-ib", &bytes_i, wgpu::BufferUsages::INDEX, 4),
-                faixas,
-            });
-        }
+        // Nada da cidade sobe aqui: grupo entra na GPU sob
+        // demanda, em chunks indexados com teto derivado do
+        // limite real do device. Buffer unico do LOD0 pedia
+        // 417 MB na UHD 620, teto de 256 MB, e fechava a
+        // janela antes do primeiro quadro.
+        let limite_buffer = r.device.limits().max_buffer_size as usize;
+        let chunk_max_bytes = CHUNK_CIDADE_MAX_BYTES
+            .min((limite_buffer / 16).max(1024 * 1024))
+            .max(3 * 48 + 3 * 4);
+        let orcamento_bytes = ORCAMENTO_CIDADE_GPU_BYTES
+            .min((limite_buffer / 2).max(chunk_max_bytes * 2));
+        let triangulos = [
+            pacote.lod0.triangulos.len(),
+            pacote.lod1.as_ref().map(|l| l.triangulos.len()).unwrap_or(0),
+        ];
+        let d = prep.cidade_deslocamento;
+        let grupos_lod0: Vec<crate::marduk::FaixaGrupoGpu> = pacote
+            .lod0
+            .grupos_info()
+            .into_iter()
+            .map(|g| crate::marduk::FaixaGrupoGpu {
+                nome: g.nome,
+                centro: [g.centro[0] + d[0], g.centro[1] + d[1], g.centro[2] + d[2]],
+                raio_m: g.raio_m,
+                min: [g.min[0] + d[0], g.min[1] + d[1], g.min[2] + d[2]],
+                max: [g.max[0] + d[0], g.max[1] + d[1], g.max[2] + d[2]],
+                inicio: 0,
+                quantidade: g.triangulos * 3,
+                triangulos: g.triangulos,
+            })
+            .collect();
+        println!(
+            "cidade Marduk sob demanda: LOD0 {} triangulos, LOD1 {} triangulos, {} grupos, chunk ate {} MiB, orcamento residente {} MiB, limite de buffer do device {} MiB",
+            triangulos[0],
+            triangulos[1],
+            grupos_lod0.len(),
+            chunk_max_bytes / (1024 * 1024),
+            orcamento_bytes / (1024 * 1024),
+            limite_buffer / (1024 * 1024),
+        );
         let tem_grupos = pacote.lod0.tem_grupos_nomeados();
         let centro_local = pacote.lod0.centro_local();
         let centro = [
@@ -3223,7 +3255,13 @@ impl CidadeMarduk {
             pipe,
             bind,
             uniform,
-            lods,
+            pacote: prep.cidade.clone().expect("pacote conferido acima"),
+            deslocamento: prep.cidade_deslocamento,
+            tem_lod1: pacote.lod1.is_some(),
+            chunk_max_bytes,
+            orcamento_bytes,
+            residentes: std::cell::RefCell::new(HashMap::new()),
+            quadro: std::cell::Cell::new(0),
             grupos: grupos_lod0,
             tem_grupos,
             centro,
@@ -3266,68 +3304,175 @@ impl CidadeMarduk {
         // LOD0 e LOD1 do mesmo grupo.
         let vp = cam.view_proj(aspect, far);
         let planos = planos_frustum(&vp);
-        let mut plano: Vec<(usize, usize, usize)> =
-            Vec::with_capacity(self.grupos.len());
-        let (mut em_lod0, mut em_lod1, mut cortados) = (0usize, 0usize, 0usize);
+        // Desejados neste quadro: LOD, indice do grupo, nome
+        // e distancia ate a borda, perto primeiro para a
+        // subida e o orcamento servirem quem esta na frente
+        // da camera antes de assentamento distante.
+        let mut desejados: Vec<(usize, usize, String, f32)> = Vec::new();
         for (indice, grupo) in self.grupos.iter().enumerate() {
             if !grupo_na_janela(grupo.centro, grupo.raio_m, self.mundo_lado) {
-                cortados += 1;
                 continue;
             }
             let margem = (grupo.raio_m * 0.02).max(4.0);
             if !caixa_visivel_frustum(&planos, grupo.min, grupo.max, margem) {
-                cortados += 1;
                 continue;
             }
             let dx = cam.eye[0] - grupo.centro[0];
             let dy = cam.eye[1] - grupo.centro[1];
             let dz = cam.eye[2] - grupo.centro[2];
             let distancia = (dx * dx + dy * dy + dz * dz).sqrt();
-            match crate::marduk::decisao_grupo_histerese(
+            if let Some(lod) = crate::marduk::decisao_grupo_histerese(
                 distancia,
                 grupo.raio_m,
                 far,
-                self.lods.len() > 1,
+                self.tem_lod1,
                 self.tem_grupos,
                 self.lod_anterior.get(indice).and_then(|c| c.get()),
             ) {
-                Some(lod) => {
-                    // Faixa do LOD pedido casada pelo nome ou
-                    // pela ordem; sem faixa correspondente o
-                    // grupo desenha no LOD0, nunca some por
-                    // divergencia de grupo entre os LODs.
-                    let faixa = faixa_para_grupo(
-                        &self.lods[lod].faixas,
-                        &grupo.nome,
-                        indice,
-                        self.grupos.len(),
-                    );
-                    let (lod, faixa) = match faixa {
-                        Some(f) => (lod, f),
-                        None => (0, &self.lods[0].faixas[indice]),
-                    };
-                    if let Some(c) = self.lod_anterior.get(indice) {
-                        c.set(Some(lod));
-                    }
-                    if lod == 1 {
-                        em_lod1 += 1;
-                    } else {
-                        em_lod0 += 1;
-                    }
-                    if faixa.quantidade > 0 {
-                        plano.push((lod, faixa.inicio, faixa.quantidade));
-                    }
+                if let Some(c) = self.lod_anterior.get(indice) {
+                    c.set(Some(lod));
                 }
-                None => cortados += 1,
+                let borda = (distancia - grupo.raio_m.max(0.0)).max(0.0);
+                desejados.push((lod, indice, grupo.nome.clone(), borda));
             }
         }
+        desejados.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+        let quadro = self.quadro.get() + 1;
+        self.quadro.set(quadro);
+        let chaves_desejadas: HashSet<(usize, String)> = desejados
+            .iter()
+            .map(|(lod, _, nome, _)| (*lod, nome.clone()))
+            .collect();
+        let mut residentes = self.residentes.borrow_mut();
+        for chave in &chaves_desejadas {
+            if let Some(g) = residentes.get_mut(chave) {
+                g.ultimo_uso = quadro;
+            }
+        }
+        let mut total_residente: usize = residentes.values().map(|g| g.bytes).sum();
+        let mut subido_quadro = 0usize;
+        for (lod, indice, nome, _) in &desejados {
+            let chave = (*lod, nome.clone());
+            if residentes.contains_key(&chave) {
+                continue;
+            }
+            if subido_quadro >= SUBIDA_CIDADE_QUADRO_BYTES {
+                break;
+            }
+            let chunks_cpu = self.pacote.cidade_lod(*lod).preparo_gpu_grupo(
+                self.deslocamento,
+                nome,
+                *indice,
+                self.chunk_max_bytes,
+            );
+            if chunks_cpu.is_empty() {
+                continue;
+            }
+            let bytes_grupo: usize = chunks_cpu.iter().map(|c| c.bytes()).sum();
+            // Orcamento cheio: despeja quem nao e desejado,
+            // mais antigo primeiro, antes de recusar grupo
+            // visivel. Sem despejo possivel, grupo distante
+            // espera o proximo quadro ou a camera chegar
+            // perto, nunca estoura buffer nem memoria.
+            while total_residente + bytes_grupo > self.orcamento_bytes {
+                let vitima = residentes
+                    .iter()
+                    .filter(|(k, _)| !chaves_desejadas.contains(*k))
+                    .min_by_key(|(_, g)| g.ultimo_uso)
+                    .map(|(k, _)| k.clone());
+                match vitima {
+                    Some(k) => {
+                        if let Some(g) = residentes.remove(&k) {
+                            total_residente -= g.bytes;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            if total_residente > 0 && total_residente + bytes_grupo > self.orcamento_bytes {
+                continue;
+            }
+            let mut chunks = Vec::with_capacity(chunks_cpu.len());
+            for chunk in &chunks_cpu {
+                let bytes_v: Vec<u8> =
+                    chunk.vertices.iter().flat_map(|f| f.to_le_bytes()).collect();
+                let bytes_i: Vec<u8> =
+                    chunk.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+                let vb = r.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("cidade-marduk-vb"),
+                    size: tamanho_buffer(bytes_v.len(), 48),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                if !bytes_v.is_empty() {
+                    r.queue.write_buffer(&vb, 0, &bytes_v);
+                }
+                let ib = r.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("cidade-marduk-ib"),
+                    size: tamanho_buffer(bytes_i.len(), 4),
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                if !bytes_i.is_empty() {
+                    r.queue.write_buffer(&ib, 0, &bytes_i);
+                }
+                chunks.push(ChunkCidadeGpu {
+                    vb,
+                    ib,
+                    icount: chunk.indices.len() as u32,
+                });
+            }
+            eprintln!(
+                "[cidade Marduk] grupo {nome} LOD{lod} residente: {} chunks, {:.1} MiB, total residente {:.1} MiB de {} MiB",
+                chunks.len(),
+                bytes_grupo as f64 / 1048576.0,
+                (total_residente + bytes_grupo) as f64 / 1048576.0,
+                self.orcamento_bytes / (1024 * 1024),
+            );
+            total_residente += bytes_grupo;
+            subido_quadro += bytes_grupo;
+            residentes.insert(
+                chave,
+                GrupoResidente {
+                    chunks,
+                    bytes: bytes_grupo,
+                    ultimo_uso: quadro,
+                },
+            );
+        }
+        // Cache fora de vista so fica enquanto couber no
+        // orcamento; acima dele sai o mais antigo.
+        while total_residente > self.orcamento_bytes {
+            let vitima = residentes
+                .iter()
+                .filter(|(k, _)| !chaves_desejadas.contains(*k))
+                .min_by_key(|(_, g)| g.ultimo_uso)
+                .map(|(k, _)| k.clone());
+            match vitima {
+                Some(k) => {
+                    if let Some(g) = residentes.remove(&k) {
+                        total_residente -= g.bytes;
+                    }
+                }
+                None => break,
+            }
+        }
+        let plano: Vec<(usize, String)> = desejados
+            .iter()
+            .map(|(lod, _, nome, _)| (*lod, nome.clone()))
+            .filter(|chave| residentes.contains_key(chave))
+            .collect();
+        let em_lod0 = plano.iter().filter(|(lod, _)| *lod == 0).count();
+        let em_lod1 = plano.iter().filter(|(lod, _)| *lod == 1).count();
+        let cortados = self.grupos.len().saturating_sub(plano.len());
         if self.ultimo_desenho.get() != (em_lod0, em_lod1, cortados) {
             self.ultimo_desenho.set((em_lod0, em_lod1, cortados));
             eprintln!(
-                "[cidade Marduk] grupos desenhados LOD0 {em_lod0} LOD1 {em_lod1} cortados {cortados} de {} grupos, triangulos LOD0 {} LOD1 {}",
+                "[cidade Marduk] grupos desenhados LOD0 {em_lod0} LOD1 {em_lod1} cortados {cortados} de {} grupos, triangulos LOD0 {} LOD1 {}, residente {:.1} MiB",
                 self.grupos.len(),
                 self.triangulos_lod0,
-                self.triangulos_lod1
+                self.triangulos_lod1,
+                total_residente as f64 / 1048576.0,
             );
         }
         if plano.is_empty() {
@@ -3387,15 +3532,14 @@ impl CidadeMarduk {
             });
             pass.set_pipeline(&self.pipe);
             pass.set_bind_group(0, &self.bind, &[]);
-            for &(lod, inicio, quantidade) in &plano {
-                let buffer_lod = &self.lods[lod];
-                pass.set_vertex_buffer(0, buffer_lod.vb.slice(..));
-                pass.set_index_buffer(buffer_lod.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(
-                    inicio as u32..(inicio + quantidade) as u32,
-                    0,
-                    0..1,
-                );
+            for chave in &plano {
+                if let Some(grupo) = residentes.get(chave) {
+                    for chunk in &grupo.chunks {
+                        pass.set_vertex_buffer(0, chunk.vb.slice(..));
+                        pass.set_index_buffer(chunk.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..chunk.icount, 0, 0..1);
+                    }
+                }
             }
         }
         r.queue.submit([enc.finish()]);

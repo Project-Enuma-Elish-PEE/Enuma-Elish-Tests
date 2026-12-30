@@ -3404,6 +3404,40 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                     .collect::<Vec<_>>()
             ),
         )?;
+        {
+            // Chunk sob demanda: teto pequeno de proposito
+            // forca fatiar o grupo, nenhum chunk passa do
+            // teto, triangulo nao some nem duplica e indice
+            // aponta para vertice do proprio chunk. E a
+            // correcao do buffer unico de 417 MB na UHD 620.
+            let teto = 256usize;
+            let chunks = pacote.lod0.preparo_gpu_grupo(
+                [0.0; 3],
+                "assentamento_0_capital",
+                0,
+                teto,
+            );
+            let tris: usize = chunks.iter().map(|c| c.triangulos).sum();
+            conferir(
+                !chunks.is_empty()
+                    && tris == faixas[0].triangulos
+                    && chunks.iter().all(|c| c.bytes() <= teto)
+                    && chunks.iter().all(|c| {
+                        c.indices.len() == c.triangulos * 3
+                            && c.indices
+                                .iter()
+                                .all(|&i| (i as usize) < c.vertices.len() / 12)
+                    })
+                    && crate::render3d::CHUNK_CIDADE_MAX_BYTES <= 16 * 1024 * 1024
+                    && crate::render3d::ORCAMENTO_CIDADE_GPU_BYTES <= 96 * 1024 * 1024,
+                format!(
+                    "cidade em chunks sob demanda: {} chunks da capital com teto de {teto} bytes, {tris} triangulos sem perda, chunk de producao ate {} MiB e orcamento residente {} MiB",
+                    chunks.len(),
+                    crate::render3d::CHUNK_CIDADE_MAX_BYTES / (1024 * 1024),
+                    crate::render3d::ORCAMENTO_CIDADE_GPU_BYTES / (1024 * 1024),
+                ),
+            )?;
+        }
         conferir(
             crate::marduk::decisao_grupo(200.0, 120.0, 20000.0, true, true) == Some(0)
                 && crate::marduk::decisao_grupo(50.0, 120.0, 20000.0, true, true) == Some(0)

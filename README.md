@@ -1635,3 +1635,23 @@ conta e os mesmos valores, lendo so campos publicos antigos
 do `World`, sem exigir pull do Enki. A Ishtar entra por
 revisao git exata buscada pelo cargo, clone local ao lado
 nao manda mais na versao.
+
+## Cidade em chunks sob demanda 0.18.3
+
+Erro de Mateus em 2026-12-30 na Intel UHD Graphics 620: o
+passe da cidade subia LOD0 e LOD1 inteiros na criacao, um
+buffer so por LOD com vertice duplicado por triangulo. O
+LOD0 de 2895998 triangulos pedia buffer de 417023712 bytes
+contra teto de 256 MB por buffer e a janela fechava antes
+do primeiro quadro.
+
+Correcao: nada da cidade sobe na criacao do passe. Grupo
+entra na GPU sob demanda, perto primeiro, em chunks
+indexados de verdade com vertice uma vez por material e
+teto de 16 MiB por chunk derivado do limite real do
+device. Orcamento residente de 96 MiB somando grupos e
+LODs, subida de ate 40 MiB por quadro, despejo do grupo
+fora de vista mais antigo quando o orcamento aperta e
+grupo distante esperando em vez de estourar memoria.
+LOD0 perto, LOD1 longe e culling por grupo seguem como
+antes, agora decidindo tambem o que fica residente.

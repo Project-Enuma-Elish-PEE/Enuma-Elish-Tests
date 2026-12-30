@@ -80,6 +80,75 @@ pub fn far_efetivo(vista_m: f32, mundo_total_m: f32, regiao_m: f32) -> f32 {
     let vista = if vista_m > 0.0 { vista_m } else { regiao_m * 1.5 };
     pedido.min(vista * 1.25 + 500.0)
 }
+
+/// Planos do frustum extraidos da matriz view-projecao que os
+/// passes proprios ja mandam para a GPU, metodo de
+/// Gribb e Hartmann com profundidade wgpu de 0 a 1: esquerda,
+/// direita, baixo, cima, perto e longe, normal apontando
+/// para dentro e normalizada, para margem valer em metros.
+/// Funcao pura, sem GPU, para o smoke provar o recorte.
+pub fn planos_frustum(vp: &[f32; 16]) -> [[f32; 4]; 6] {
+    let linha = |i: usize| [vp[i], vp[4 + i], vp[8 + i], vp[12 + i]];
+    let (r0, r1, r2, r3) = (linha(0), linha(1), linha(2), linha(3));
+    let combina = |a: [f32; 4], b: [f32; 4], s: f32| {
+        let p = [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2], a[3] + s * b[3]];
+        let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if n > 0.0 && n.is_finite() {
+            [p[0] / n, p[1] / n, p[2] / n, p[3] / n]
+        } else {
+            p
+        }
+    };
+    [
+        combina(r3, r0, 1.0),
+        combina(r3, r0, -1.0),
+        combina(r3, r1, 1.0),
+        combina(r3, r1, -1.0),
+        combina([0.0; 4], r2, 1.0),
+        combina(r3, r2, -1.0),
+    ]
+}
+
+/// Caixa alinhada aos eixos dentro do frustum, com margem em
+/// metros somada a caixa antes do teste. Conservadora: so
+/// devolve falso quando a caixa inteira esta fora de algum
+/// plano, pelo vertice mais favoravel de cada plano. Plano
+/// ou caixa com valor nao finito devolve verdadeiro, recorte
+/// nunca apaga geometria por conta quebrada.
+pub fn caixa_visivel_frustum(
+    planos: &[[f32; 4]; 6],
+    min: [f32; 3],
+    max: [f32; 3],
+    margem_m: f32,
+) -> bool {
+    let margem = if margem_m.is_finite() { margem_m.max(0.0) } else { 0.0 };
+    let lo = [
+        min[0].min(max[0]) - margem,
+        min[1].min(max[1]) - margem,
+        min[2].min(max[2]) - margem,
+    ];
+    let hi = [
+        min[0].max(max[0]) + margem,
+        min[1].max(max[1]) + margem,
+        min[2].max(max[2]) + margem,
+    ];
+    if lo.iter().chain(hi.iter()).any(|v| !v.is_finite()) {
+        return true;
+    }
+    for p in planos {
+        if p.iter().any(|v| !v.is_finite()) {
+            return true;
+        }
+        let x = if p[0] >= 0.0 { hi[0] } else { lo[0] };
+        let y = if p[1] >= 0.0 { hi[1] } else { lo[1] };
+        let z = if p[2] >= 0.0 { hi[2] } else { lo[2] };
+        if p[0] * x + p[1] * y + p[2] * z + p[3] < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Amostra do fundo so vale se for o mundo inteiro. Sem ela,
 /// minimapa_mundo cai para a regiao local e subtrair a origem
 /// deslocava o fundo inteiro para fora do terreno.
@@ -1591,6 +1660,93 @@ pub fn custo_janela_arvores(
     (antes_n, antes_tri, depois_n, depois_tri, tufos)
 }
 
+/// Lado do tile espacial das arvores do passe proprio, o
+/// mesmo tamanho que o render da Haruna usa nos props dela.
+/// Antes o passe desenhava a janela inteira a cada quadro,
+/// inclusive arvore atras da camera: o LOD cortava por
+/// distancia, mas nada cortava por direcao.
+pub const TILE_ARVORE_M: f32 = 512.0;
+
+/// Instancias de um modelo de arvore dentro de um tile, com
+/// caixa conservadora para o frustum decidir o desenho
+/// inteiro do tile de uma vez. Dentro do tile a ordem e por
+/// distancia ao centro da janela, entao as instancias com
+/// tufo continuam sendo um prefixo, igual ao desenho unico
+/// de antes.
+pub struct TileArvores {
+    pub instancias: Vec<[f32; 16]>,
+    pub instancias_tufo: usize,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+/// Particiona as instancias de um modelo em tiles de
+/// TILE_ARVORE_M no plano XZ. A caixa de cada tile usa o
+/// raio local exato do modelo dela, maior distancia XZ de
+/// vertice da malha e de tufo ao eixo, vezes a escala da
+/// instancia, mais meio metro de folga: rotacao em torno de
+/// Y nao muda esse raio, entao a caixa nunca fica menor que
+/// a arvore desenhada. Funcao pura para o smoke.
+pub fn particionar_arvores_tiles(
+    instancias: Vec<[f32; 16]>,
+    centro: [f32; 3],
+    raio_local_m: f32,
+    min_y_local_m: f32,
+    max_y_local_m: f32,
+) -> Vec<TileArvores> {
+    let mut por_tile: std::collections::BTreeMap<(i32, i32), Vec<[f32; 16]>> =
+        std::collections::BTreeMap::new();
+    for i in instancias {
+        let chave = (
+            (i[0] / TILE_ARVORE_M).floor() as i32,
+            (i[2] / TILE_ARVORE_M).floor() as i32,
+        );
+        por_tile.entry(chave).or_default().push(i);
+    }
+    let dist2 = |i: &[f32; 16]| {
+        (i[0] - centro[0]).powi(2) + (i[1] - centro[1]).powi(2) + (i[2] - centro[2]).powi(2)
+    };
+    por_tile
+        .into_values()
+        .map(|mut lista| {
+            lista.sort_by(|a, b| dist2(a).total_cmp(&dist2(b)));
+            let instancias_tufo = lista
+                .iter()
+                .filter(|i| dist2(i).sqrt() <= ARVORE_TUFO_ATE_M)
+                .count();
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            for i in &lista {
+                let escala = i[4].abs();
+                let raio = raio_local_m.abs() * escala + 0.5;
+                let y0 = i[1] + min_y_local_m.min(max_y_local_m) * escala - 0.5;
+                let y1 = i[1] + min_y_local_m.max(max_y_local_m) * escala + 0.5;
+                min[0] = min[0].min(i[0] - raio);
+                min[1] = min[1].min(y0);
+                min[2] = min[2].min(i[2] - raio);
+                max[0] = max[0].max(i[0] + raio);
+                max[1] = max[1].max(y1);
+                max[2] = max[2].max(i[2] + raio);
+            }
+            TileArvores {
+                instancias: lista,
+                instancias_tufo,
+                min,
+                max,
+            }
+        })
+        .collect()
+}
+
+/// Instancias por passo de alinhamento de offset de storage
+/// buffer: o bind group de cada tile aponta para uma fatia
+/// do buffer unico do modelo, e o offset da fatia precisa
+/// respeitar o limite do device. Instancia tem 64 bytes.
+pub fn instancias_por_alinhamento(alinhamento_bytes: u32) -> usize {
+    let passo = (alinhamento_bytes as usize).max(64);
+    passo.div_ceil(64)
+}
+
 struct ModeloArvoreGpu {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
@@ -1603,13 +1759,26 @@ struct ModeloArvoreGpu {
     tufos: u32,
     triangulos_malha: u64,
     triangulos_tufos: u64,
+    /// Extensao local do modelo dela para a caixa do tile:
+    /// maior raio XZ de vertice e de tufo, e faixa de Y.
+    raio_local_m: f32,
+    min_y_local_m: f32,
+    max_y_local_m: f32,
 }
 
+/// Fatia de tile no buffer do modelo: comeco, quantidade,
+/// quantidade com tufo e caixa do tile.
+type FatiaTileArvore = (usize, usize, usize, [f32; 3], [f32; 3]);
+
+/// Um desenho de arvore por tile e modelo: fatia do buffer
+/// de instancias do modelo, com caixa para o frustum.
 struct DesenhoArvore {
     chave: u32,
     bind: wgpu::BindGroup,
     instancias: u32,
     instancias_tufo: u32,
+    min: [f32; 3],
+    max: [f32; 3],
 }
 
 /// Textura da Ishtar no modelo de arvore da Haruna. Escopo
@@ -1890,6 +2059,32 @@ impl ArvoresIshtar {
             wgpu::BufferUsages::STORAGE,
             MATRIZ_TUFO_BYTES,
         );
+        // Extensao local para a caixa conservadora do tile:
+        // malha dela e tufos dela, sem tocar a geometria.
+        let (mut raio_local_m, mut min_y_local_m, mut max_y_local_m) =
+            (0.0f32, f32::INFINITY, f32::NEG_INFINITY);
+        for p in &crescida.mesh.pos {
+            raio_local_m = raio_local_m.max(p[0].hypot(p[2]));
+            min_y_local_m = min_y_local_m.min(p[1]);
+            max_y_local_m = max_y_local_m.max(p[1]);
+        }
+        let norma_tufo = tufo
+            .pos
+            .iter()
+            .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+            .fold(0.0f32, f32::max);
+        for t in &crescida.tufts {
+            raio_local_m =
+                raio_local_m.max(t.at[0].hypot(t.at[2]) + norma_tufo * t.size.abs());
+            min_y_local_m = min_y_local_m.min(t.at[1] - norma_tufo * t.size.abs());
+            max_y_local_m = max_y_local_m.max(t.at[1] + norma_tufo * t.size.abs());
+        }
+        if !min_y_local_m.is_finite() {
+            min_y_local_m = 0.0;
+        }
+        if !max_y_local_m.is_finite() {
+            max_y_local_m = altura;
+        }
         println!(
             "modelo de arvore da Haruna {} variante {}: madeira {} triangulos, folhinha {} triangulos, {} tufos de {} triangulos, altura {:.1} m",
             enki::terrain::scatter::species_name(especie),
@@ -1914,6 +2109,9 @@ impl ArvoresIshtar {
                 tufos: crescida.tufts.len() as u32,
                 triangulos_malha: (crescida.mesh.idx.len() / 3) as u64,
                 triangulos_tufos: (crescida.tufts.len() * tufo.idx.len() / 3) as u64,
+                raio_local_m,
+                min_y_local_m,
+                max_y_local_m,
             },
         );
     }
@@ -1953,8 +2151,12 @@ impl ArvoresIshtar {
             custo_janela_arvores(props, centro, &estatisticas);
         self.triangulos_sem_lod = sem_lod;
         self.triangulos_quadro = com_lod;
-        // LOD por distancia: perto primeiro dentro de cada
-        // modelo, instancias de tufo sao as primeiras da lista.
+        // LOD por distancia como antes, e depois tile
+        // espacial para o frustum: dentro do tile perto
+        // primeiro, instancias de tufo sao o prefixo. Um
+        // buffer por modelo continua, cada tile e uma fatia
+        // alinhada dele com bind group proprio, sem buffer
+        // novo por tile e sem mudar o shader.
         let mut grupos = agrupar_arvores_enki(props, &alturas);
         for instancias in grupos.values_mut() {
             instancias.retain(|i| {
@@ -1967,78 +2169,87 @@ impl ArvoresIshtar {
                     centro[1] - i[1],
                 ) < 2
             });
-            instancias.sort_by(|a, b| {
-                // Mesma distancia 3D da contagem de tufo: em
-                // encosta, ordenar so XZ punha tufo na arvore
-                // errada e tirava da certa.
-                let da = (a[0] - centro[0]).powi(2) + (a[1] - centro[1]).powi(2) + (a[2] - centro[2]).powi(2);
-                let db = (b[0] - centro[0]).powi(2) + (b[1] - centro[1]).powi(2) + (b[2] - centro[2]).powi(2);
-                da.total_cmp(&db)
-            });
         }
         grupos.retain(|_, g| !g.is_empty());
         self.arvores_janela = grupos.values().map(|g| g.len()).sum();
         self.troncos = self.arvores_janela as u32;
-        self.copas = grupos
-            .iter()
-            .map(|(k, g)| {
-                let perto = g
-                    .iter()
-                    .filter(|i| {
-                        let dx = i[0] - centro[0];
-                        let dy = i[1] - centro[1];
-                        let dz = i[2] - centro[2];
-                        (dx * dx + dy * dy + dz * dz).sqrt() <= ARVORE_TUFO_ATE_M
-                    })
-                    .count() as u32;
-                perto * self.modelos[k].tufos
-            })
-            .sum();
-        self.desenhos = grupos
-            .into_iter()
-            .map(|(chave, instancias)| {
-                let instancias_tufo = instancias
-                    .iter()
-                    .filter(|i| {
-                        let dx = i[0] - centro[0];
-                        let dy = i[1] - centro[1];
-                        let dz = i[2] - centro[2];
-                        (dx * dx + dy * dy + dz * dz).sqrt() <= ARVORE_TUFO_ATE_M
-                    })
-                    .count() as u32;
-                let bytes: Vec<u8> = instancias
-                    .iter()
-                    .flat_map(|i| i.iter().flat_map(|f| f.to_le_bytes()))
-                    .collect();
-                let ibuf = r.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("arvore-ishtar-instancias"),
-                    size: tamanho_buffer(bytes.len(), INSTANCIA_ARVORE_BYTES),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                r.queue.write_buffer(&ibuf, 0, &bytes);
+        let passo = instancias_por_alinhamento(
+            r.device.limits().min_storage_buffer_offset_alignment,
+        );
+        let mut desenhos: Vec<DesenhoArvore> = Vec::new();
+        let mut copas = 0u32;
+        for (chave, instancias) in grupos {
+            let modelo = &self.modelos[&chave];
+            let tiles = particionar_arvores_tiles(
+                instancias,
+                centro,
+                modelo.raio_local_m,
+                modelo.min_y_local_m,
+                modelo.max_y_local_m,
+            );
+            // Fatias alinhadas: enche com instancia zerada
+            // entre tiles, nunca desenhada porque o tamanho
+            // da fatia no bind group e o do tile.
+            let mut todas: Vec<[f32; 16]> = Vec::new();
+            let mut fatias: Vec<FatiaTileArvore> = Vec::new();
+            for tile in tiles {
+                let resto = todas.len() % passo;
+                if resto != 0 {
+                    todas.resize(todas.len() + (passo - resto), [0.0; 16]);
+                }
+                let comeco = todas.len();
+                copas += tile.instancias_tufo as u32 * modelo.tufos;
+                fatias.push((
+                    comeco,
+                    tile.instancias.len(),
+                    tile.instancias_tufo,
+                    tile.min,
+                    tile.max,
+                ));
+                todas.extend(tile.instancias);
+            }
+            let bytes: Vec<u8> = todas
+                .iter()
+                .flat_map(|i| i.iter().flat_map(|f| f.to_le_bytes()))
+                .collect();
+            let ibuf = r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("arvore-ishtar-instancias"),
+                size: tamanho_buffer(bytes.len(), INSTANCIA_ARVORE_BYTES),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            r.queue.write_buffer(&ibuf, 0, &bytes);
+            for (comeco, quantidade, instancias_tufo, min, max) in fatias {
                 let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("arvore-ishtar-inst-bind"),
                     layout: &self.bgl_instancias,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: ibuf.as_entire_binding(),
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &ibuf,
+                                offset: (comeco * 64) as u64,
+                                size: std::num::NonZeroU64::new((quantidade * 64) as u64),
+                            }),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: self.modelos[&chave].mats_tufo.as_entire_binding(),
+                            resource: modelo.mats_tufo.as_entire_binding(),
                         },
                     ],
                 });
-                DesenhoArvore {
+                desenhos.push(DesenhoArvore {
                     chave,
                     bind,
-                    instancias: instancias.len() as u32,
-                    instancias_tufo,
-                }
-            })
-            .collect();
+                    instancias: quantidade as u32,
+                    instancias_tufo: instancias_tufo as u32,
+                    min,
+                    max,
+                });
+            }
+        }
+        self.copas = copas;
+        self.desenhos = desenhos;
         inicio.elapsed().as_secs_f64() * 1000.0
     }
 
@@ -2092,11 +2303,32 @@ impl ArvoresIshtar {
         if self.desenhos.is_empty() {
             return;
         }
+        // Frustum por tile: tile fora da vista nao entra em
+        // nenhum dos dois modos. A caixa ja e conservadora e
+        // a margem cobre erro de arredondamento do plano.
+        let planos = planos_frustum(&cam.view_proj(aspect, far));
+        let visiveis: Vec<&DesenhoArvore> = self
+            .desenhos
+            .iter()
+            .filter(|d| caixa_visivel_frustum(&planos, d.min, d.max, 1.0))
+            .collect();
+        if visiveis.is_empty() {
+            return;
+        }
         // Um passe e uma submissao por modo, nao um por modelo:
         // antes eram ate 32 submissoes por quadro. O numero de
         // tufos sai de arrayLength no shader, uniform so muda
-        // entre malha e tufo.
+        // entre malha e tufo. Modo sem desenho visivel, tufo
+        // longe da camera por exemplo, nem abre passe.
         for modo in [0.0f32, 1.0] {
+            if modo > 0.5
+                && !visiveis.iter().any(|d| {
+                    let modelo = &self.modelos[&d.chave];
+                    modelo.tufos > 0 && modelo.icount_tufo > 0 && d.instancias_tufo > 0
+                })
+            {
+                continue;
+            }
             self.escrever_uniform(r, cam, aspect, far, tempo, modo, densidade_nevoa);
             let mut enc = r.device.create_command_encoder(&Default::default());
             {
@@ -2125,7 +2357,7 @@ impl ArvoresIshtar {
                 });
                 pass.set_pipeline(&self.pipe);
                 pass.set_bind_group(0, &self.bind, &[]);
-                for desenho in &self.desenhos {
+                for desenho in &visiveis {
                     let modelo = &self.modelos[&desenho.chave];
                     pass.set_bind_group(1, &desenho.bind, &[]);
                     if modo < 0.5 {
@@ -2985,13 +3217,25 @@ impl CidadeMarduk {
         tempo: f32,
         densidade_nevoa: f32,
     ) {
-        // Decisao por grupo: culling e LOD de cada
-        // assentamento pela distancia ao centro dele, sem
-        // grupo nomeado o caminho antigo de LOD unico.
-        let mut plano: Vec<(usize, usize, usize)> = Vec::new();
+        // Decisao por grupo: frustum pela caixa do grupo,
+        // depois culling e LOD de cada assentamento pela
+        // distancia ao centro dele. Sem grupo nomeado o
+        // caminho antigo de LOD unico fica, so o frustum
+        // corta a cidade inteira quando ela esta atras da
+        // camera. Margem cobre a diferenca de caixa entre
+        // LOD0 e LOD1 do mesmo grupo.
+        let vp = cam.view_proj(aspect, far);
+        let planos = planos_frustum(&vp);
+        let mut plano: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(self.grupos.len());
         let (mut em_lod0, mut em_lod1, mut cortados) = (0usize, 0usize, 0usize);
         for (indice, grupo) in self.grupos.iter().enumerate() {
             if !grupo_na_janela(grupo.centro, grupo.raio_m, self.mundo_lado) {
+                cortados += 1;
+                continue;
+            }
+            let margem = (grupo.raio_m * 0.02).max(4.0);
+            if !caixa_visivel_frustum(&planos, grupo.min, grupo.max, margem) {
                 cortados += 1;
                 continue;
             }
@@ -3049,7 +3293,6 @@ impl CidadeMarduk {
         if plano.is_empty() {
             return;
         }
-        let vp = cam.view_proj(aspect, far);
         let mut dados = [0f32; 60];
         dados[..16].copy_from_slice(&vp);
         dados[16..19].copy_from_slice(&cam.eye);
@@ -6122,4 +6365,93 @@ fn jogar3d_preparado(op: &Opcoes3d, prep: Preparado, servidor: Option<Servidor>)
     let ev = EventLoop::new().map_err(|e| format!("sem janela (display?): {e}"))?;
     ev.run_app(&mut jogo)
         .map_err(|e| format!("laco de janela: {e}"))
+}
+
+#[cfg(test)]
+mod testes_frustum {
+    use super::*;
+
+    fn camera() -> Camera {
+        Camera {
+            eye: [0.0, 10.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            fov: 62f32.to_radians(),
+        }
+    }
+
+    #[test]
+    fn frente_fica_atras_e_lado_saem() {
+        let planos = planos_frustum(&camera().view_proj(16.0 / 9.0, 5000.0));
+        assert!(caixa_visivel_frustum(
+            &planos,
+            [-10.0, 0.0, -110.0],
+            [10.0, 20.0, -90.0],
+            0.0
+        ));
+        assert!(!caixa_visivel_frustum(
+            &planos,
+            [-10.0, 0.0, 90.0],
+            [10.0, 20.0, 110.0],
+            0.0
+        ));
+        assert!(!caixa_visivel_frustum(
+            &planos,
+            [500.0, 0.0, -110.0],
+            [520.0, 20.0, -90.0],
+            0.0
+        ));
+        // Caixa cruzando a borda esquerda continua visivel.
+        assert!(caixa_visivel_frustum(
+            &planos,
+            [-200.0, 0.0, -110.0],
+            [0.0, 20.0, -90.0],
+            0.0
+        ));
+    }
+
+    #[test]
+    fn girar_a_camera_troca_o_lado_visivel() {
+        let mut cam = camera();
+        cam.yaw = std::f32::consts::PI;
+        let planos = planos_frustum(&cam.view_proj(16.0 / 9.0, 5000.0));
+        assert!(caixa_visivel_frustum(
+            &planos,
+            [-10.0, 0.0, 90.0],
+            [10.0, 20.0, 110.0],
+            0.0
+        ));
+        assert!(!caixa_visivel_frustum(
+            &planos,
+            [-10.0, 0.0, -110.0],
+            [10.0, 20.0, -90.0],
+            0.0
+        ));
+    }
+
+    #[test]
+    fn tile_mantem_tufo_como_prefixo_e_caixa_conservadora() {
+        let instancia = |x: f32, z: f32| {
+            let mut i = [0.0f32; 16];
+            i[0] = x;
+            i[2] = z;
+            i[4] = 2.0;
+            i
+        };
+        // Mesmo tile: uma perto com tufo, uma longe sem.
+        let tiles = particionar_arvores_tiles(
+            vec![instancia(0.0, -400.0), instancia(0.0, -100.0)],
+            [0.0, 10.0, 0.0],
+            5.0,
+            0.0,
+            15.0,
+        );
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].instancias_tufo, 1);
+        assert_eq!(tiles[0].instancias[0][2], -100.0);
+        // Raio local 5 vezes escala 2 mais folga, altura 15
+        // vezes escala 2 mais folga.
+        assert_eq!(tiles[0].min[0], -10.5);
+        assert_eq!(tiles[0].max[1], 30.5);
+    }
 }

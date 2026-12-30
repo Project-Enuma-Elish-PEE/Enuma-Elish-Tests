@@ -3419,6 +3419,94 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 && crate::marduk::decisao_grupo_histerese(800.0, 0.0, 20000.0, true, true, Some(0)) == Some(1),
             "culling e LOD por grupo em funcao pura: perto LOD0, longe LOD1, alem de 2500 m da borda ou do far corta, sem grupos nunca corta".to_string(),
         )?;
+        // Frustum dos passes proprios, funcao pura: caixa na
+        // frente fica, atras, lado, cima e alem do far saem,
+        // caixa com a camera dentro fica e conta quebrada
+        // nunca apaga geometria. Tiles de arvore em anel de
+        // oito direcoes a 1000 m: so os tres da frente entram,
+        // antes a janela inteira era submetida.
+        {
+            let cam_frustum = enki::render::Camera {
+                eye: [0.0, 10.0, 0.0],
+                yaw: 0.0,
+                pitch: 0.0,
+                fov: 62f32.to_radians(),
+            };
+            let planos = crate::render3d::planos_frustum(
+                &cam_frustum.view_proj(16.0 / 9.0, 5000.0),
+            );
+            let visivel = |min: [f32; 3], max: [f32; 3]| {
+                crate::render3d::caixa_visivel_frustum(&planos, min, max, 1.0)
+            };
+            let mut instancias: Vec<[f32; 16]> = Vec::new();
+            for (cx, cz) in [
+                (1000.0, 0.0),
+                (707.0, -707.0),
+                (0.0, -1000.0),
+                (-707.0, -707.0),
+                (-1000.0, 0.0),
+                (-707.0, 707.0),
+                (0.0, 1000.0),
+                (707.0, 707.0),
+            ] {
+                for k in 0..10 {
+                    let mut i = [0.0f32; 16];
+                    i[0] = cx + k as f32;
+                    i[2] = cz + k as f32;
+                    i[4] = 1.0;
+                    instancias.push(i);
+                }
+            }
+            let tiles = crate::render3d::particionar_arvores_tiles(
+                instancias,
+                [0.0, 10.0, 0.0],
+                5.0,
+                0.0,
+                15.0,
+            );
+            let tiles_visiveis = tiles
+                .iter()
+                .filter(|t| visivel(t.min, t.max))
+                .count();
+            let instancias_visiveis: usize = tiles
+                .iter()
+                .filter(|t| visivel(t.min, t.max))
+                .map(|t| t.instancias.len())
+                .sum();
+            let inicio_frustum = Instant::now();
+            let mut soma = 0usize;
+            for _ in 0..20_000 {
+                soma += tiles.iter().filter(|t| visivel(t.min, t.max)).count();
+            }
+            let ms_frustum = inicio_frustum.elapsed().as_secs_f64() * 1000.0;
+            conferir(
+                visivel([-10.0, 0.0, -110.0], [10.0, 20.0, -90.0])
+                    && !visivel([-10.0, 0.0, 90.0], [10.0, 20.0, 110.0])
+                    && !visivel([500.0, 0.0, -110.0], [520.0, 20.0, -90.0])
+                    && !visivel([-10.0, 500.0, -110.0], [10.0, 520.0, -90.0])
+                    && !visivel([-10.0, 0.0, -6000.0], [10.0, 20.0, -5900.0])
+                    && visivel([-10.0, 0.0, -10.0], [10.0, 20.0, 10.0])
+                    && crate::render3d::caixa_visivel_frustum(
+                        &[[f32::NAN; 4]; 6],
+                        [0.0; 3],
+                        [1.0; 3],
+                        0.0,
+                    )
+                    && tiles.len() == 8
+                    && tiles_visiveis == 3
+                    && instancias_visiveis == 30
+                    && soma == 60_000
+                    && crate::render3d::instancias_por_alinhamento(256) == 4
+                    && crate::render3d::instancias_por_alinhamento(512) == 8
+                    && crate::render3d::instancias_por_alinhamento(0) == 1
+                    && faixas[0].min == [940.0, 50.0, 940.0]
+                    && faixas[0].max == [1060.0, 78.0, 1060.0],
+                format!(
+                    "frustum dos passes proprios: frente fica, atras lado cima e alem do far saem, anel de tiles {tiles_visiveis} de {} tiles e {instancias_visiveis} de 80 instancias submetidas, 20000 quadros de teste em {ms_frustum:.1} ms, caixa do grupo da cidade exata",
+                    tiles.len()
+                ),
+            )?;
+        }
         let capital = &assentamentos[0];
         let (olho, alvo) =
             crate::render3d::alvo_teleporte_assentamento(capital, 40.0, 45.0);

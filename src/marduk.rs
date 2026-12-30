@@ -192,6 +192,11 @@ pub struct FaixaGrupoGpu {
     /// Centro ja com o deslocamento aplicado, metros do mundo.
     pub centro: [f32; 3],
     pub raio_m: f32,
+    /// Caixa do grupo ja com o deslocamento aplicado, para
+    /// o frustum cortar assentamento fora da vista mesmo
+    /// dentro da distancia de culling.
+    pub min: [f32; 3],
+    pub max: [f32; 3],
     /// Inicio e quantidade na lista de indices do LOD.
     pub inicio: usize,
     pub quantidade: usize,
@@ -584,6 +589,16 @@ impl Cidade {
                     grupo.centro[2] + deslocamento[2],
                 ],
                 raio_m: grupo.raio_m,
+                min: [
+                    grupo.min[0] + deslocamento[0],
+                    grupo.min[1] + deslocamento[1],
+                    grupo.min[2] + deslocamento[2],
+                ],
+                max: [
+                    grupo.max[0] + deslocamento[0],
+                    grupo.max[1] + deslocamento[1],
+                    grupo.max[2] + deslocamento[2],
+                ],
                 inicio,
                 quantidade: indices.len() - inicio,
                 triangulos: grupo.triangulos,

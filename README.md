@@ -1589,3 +1589,37 @@ ultrasparc, equilibrado e thinkpad-p, automatico por arquitetura
 e memoria. Reserva C99 para SPARC V8 e Solaris sem Rust. Detalhe
 e limites honestos em `docs/COMPATIBILIDADE-CPU.md`. Enki
 intocado.
+
+## Frustum nos passes proprios 0.18.1
+
+Auditoria dos passes do EET, Enki intocado: o terreno e os
+props dela ja tinham frustum culling, mas arvore e cidade do
+EET so cortavam por distancia e LOD. Arvore atras da camera
+era submetida igual a da frente, e assentamento dentro dos
+2500 m desenhava mesmo fora da vista.
+
+Correcao: planos do frustum extraidos da mesma matriz
+view-projecao que vai para a GPU, funcao pura com caixa
+conservadora e margem em metros, conta nao finita nunca
+apaga geometria. Arvore ganha tile espacial de 512 m, o
+mesmo tamanho do tile de props dela: instancias do modelo
+ficam num buffer so, cada tile e uma fatia alinhada pelo
+limite do device com bind group proprio, caixa pelo raio
+local exato do modelo dela vezes escala, tufo continua
+prefixo dentro do tile e o shader nao muda. Cidade ganha
+caixa min e max por grupo no preparo de GPU e corta grupo
+fora do frustum antes da decisao de distancia e LOD, com
+margem para a diferenca de caixa entre LOD0 e LOD1. Modo
+tufo sem tile visivel nem abre passe.
+
+Medido headless nesta VM, sem GPU: smoke com 106 checagens
+passou, a nova prova frente fica e atras, lado, cima e alem
+do far saem, anel sintetico de oito tiles de arvore a
+1000 m submete 3 tiles e 30 de 80 instancias, contra 8 e 80
+antes, e 20000 quadros do teste de caixa custam 1,7 ms de
+CPU no total. Tres testes unitarios da matematica e do
+prefixo de tufo passaram. Troca declarada: mais desenhos
+pequenos por quadro, um por tile visivel e modelo, em troca
+de nao submeter vertice fora da vista. Quadro visual e
+tempo de GPU seguem prova na maquina de Mateus, esta VM nao
+tem GPU nem display.

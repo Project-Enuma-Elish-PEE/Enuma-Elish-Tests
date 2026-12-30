@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "eet"
-version = "0.17.15"
+version = "0.18.1"
 dependencies = [
  "enki",
  "ishtar",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "ishtar"
-version = "0.13.0"
+version = "0.14.1"
 
 [[package]]
 name = "itertools"

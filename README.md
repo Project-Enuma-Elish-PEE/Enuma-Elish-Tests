@@ -1396,3 +1396,25 @@ carrega amostra do mundo inteiro e desenha fundo na mesma ordem
 do jogar3d. Smoke com 98 checagens passou, nova de far, amostra
 e origem. Quadro visual nao verificado nesta VM sem GPU, shot3d
 parou em sem adapter: prova e foto de Mateus no mesmo lugar.
+
+## Mundo encaixado sem branco 0.17.6
+
+Foto de Mateus em 2026-12-29: parte fora do lugar com branco
+esquisito, mundo desencaixado de onde devia estar. Causas
+medidas no codigo: fundo amostrado sem conversao sRGB nem
+luz do terreno dela lavava branco, triangulo fora da mascara
+virava plano quadrado do tamanho do mundo e, na regiao
+extraida, quad fora da mascara nao desenhava mas a saia de
+todo chunk desenhava, grade sem chao embaixo.
+
+Correcao: fundo com normal por gradiente, mesma luz e mesma
+conversao sRGB do terrain.wgsl dela, terra so com os quatro
+cantos dentro da mascara e plano de mar largo centrado no
+mundo fechando o horizonte sem borda quadrada. Na regiao
+extraida, fora da mascara vira fundo de mar plano so no mundo
+entregue ao render, mascara real intacta para scatter, agua
+da Ishtar e cidade. Smoke com 99 checagens passou, nova de
+pontos conhecidos: canto global vira local pela origem,
+bordas leste e sul exatas e mar largo na cota certa. Quadro
+visual nao verificado nesta VM sem GPU: prova e foto de
+Mateus no mesmo lugar.

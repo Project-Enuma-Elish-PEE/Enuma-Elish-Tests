@@ -541,6 +541,23 @@ pub fn preparar_de_mundo(mundo: crate::Mundo, op: &Opcoes3d) -> Result<(Servidor
         }
     }
 
+    // Regiao extraida: fora da mascara o Renderer dela nao
+    // desenha o quad, mas desenha a saia de todo chunk. Sem
+    // chao embaixo isso vira grade branca fora da ilha, foto
+    // de Mateus em 2026-12-29. Na janela local o fora da
+    // mascara vira fundo de mar plano na cor do mar, mask
+    // cheia so no mundo entregue ao render: scatter, agua da
+    // Ishtar e cidade ja foram decididos sobre a mascara real.
+    if servidor.mundo.mundo_total_m > servidor.mundo.mundo_m + 1.0 {
+        for k in 0..mundo_ishtar.mask.len() {
+            if mundo_ishtar.mask[k] == 0 {
+                mundo_ishtar.height[k] = mundo_ishtar.height[k].min(mundo_ishtar.sea - 4.0);
+                mundo_ishtar.color[k] = [36, 115, 199];
+                mundo_ishtar.mask[k] = 1;
+            }
+        }
+    }
+
     // a superficie de agua dela nao desenha: profundidade zero no
     // mundo entregue ao render dela, a agua e passe proprio da Ishtar
     mundo_ishtar.water = mundo_ishtar.height.clone();
@@ -1910,6 +1927,88 @@ impl ArvoresIshtar {
 /// 2026-12-29. Amostra do minimapa, 512 por lado, em
 /// coordenada local da janela e tres metros abaixo do
 /// terreno detalhado, para nunca brigar em profundidade.
+/// Malha pura do fundo: amostra do mundo inteiro em
+/// coordenada local da regiao, normal por gradiente e cor
+/// sRGB crua igual a do terreno dela, convertida no shader.
+/// Triangulo de terra so nasce com os quatro cantos dentro
+/// da mascara. Fora dela nao ha plano quadrado branco: um
+/// plano de mar largo, centrado no mundo e tres metros e
+/// meio abaixo do nivel dela, fecha o horizonte. Vertice
+/// tem posicao, normal e cor, nove floats.
+pub fn fundo_malha(w: &World, origem_m: [f32; 2]) -> (Vec<f32>, Vec<u32>) {
+    let n = w.n;
+    let cs = w.world / (n - 1).max(1) as f32;
+    let mut verts: Vec<f32> = Vec::with_capacity((n * n + 4) * 9);
+    for j in 0..n {
+        for i in 0..n {
+            let k = j * n + i;
+            let x = fundo_vertice_local(i as f32 * cs, origem_m[0]);
+            let z = fundo_vertice_local(j as f32 * cs, origem_m[1]);
+            let y = w.height[k].max(w.water[k]) - 3.0;
+            let i0 = i.saturating_sub(1);
+            let i1 = (i + 1).min(n - 1);
+            let j0 = j.saturating_sub(1);
+            let j1 = (j + 1).min(n - 1);
+            let dx = (w.height[j * n + i1] - w.height[j * n + i0])
+                / ((i1 - i0).max(1) as f32 * cs);
+            let dz = (w.height[j1 * n + i] - w.height[j0 * n + i])
+                / ((j1 - j0).max(1) as f32 * cs);
+            let inv = 1.0 / (dx * dx + 1.0 + dz * dz).sqrt();
+            let cor = if w.height[k] < w.sea {
+                [36.0 / 255.0, 115.0 / 255.0, 199.0 / 255.0]
+            } else {
+                [
+                    w.color[k][0] as f32 / 255.0,
+                    w.color[k][1] as f32 / 255.0,
+                    w.color[k][2] as f32 / 255.0,
+                ]
+            };
+            verts.extend_from_slice(&[
+                x, y, z,
+                -dx * inv, inv, -dz * inv,
+                cor[0], cor[1], cor[2],
+            ]);
+        }
+    }
+    let mut idx: Vec<u32> = Vec::new();
+    for j in 0..n - 1 {
+        for i in 0..n - 1 {
+            let a = (j * n + i) as u32;
+            let b = a + 1;
+            let c = a + n as u32;
+            let d = c + 1;
+            if w.mask[a as usize] == 1
+                && w.mask[b as usize] == 1
+                && w.mask[c as usize] == 1
+                && w.mask[d as usize] == 1
+            {
+                idx.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+    }
+    // Plano de mar largo sob a ilha, sem borda quadrada do
+    // mundo: centro global convertido pela origem, metade de
+    // dois lados do mundo para cada lado.
+    let centro_x = fundo_vertice_local(w.world * 0.5, origem_m[0]);
+    let centro_z = fundo_vertice_local(w.world * 0.5, origem_m[1]);
+    let metade = w.world * 2.0;
+    let base = (verts.len() / 9) as u32;
+    for (x, z) in [
+        (centro_x - metade, centro_z - metade),
+        (centro_x + metade, centro_z - metade),
+        (centro_x - metade, centro_z + metade),
+        (centro_x + metade, centro_z + metade),
+    ] {
+        verts.extend_from_slice(&[
+            x, w.sea - 3.5, z,
+            0.0, 1.0, 0.0,
+            36.0 / 255.0, 115.0 / 255.0, 199.0 / 255.0,
+        ]);
+    }
+    idx.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
+    (verts, idx)
+}
+
 pub struct FundoMundo {
     pipe: wgpu::RenderPipeline,
     bind: wgpu::BindGroup,
@@ -1918,23 +2017,41 @@ pub struct FundoMundo {
     ib: wgpu::Buffer,
     icount: u32,
     pub triangulos: usize,
+    sol: (f32, f32),
 }
 
 const FUNDO_WGSL: &str = r#"
 struct Cam { view_proj: mat4x4<f32>, eye: vec4<f32>, params: vec4<f32> };
 @group(0) @binding(0) var<uniform> cam: Cam;
-struct VIn { @location(0) pos: vec3<f32>, @location(1) cor: vec3<f32> };
-struct VOut { @builtin(position) clip: vec4<f32>, @location(0) wp: vec3<f32>, @location(1) cor: vec3<f32> };
+struct VIn { @location(0) pos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cor: vec3<f32> };
+struct VOut { @builtin(position) clip: vec4<f32>, @location(0) wp: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) cor: vec3<f32> };
 @vertex fn vs(i: VIn) -> VOut {
   var o: VOut;
   o.clip = cam.view_proj * vec4<f32>(i.pos, 1.0);
-  o.wp = i.pos; o.cor = i.cor;
+  o.wp = i.pos; o.nrm = i.nrm; o.cor = i.cor;
   return o;
 }
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+  let lo = c / 12.92;
+  let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+  return select(hi, lo, c <= vec3<f32>(0.04045));
+}
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+  // Mesma luz do terrain.wgsl dela: sem srgb_to_linear e sem
+  // luz o fundo lavava branco e desencaixava do detalhe,
+  // foto de Mateus em 2026-12-29. params.x e a densidade da
+  // nevoa, params.yzw a direcao do sol.
+  let n = normalize(i.nrm);
+  let l = normalize(cam.params.yzw);
+  let base = srgb_to_linear(i.cor);
+  let ndl = max(dot(n, l), 0.0);
+  let sky = vec3<f32>(0.30, 0.42, 0.58);
+  let ground = vec3<f32>(0.14, 0.13, 0.11);
+  let hemi = mix(ground, sky, n.y * 0.5 + 0.5);
+  var col = base * (hemi * 0.62 + vec3<f32>(1.0, 0.94, 0.82) * ndl * 0.95);
   let d = distance(i.wp, cam.eye.xyz);
   let fog = 1.0 - exp(-pow(d * cam.params.x, 1.7));
-  let col = mix(i.cor, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.92));
+  col = mix(col, vec3<f32>(0.58, 0.65, 0.74), clamp(fog, 0.0, 0.92));
   return vec4<f32>(col, 1.0);
 }
 "#;
@@ -1946,39 +2063,7 @@ impl FundoMundo {
             return None;
         }
         let n = w.n;
-        let cs = w.world / (n - 1).max(1) as f32;
-        let mut verts: Vec<f32> = Vec::with_capacity(n * n * 6);
-        for j in 0..n {
-            for i in 0..n {
-                let k = j * n + i;
-                let x = fundo_vertice_local(i as f32 * cs, prep.origem_m[0]);
-                let z = fundo_vertice_local(j as f32 * cs, prep.origem_m[1]);
-                // Fora da mascara do mundo nao nasce terra
-                // quadrada de placeholder: fundo vira mar no
-                // nivel dela, sob o recorte do terreno detalhado.
-                let y = if w.mask[k] == 0 {
-                    w.sea - 3.0
-                } else {
-                    w.height[k].max(w.water[k]) - 3.0
-                };
-                let cor = if w.mask[k] == 0 || w.height[k] < w.sea {
-                    [0.14, 0.45, 0.78]
-                } else {
-                    [w.color[k][0] as f32 / 255.0, w.color[k][1] as f32 / 255.0, w.color[k][2] as f32 / 255.0]
-                };
-                verts.extend_from_slice(&[x, y, z, cor[0], cor[1], cor[2]]);
-            }
-        }
-        let mut idx: Vec<u32> = Vec::with_capacity((n - 1) * (n - 1) * 6);
-        for j in 0..n - 1 {
-            for i in 0..n - 1 {
-                let a = (j * n + i) as u32;
-                let b = a + 1;
-                let c = a + n as u32;
-                let d = c + 1;
-                idx.extend_from_slice(&[a, c, b, b, c, d]);
-            }
-        }
+        let (verts, idx) = fundo_malha(w, prep.origem_m);
         let triangulos = idx.len() / 3;
         let vb = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fundo-mundo-vb"),
@@ -2034,9 +2119,9 @@ impl FundoMundo {
                 module: &sh,
                 entry_point: Some("vs"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 24,
+                    array_stride: 36,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
                 })],
                 compilation_options: Default::default(),
             },
@@ -2065,8 +2150,8 @@ impl FundoMundo {
                 // terreno detalhado cobre o placeholder e fundo
                 // so aparece onde nao ha chunk detalhado.
                 bias: wgpu::DepthBiasState {
-                    constant: 8,
-                    slope_scale: 8.0,
+                    constant: 2,
+                    slope_scale: 2.0,
                     clamp: 0.0,
                 },
             }),
@@ -2078,7 +2163,7 @@ impl FundoMundo {
             "[fundo] terreno do mundo inteiro amostrado {}x{}, {} triangulos sob a regiao detalhada",
             n, n, triangulos
         );
-        Some(FundoMundo { pipe, bind, uniform, vb, ib, icount: idx.len() as u32, triangulos })
+        Some(FundoMundo { pipe, bind, uniform, vb, ib, icount: idx.len() as u32, triangulos, sol: prep.sol })
     }
 
     pub fn desenhar(&self, r: &Renderer, view: &wgpu::TextureView, depth: &wgpu::TextureView,
@@ -2088,6 +2173,10 @@ impl FundoMundo {
         dados[..16].copy_from_slice(&vp);
         dados[16] = cam.eye[0]; dados[17] = cam.eye[1]; dados[18] = cam.eye[2];
         dados[20] = densidade_nevoa;
+        let (elev, azim) = self.sol;
+        dados[21] = elev.cos() * azim.cos();
+        dados[22] = elev.sin().max(0.05);
+        dados[23] = elev.cos() * azim.sin();
         r.queue.write_buffer(&self.uniform, 0, &dados.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
         let mut enc = r.device.create_command_encoder(&Default::default());
         {

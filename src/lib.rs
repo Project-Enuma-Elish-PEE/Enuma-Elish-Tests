@@ -2938,6 +2938,32 @@ pub fn smoke(semente: i64) -> Result<RelatorioSmoke, String> {
                 && crate::render3d::fundo_vertice_local(0.0, 8950.0) == -8950.0,
             "fundo mundo inteiro: far unico 18500 com vista 14400 e 11750 com vista 9000, amostra local rejeitada, vertice global 10087 vira local 1137 com origem 8950".to_string(),
         )?;
+        // Encaixe exato do fundo: pontos conhecidos da
+        // amostra global convertidos pela origem da regiao,
+        // terra so dentro da mascara e plano de mar largo sem
+        // quadrado branco fora da ilha.
+        {
+            let amostra_fundo = crate::mundo_enki(&crate::fixture(7, 65));
+            let (verts_fundo, idx_fundo) =
+                crate::render3d::fundo_malha(&amostra_fundo, [8950.0, 3505.0]);
+            let nv = verts_fundo.len() / 9;
+            let mar = &verts_fundo[(nv - 4) * 9..(nv - 4) * 9 + 3];
+            conferir(
+                (verts_fundo[0] + 8950.0).abs() < 0.01
+                    && (verts_fundo[2] + 3505.0).abs() < 0.01
+                    && (verts_fundo[(64 * 9)] - (12000.0 - 8950.0)).abs() < 0.01
+                    && (verts_fundo[(64 * 65 * 9) + 2] - (12000.0 - 3505.0)).abs() < 0.01
+                    && (mar[0] - (6000.0 - 24000.0 - 8950.0)).abs() < 0.01
+                    && (mar[1] - (amostra_fundo.sea - 3.5)).abs() < 0.01
+                    && idx_fundo.len() % 3 == 0
+                    && idx_fundo.iter().all(|&ix| (ix as usize) < nv),
+                format!(
+                    "fundo encaixado: canto global vira local ({:.0}, {:.0}), borda leste {:.0}, borda sul {:.0}, mar largo comeca em {:.0} na cota {:.1}, {} vertices {} triangulos sem indice fora",
+                    verts_fundo[0], verts_fundo[2], verts_fundo[64 * 9],
+                    verts_fundo[(64 * 65 * 9) + 2], mar[0], mar[1], nv, idx_fundo.len() / 3
+                ),
+            )?;
+        }
         // A chave chega do Marduk como texto hex de 16 digitos e
         // manifesto antigo pode trazer numero decimal: os dois
         // formatos leem o mesmo u64 acima do i64, sem float.
